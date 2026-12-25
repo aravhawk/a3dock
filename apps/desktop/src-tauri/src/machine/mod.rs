@@ -300,6 +300,8 @@ pub struct MachineRuntime {
     /// A resize or disk growth reboots the VM.
     resizing: Mutex<Option<resize::Resizing>>,
     disk: Mutex<resize::DiskState>,
+    /// The last resize Agent37 refused: not asked again for a while.
+    refused_resize: Mutex<Option<resize::Refusal>>,
     /// Its T3 projects as last read, and those t337 is adding.
     projects: Mutex<Vec<projects::MachineProject>>,
     adding: Mutex<Vec<projects::MachineProject>>,
@@ -333,6 +335,7 @@ impl MachineRuntime {
             wake_failure: Mutex::new(None),
             resizing: Mutex::new(None),
             disk: Mutex::new(resize::DiskState::default()),
+            refused_resize: Mutex::new(None),
             projects: Mutex::new(Vec::new()),
             adding: Mutex::new(Vec::new()),
             login: Mutex::new(None),

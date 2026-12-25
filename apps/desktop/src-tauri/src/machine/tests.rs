@@ -545,6 +545,33 @@ async fn a_resize_waits_for_an_idle_machine() {
     assert_eq!(h.fake.instance(&h.machine.id()).unwrap().resources.cpu, 4);
 }
 
+/// Agent37 refuses the resize (the workspace's memory limit): the machine stays as it is, the
+/// user is told once, and the polls that follow don't ask again for a while. Picking the size
+/// again does.
+#[tokio::test]
+async fn a_refused_resize_is_told_once_and_backs_off() {
+    let mut h = harness("resize-refused", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let refused = json!({"error": {"code": "instance_limit_reached", "message": "The workspace is at its memory limit."}});
+    h.fake.fail(reqwest::Method::POST, "/resize", 409, refused, 100);
+    let mut power = h.machine.subscribe_power();
+    power.mark_unchanged();
+    h.machine.resize("large").await.unwrap();
+    let idle = || -> WatchdogStatus { serde_json::from_value(status("active", false)).unwrap() };
+    for _ in 0..5 {
+        h.machine.maintain(&idle()).await;
+    }
+    let resizes = |h: &Harness| h.fake.calls().iter().filter(|c| c.ends_with("/resize")).count();
+    assert_eq!(resizes(&h), 1, "asked once");
+    assert_eq!(h.notifications(), ["dev could not be resized"]);
+    assert!(!power.has_changed().unwrap(), "never shown waking");
+    assert_eq!(h.machine.power(), Power::Running);
+    assert!(h.machine.resizing().is_none());
+    // Picked again: asked again, but the same refusal isn't news.
+    h.machine.resize("large").await.unwrap();
+    assert_eq!(resizes(&h), 2);
+    assert!(h.notifications().is_empty());
+}
+
 /// Over 80% full: grown by 5 GB while idle, never while agents work. Over 95% while they work,
 /// and full at 30 GB, the user is told once each.
 #[tokio::test]

@@ -16,6 +16,18 @@ pub const GROW_AT: f64 = 0.80;
 pub const NEARLY_FULL: f64 = 0.95;
 /// A resize that moves the VM to another host finishes on its own; this is plenty.
 const RESIZE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// A resize Agent37 refused (the workspace's memory limit, an empty wallet) is asked again this
+/// much later, sooner if the user picks a size again or the shape wanted changes.
+const REFUSED_RETRY: Duration = Duration::from_secs(30 * 60);
+
+/// A resize that failed: what it asked for, when, and what the user was told.
+#[derive(Clone, Debug)]
+pub struct Refusal {
+    to: Resize,
+    /// When it may be asked again.
+    retry_at: Instant,
+    error: String,
+}
 
 /// A resize under way. `disk`: it grows the disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +114,10 @@ impl MachineRuntime {
         if self.record().size != size {
             self.update_record(|m| m.size = size.to_owned());
         }
+        // Asked again: maybe the wallet was topped up meanwhile.
+        if let Some(r) = self.refused_resize.lock().unwrap().as_mut() {
+            r.retry_at = Instant::now();
+        }
         let current = self.instance().map(|i| i.resources);
         if current.is_some_and(|r| (r.cpu, r.memory) == (wanted.cpu, wanted.memory_gb)) {
             return Ok(());
@@ -126,9 +142,22 @@ impl MachineRuntime {
         let idle = s.phase == WatchdogPhase::Active && !s.busy && s.waiting_threads == 0;
         let Ok(wanted) = provision::size(&self.record().size) else { return };
         let Some(to) = plan(wanted, instance.resources, usage).filter(|_| idle) else { return };
-        if let Err(e) = self.apply_resize(to, s).await {
-            tracing::warn!("resizing {}: {e:#}", self.id());
-            self.shared.notify(format!("{} could not be resized", self.record().name), crate::agent37::plain(&e));
+        let refused = self.refused_resize.lock().unwrap().clone();
+        if refused.as_ref().is_some_and(|r| r.to == to && Instant::now() < r.retry_at) {
+            return;
+        }
+        match self.apply_resize(to, s).await {
+            Ok(true) => *self.refused_resize.lock().unwrap() = None,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("resizing {}: {e:#}", self.id());
+                let error = crate::agent37::plain(&e);
+                // Once per reason: the same refusal again is no news.
+                if refused.is_none_or(|r| r.error != error) {
+                    self.shared.notify(format!("{} could not be resized", self.record().name), error.clone());
+                }
+                *self.refused_resize.lock().unwrap() = Some(Refusal { to, retry_at: Instant::now() + REFUSED_RETRY, error });
+            }
         }
     }
 
@@ -155,11 +184,12 @@ impl MachineRuntime {
     }
 
     /// Resizes the running machine and waits for T3 to answer again. Under the wake lock: no
-    /// sleep or wake meanwhile. A "keep awake" is taken again after (the reboot ends it).
-    async fn apply_resize(&self, to: Resize, s: &WatchdogStatus) -> Result<()> {
+    /// sleep or wake meanwhile. A "keep awake" is taken again after (the reboot ends it). False:
+    /// not the moment after all (it sleeps or is about to).
+    async fn apply_resize(&self, to: Resize, s: &WatchdogStatus) -> Result<bool> {
         let _guard = self.waking.lock().await;
         if self.power() != Power::Running || self.is_quiet() {
-            return Ok(());
+            return Ok(false);
         }
         let id = self.id();
         tracing::info!("resizing {id} to {to:?}");
@@ -168,11 +198,12 @@ impl MachineRuntime {
             (false, 0) => None,
             (false, secs) => Some(Some(secs.div_ceil(60))),
         };
+        let started = Instant::now();
+        // The machine is left as it is until Agent37 takes the resize: a refusal changes nothing.
+        self.shared.a37.resize(&id, &to).await?;
         *self.resizing.lock().unwrap() = Some(Resizing { disk: to.disk.is_some() });
         self.set_power(Power::Starting);
-        let started = Instant::now();
         let result = async {
-            self.shared.a37.resize(&id, &to).await?;
             self.until_resized(&to, started).await?;
             // T3 restarted: what it served may have moved, approvals expired.
             self.cache.lock().unwrap().bump_epoch();
@@ -194,7 +225,7 @@ impl MachineRuntime {
         } else {
             let _ = self.refresh_power().await;
         }
-        result
+        result.map(|()| true)
     }
 
     /// Agent37 reads `updating` until the VM runs on its new shape.
