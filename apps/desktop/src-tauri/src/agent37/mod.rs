@@ -147,6 +147,9 @@ impl Client {
             // A long exec sends nothing until it ends: without keepalive a quiet connection is
             // reset after about 108 s.
             .tcp_keepalive(Duration::from_secs(15))
+            // A redirect keeps custom headers, the key among them, even to another host: none
+            // is followed. Agent37's APIs answer in place; an instance's own redirect is its own.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("t337/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("setting up the Agent37 client")?;

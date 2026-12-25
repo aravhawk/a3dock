@@ -33,6 +33,44 @@ async fn a_create_whose_answer_was_lost_makes_one_instance() {
     assert_eq!(fake.instances().len(), 2);
 }
 
+/// A redirect from an instance (or anything posing as Agent37) is not followed: reqwest would
+/// carry `X-Agent37-Key` to wherever it points.
+#[tokio::test]
+async fn the_key_never_follows_a_redirect() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let elsewhere = {
+        let seen = seen.clone();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(format!("{:?}", req.headers().get(KEY_HEADER)));
+                "taken"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    };
+    let redirecting = {
+        let to = format!("{elsewhere}/steal");
+        let app = axum::Router::new().fallback(move || {
+            let to = to.clone();
+            async move { (axum::http::StatusCode::FOUND, [(axum::http::header::LOCATION, to)]) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    };
+    let endpoints = Endpoints { api: format!("{redirecting}/v1"), exec: format!("{redirecting}/exec"), edge: redirecting.clone() };
+    let a37 = Client::with_endpoints("sk_live_secret", endpoints).unwrap();
+    let res = a37.edge_request(Method::GET, "ab12cd34ef", 3773, "/x").send().await.unwrap();
+    assert_eq!(res.status(), 302);
+    assert!(a37.billing().await.is_err());
+    assert!(seen.lock().unwrap().is_empty(), "the key went to {:?}", seen.lock().unwrap());
+}
+
 #[tokio::test]
 async fn instances_go_through_their_lifecycle() {
     let fake = FakeAgent37::start().await;
