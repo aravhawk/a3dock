@@ -1003,11 +1003,17 @@ impl App {
         if let Some(t) = self.template() {
             ours.insert(t.snapshot_id, String::new());
         }
+        // What still bills: kept at zero until its first rows. The rest goes once it has none
+        // this month (a deleted machine's last month).
+        let mut live: HashSet<String> = self.machines().iter().map(|m| m.id()).collect();
+        live.extend(self.doomed.lock().unwrap().iter().filter_map(|d| d.instance.clone()));
+        live.extend(self.template().map(|t| t.snapshot_id));
         let (day, month) = periods(now);
         let mut spend = self.spend.lock().unwrap();
         for (id, machine) in ours {
             let (d, m) = (day_rows.row(&id), month_rows.row(&id));
-            if d.is_none() && m.is_none() && !spend.contains_key(&id) {
+            if d.is_none() && m.is_none() && !(spend.contains_key(&id) && live.contains(&id)) {
+                spend.remove(&id);
                 continue;
             }
             let row = Spend {

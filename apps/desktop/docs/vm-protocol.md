@@ -22,7 +22,7 @@ until we write one, and exec runs `sh` (dash) with no TTY, stdin, cwd or env, ki
 | `agent37.env` (600) | the `AGENT37_*` variables boot.sh was started with (the watchdog's cron token) |
 | `keep-awake-until`, `cron.json` | watchdog state |
 | `jobs/` | `tools.sh job` output |
-| `staged/t3` | a T3 version downloaded ahead (`tools.sh stage-t3`) |
+| `staged/t3`, `staged/version` | a T3 version downloaded ahead (`tools.sh stage-t3`), and which; staging another version replaces it |
 | `/root/.local/bin/t3` | T3's launcher (T3's installer) |
 | `/usr/local/bin/agent37-entrypoint.sh` | the image's entrypoint, patched to start `boot.sh` at every boot |
 | `/etc/machine-info` | `PRETTY_HOSTNAME=<name>`: T3's environment label |

@@ -295,6 +295,25 @@ async fn costs_count_this_apps_rows_only() {
     assert!((costs.month - 0.51).abs() < 1e-9, "{costs:?}");
 }
 
+/// A gone instance's row goes once it bills nothing this month: the state doesn't keep every
+/// instance ever made. A machine's stays, at zero.
+#[tokio::test]
+async fn spend_of_gone_instances_is_dropped_once_it_bills_nothing() {
+    let fake = FakeAgent37::start().await;
+    let machine = vm(&fake, json!({"app": "t337-test"}));
+    let old = Spend { machine: "gone000000".into(), at: 0, day: 0, today: 0.0, awake_secs_today: 0, month: 0.0 };
+    let state = State {
+        machines: vec![record(&machine, free())],
+        spend: [("gone000000".to_owned(), old.clone()), (machine.clone(), Spend { machine: machine.clone(), ..old })].into(),
+        ..State::default()
+    };
+    let l = launch("spend-retain", fake, Some(state)).await;
+    l.app.refresh_costs().await;
+    let spend = l.app.spend.lock().unwrap().clone();
+    assert!(!spend.contains_key("gone000000"), "{spend:?}");
+    assert!(spend.contains_key(&machine));
+}
+
 /// From the template: its name and disk floor, auto sleep, the keepalive port, then T3; the
 /// machine remembers where it came from.
 #[tokio::test]
