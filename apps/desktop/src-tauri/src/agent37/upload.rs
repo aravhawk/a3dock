@@ -8,7 +8,7 @@ use super::exec::shell_quote;
 use super::Client;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use sha2::{Digest, Sha256};
 
 /// Bytes per chunk: about 700 KB of base64, leaving the 1 MB body limit a 30% margin.
@@ -57,9 +57,12 @@ impl Client {
             })
             .collect();
         // In groups, not a buffered stream: a stream of borrowing futures isn't `Send` to the
-        // compiler (rust-lang/rust#102211), and callers run in spawned tasks.
+        // compiler (rust-lang/rust#102211), and callers run in spawned tasks. Every chunk of a
+        // group is waited for, failed or not: the caller's cleanup must not run while one still
+        // writes its part file, which would then be left behind.
         for group in writes.chunks(PARALLEL) {
-            try_join_all(group.iter().map(|cmd| async move { self.exec_read(id, cmd).await.and_then(super::exec::ok_unit) })).await?;
+            let written = join_all(group.iter().map(|cmd| async move { self.exec_read(id, cmd).await.and_then(super::exec::ok_unit) })).await;
+            written.into_iter().collect::<Result<()>>()?;
         }
         let sha = hex(&Sha256::digest(bytes));
         let finish = format!(

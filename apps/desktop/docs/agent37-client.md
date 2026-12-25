@@ -190,7 +190,8 @@ After a cold boot the job's pid may be any process's: a poll counts it alive, an
 2. Writes each chunk to a part file of its own, so a retried chunk is harmless.
 3. A final named exec joins the parts, checks the SHA-256, sets `mode` and moves the file into
    place (`mv -f`, atomic).
-4. On failure it removes its temp files and leaves the old file alone.
+4. On failure it removes its temp files and leaves the old file alone. A failed chunk waits for
+   the rest of its group first, so no write lands after the cleanup.
 
 The base64 shows briefly in `ps` on the VM, which only root can see there. It never appears in this
 computer's process list. `provision.rs` uploads its script (which holds the watchdog secret)
