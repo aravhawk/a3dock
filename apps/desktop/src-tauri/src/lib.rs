@@ -1,5 +1,6 @@
 pub mod agent37;
 pub mod app;
+pub mod baseenv;
 pub mod keychain;
 pub mod machine;
 pub mod mcp;
