@@ -10,6 +10,8 @@ use serde::Deserialize;
 
 const PROVISION_SH: &str = include_str!("provision.sh");
 const WATCHDOG_MJS: &str = include_str!("watchdog.mjs");
+pub const BOOT_SH: &str = include_str!("boot.sh");
+pub const TOOLS_SH: &str = include_str!("tools.sh");
 const T3_PORT: u16 = 3773;
 const WATCHDOG_PORT: u16 = 3774;
 
