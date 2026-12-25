@@ -71,7 +71,7 @@ pub async fn serve(machine: Arc<MachineRuntime>) -> Result<()> {
 
 /// Web pages can reach 127.0.0.1 too, through DNS rebinding; only requests addressed to this
 /// computer by name are T3 Code's.
-async fn local_host_only(req: Request, next: Next) -> Response {
+pub(crate) async fn local_host_only(req: Request, next: Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
     let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
     if !matches!(name, "localhost" | "127.0.0.1" | "[::1]") {

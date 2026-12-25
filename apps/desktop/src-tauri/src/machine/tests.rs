@@ -795,6 +795,22 @@ async fn relays_a_browser_sign_ins_callback() {
     assert!(h.requested("GET /callback?code=x"));
 }
 
+/// The callback relay takes only requests addressed to this computer by name: a web page
+/// reaching it through DNS rebinding names its own host.
+#[tokio::test]
+async fn the_callback_relay_refuses_other_hosts() {
+    let h = harness("relay-host", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let _relay = relay::CallbackRelay::start(&h.machine, port, provision::RELAY_PORT).await.unwrap();
+    let http = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/callback?code=planted");
+    let refused = http.get(&url).header("host", format!("evil.example:{port}")).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!h.requested("GET /callback?code=planted"), "never relayed");
+    let relayed = http.get(&url).header("host", format!("localhost:{port}")).send().await.unwrap();
+    assert_eq!(relayed.text().await.unwrap(), "signed in");
+}
+
 /// Cancelled, the sign-in's job on the machine is stopped, and its files removed.
 #[tokio::test]
 async fn a_cancelled_sign_in_stops_its_job() {

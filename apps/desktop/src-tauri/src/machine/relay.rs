@@ -35,10 +35,14 @@ impl CallbackRelay {
             .with_context(|| format!("port {port} on this computer is taken; quit what uses it and sign in again"))?;
         let (http, key) = (m.shared.http.clone(), m.shared.a37.key().to_owned());
         let base = m.shared.a37.edge_url(&m.id(), remote_port);
-        let app = axum::Router::new().fallback(move |req: Request| {
-            let (http, key, base) = (http.clone(), key.clone(), base.clone());
-            async move { forward(&http, &key, &base, req).await.unwrap_or_else(|e| (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()) }
-        });
+        let app = axum::Router::new()
+            .fallback(move |req: Request| {
+                let (http, key, base) = (http.clone(), key.clone(), base.clone());
+                async move { forward(&http, &key, &base, req).await.unwrap_or_else(|e| (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()) }
+            })
+            // As the proxy: a web page reaching 127.0.0.1 through DNS rebinding names its own
+            // host, and must not plant a sign-in's callback (an attacker's code).
+            .layer(axum::middleware::from_fn(crate::proxy::local_host_only));
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
