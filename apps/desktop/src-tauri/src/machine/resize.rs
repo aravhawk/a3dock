@@ -228,9 +228,15 @@ impl MachineRuntime {
             (false, secs) => Some(Some(secs.div_ceil(60))),
         };
         let started = Instant::now();
-        // The machine is left as it is until Agent37 takes the resize: a refusal changes nothing.
-        self.shared.a37.resize(&id, &to).await?;
+        // Shown resizing from the call on (Agent37 may take a minute to answer it, the VM booting
+        // meanwhile), but its power moves only once Agent37 took it: a refusal changes nothing.
         *self.resizing.lock().unwrap() = Some(Resizing { disk: to.disk.is_some() });
+        self.shared.changed();
+        if let Err(e) = self.shared.a37.resize(&id, &to).await {
+            *self.resizing.lock().unwrap() = None;
+            self.shared.changed();
+            return Err(e);
+        }
         self.set_power(Power::Starting);
         let result = async {
             self.until_resized(&to, started).await?;

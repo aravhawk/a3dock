@@ -1475,7 +1475,8 @@ impl MachineRuntime {
                 last_due_wake = Some(Instant::now());
                 let _ = self.wake_for_request("a message sent while asleep").await;
             }
-            let running = self.power() == Power::Running;
+            // Not while a resize call runs: the VM may be booting under it.
+            let running = self.power() == Power::Running && self.resizing().is_none();
             let came_up = running && !was_running;
             was_running = running;
             if running {
