@@ -72,7 +72,7 @@ Env (never argv, so neither appears in `ps`): `T337_SECRET` (watchdog API secret
 `T337_KEEPALIVE_URL`, both required. `boot.sh`, `watchdog.mjs` and `tools.sh` must sit next to
 `provision.sh`.
 
-How to run it (as provision.rs does today, with Agent37 exec instead of `boat`): build one bash
+How to run it (as provision.rs does): build one bash
 script that writes the four files into a temp dir and runs provision.sh, upload it as a file
 (`echo <base64> | base64 -d > /tmp/t337-provision-<random>.sh` through exec; the whole body is
 ~100 KB, under exec's 1 MB), then exec `bash /tmp/t337-provision-<random>.sh` synchronously
@@ -201,10 +201,11 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
  "sleepAfterSecs":180,"idleTimeoutSecs":300,"nextDueAt":1798178733000,"workDue":false,
  "manifest":{"sequence":42,"threads":{"<threadId>":41}},"drainedAt":1798177746310,"resumedAt":null,
  "keepalive":{"lastPingAt":1798177696068,"lastOkAt":1798177696208,"failures":0,"lastError":null},
- "wakeCron":{"state":"scheduled","at":1798178580000,"error":null}}
+ "wakeCron":{"state":"scheduled","at":1798178580000,"error":null},
+ "disk":{"usedBytes":2371457024,"availBytes":7613071360,"sizeBytes":10464022528}}
 ```
 
-| Field | Meaning (unchanged from t3boat unless marked) |
+| Field | Meaning (as before the port to Agent37 unless marked) |
 | - | - |
 | `phase` | `active` \| `draining` \| **`drained`** (new). `saving` and `stopping` are gone |
 | `busy` | agents working (or unknown) or CPU busy |
@@ -217,6 +218,7 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
 | `idleTimeoutSecs` | **new**: the instance's `idle_timeout_seconds` |
 | `keepalive` | **new**: `lastPingAt`, `lastOkAt` (ms), `failures` in a row, `lastError`. `failures` > 2 while active: the VM may be slept under a running agent (keepalive URL wrong or port deleted: re-create it and re-provision) |
 | `wakeCron` | **new**: `state` `none` \| `scheduled` \| `unsupported` \| `failed`, `at` (ms the cron fires) or null, `error` |
+| `disk` | **new**: `/root` (the billed disk) from `statfs`: `usedBytes`, `availBytes` (to a non-root user, as `df` counts), `sizeBytes`; null if unreadable. The app grows the disk while idle once `used / (used + avail)` is over 80% |
 | `sleepBroken`, `saving` | **removed** (serde defaults keep old Rust parsing working) |
 
 ### What the laptop does
@@ -248,10 +250,10 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
 
 ### Removed, and what replaced it
 
-| t3boat | t337 on Agent37 |
+| Before the port to Agent37 | t337 on Agent37 |
 | - | - |
-| `boat stop <id>` at the end of a drain | stop the keepalive pings (`drained`); the laptop's sleep API call, or auto-sleep |
-| snapshot at every sleep, `saving` phase, `boat snapshot` | nothing: Agent37 keeps the disk (and memory) while asleep |
+| the watchdog stopping the VM at the end of a drain | stop the keepalive pings (`drained`); the laptop's sleep API call, or auto-sleep |
+| a snapshot at every sleep, the `saving` phase | nothing: Agent37 keeps the disk (and memory) while asleep |
 | overdue stop (`/overdue-stop`, `sleepBroken`) for a stop that failed | `/sleep-check` + the laptop's sleep call. A watchdog can't fail to stop pinging; what can keep a drained VM up is outside traffic, which only the laptop can see and stop (`drainedAt` tells how long) |
 | `stopping` phase refusing `/activity` and `/keep-awake` | none: a drained VM is still fully usable until it sleeps |
 | trial lifetime renewals, 14-day keep-alive wakes, Claude launcher and its routing | gone |
@@ -330,7 +332,7 @@ On failure the job exits non-zero; its log's last lines (the vendor's last 5 lin
 | `<what>` | Runs | Shows | Verified up to |
 | - | - | - | - |
 | `gh` | `gh auth login --hostname github.com --git-protocol https --web --scopes admin:public_key` (no TTY: with one it waits for Enter), then `gh auth setup-git` | `T337_URL https://github.com/login/device`, `T337_CODE XXXX-XXXX` (vendor lines: `! First copy your one-time code: XXXX-XXXX`, `Open this URL to continue in your web browser: https://github.com/login/device`) | URL + code in 1.0 s |
-| `claude` | `claude auth login` under `script` with `BROWSER` set to a hook (t3boat's way) | `T337_URL https://claude.com/cai/oauth/authorize?…redirect_uri=http%3A%2F%2Flocalhost%3A<random>%2Fcallback…`, `T337_CALLBACK <random>`, `T337_RELAY 3776` | URL in 1.0 s; a request through the relay reached Claude's callback server (`400 Invalid state parameter` for a fake code, which also ends Claude's login) |
+| `claude` | `claude auth login` under `script` with `BROWSER` set to a hook | `T337_URL https://claude.com/cai/oauth/authorize?…redirect_uri=http%3A%2F%2Flocalhost%3A<random>%2Fcallback…`, `T337_CALLBACK <random>`, `T337_RELAY 3776` | URL in 1.0 s; a request through the relay reached Claude's callback server (`400 Invalid state parameter` for a fake code, which also ends Claude's login) |
 | `codex` | `codex login` the same way | `T337_URL https://auth.openai.com/oauth/authorize?…redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback…`, `T337_CALLBACK 1455`, `T337_RELAY 3776` | URL in 1.0 s; relay reached Codex's server (`400 State mismatch`) |
 | `codex-device` | `codex login --device-auth` (no callback) | `T337_URL https://auth.openai.com/codex/device`, `T337_CODE XXXX-XXXXX` | URL + code in 0.9 s. **UNVERIFIED** whether every ChatGPT account may use device codes (OpenAI may require enabling it) |
 | `connect` | `t3 connect link --headless` (see T3 Connect) | `T337_URL https://accounts.t3.codes/device?user_code=XXXX-XXXX`, `T337_CODE XXXX-XXXX` | URL + code |
@@ -344,8 +346,16 @@ laptop, which must reach the CLI on the VM. Two ways:
    `https://{id}-3776.agent37.app<path>` with `X-Agent37-Key`, relaying the response back. The
    relay lives only as long as the job. Verified through the edge with curl; the laptop side is
    to be written.
-2. SSH `-L <port>:127.0.0.1:<port>` over Agent37's SSH tunnel (verified in the spike), as t3boat's
-   `boat.forward` did.
+2. SSH `-L <port>:127.0.0.1:<port>` over Agent37's SSH tunnel (verified in the spike).
+
+The app uses the relay (`machine/relay.rs`): it needs no SSH key on the VM, which a new key reaches
+only a minute or two after it is registered. Tested against a stand-in callback server
+(`machine/tests.rs`); a real vendor's callback through it is **UNVERIFIED** (no accounts). Live,
+`examples/live_e2e.rs` follows `tools.sh login gh` to its device code and cancels it.
+
+The app starts sign-ins with its own job (`agent37::Job` running `exec /root/.t337/tools.sh login
+<what>`, the same lines on its stdout) rather than `tools.sh job`, and stops one by its process
+tree (`ps --ppid`, TERM then KILL), as `job-stop` does.
 
 Either way the laptop port must be free (Codex's is always 1455). One browser sign-in at a
 time: the relay port is shared. The sign-in for a base env

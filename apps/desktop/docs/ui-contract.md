@@ -45,9 +45,9 @@ interface MachineView {
            code?: string | null } | null;
                        // code: the device code to type into the page, when the tool shows one
                        // (`gh auth login` does): shown big with Copy. May be left out
-                       // a sign-in t337 runs there (sign_in_agent, turn_on_connect): instanceId =
-                       // the agent's (match rows by it), null for T3 Connect; name = the agent's
-                       // display name or "T3 Connect", only for showing; step: "Waking…", "Opening sign-in…", then
+                       // a sign-in t337 runs there (sign_in_agent, sign_in_github, turn_on_connect):
+                       // instanceId = the agent's (match rows by it), "github", or null for T3 Connect;
+                       // name = the agent's display name, "GitHub" or "T3 Connect", only for showing; step: "Waking…", "Opening sign-in…", then
                        // "Approve in browser…" once its page is open, then "Finishing…" once
                        // signed in. Shown with Cancel → cancel_login, except while finishing.
                        // One at a time per machine; it does not lock the machine's other controls
@@ -58,13 +58,15 @@ interface MachineView {
                        // there. repoKey = T3's repository key. Paired with none → "No projects yet · Add one"
   keepAwakeUntil: number | null; // when a "keep awake" runs out (unix ms); null when off or until stopped
   keepAwakeForever: boolean; // kept awake until stopped: no auto sleep
-  waiting: boolean; // an agent there waits on the user: resize applies after it next sleeps
+  waiting: boolean; // an agent there waits on the user: a resize waits until it next goes idle
   connect: boolean; // T3 Connect is on: the user's phone or a browser reach it with their T3 account
   disk: {              // its billed disk (the home folder); null while unknown
     usedGb: number; sizeGb: number; maxGb: number; // maxGb = 30
     warning: "nearlyFull" | "atMax" | "growing" | null;
                        // nearlyFull: over 95% while agents work (t337 won't reboot it mid-run to grow it);
-                       // atMax: 30 GB and over 80% full; growing: being grown now (the VM reboots)
+                       // atMax: 30 GB and over 80% full; growing: being grown now (the VM reboots).
+                       // usedGb: of /root, as the watchdog last read it (GB of 10^9 bytes); sizeGb: the
+                       // billed disk. null until the machine was first read running
   } | null;
   github: boolean | null; // gh is signed in there; null while unknown. Not signed in → "Sign in" (sign_in_github)
   fromTemplate: boolean;  // created from the user's base env template
@@ -76,14 +78,16 @@ interface UiState {
   account: { workspace: string | null; balance: number; autoTopUp: boolean } | null; // Agent37 wallet
   machines: MachineView[];
   costs: { today: number; month: number }; // dollars, t337's machines (deleted ones included in their period)
-                                   // and the template. Looked up every 5 min, when a machine starts or stops,
+                                   // and the template, by UTC day as Agent37 bills (settling within 2 h).
+                                   // Looked up every 5 min, when a machine starts or stops,
                                    // and as the panel opens (at most every 30 s)
   settings: { startAtLogin: boolean };
   sizes: { id: "small" | "large"; spec: string; hourly: number }[]; // {id:"small", spec:"2 vCPU · 4 GB", hourly:0.0151}
   diskMonthlyPerGb: number;        // 0.08: disk bills while asleep too
   template: { savedAt: number; sizeGb: number; monthly: number; diskGb: number } | null;
-                                   // the user's one base env template; null: none yet → the list offers "Set up your base env"
-  baseEnv: BaseEnvView | null;     // the setup VM, while one exists (see below)
+                                   // the user's one base env template; null: none yet → the list offers "Set up your base env".
+                                   // Always null until the base env module lands
+  baseEnv: BaseEnvView | null;     // the setup VM, while one exists (see below); null until then too
   mcp: { claudeCode: boolean | null; codex: boolean | null };
                                    // t337 registered as an MCP server in that CLI; null = CLI not installed
                                    // (Settings → "Coding agents" disables its button with a hint)
@@ -131,26 +135,26 @@ interface MachineDetails {
 | `get_state` | – | |
 | `set_api_key` | `{ key }` | checks it with Agent37, then keeps it in the OS keychain; rejects with Agent37's reason |
 | `clear_api_key` | – | forgets the key; machines keep existing on Agent37 |
-| `create_machine` | `{ name, size, template, projects? }` | `template: true` starts it from the user's template (the default when there is one). | resolves when done (~1 min); a `creating` row shows progress meanwhile; at the end T3 Code shows its own "Add backend?" dialog. `projects`: `local_projects` ids, added one after another once it is up (progress in `projects`; a failure notifies) |
+| `create_machine` | `{ name, size, template, projects? }` | `template: true` starts it from the user's template (the default when there is one; rejects when there is none). Resolves when done (~15–30 s); a `creating` row shows progress meanwhile; at the end T3 Code shows its own "Add backend?" dialog. `projects`: `local_projects` ids, added one after another once it is up (progress in `projects`; a failure notifies) |
 | `local_projects` | – | → `{ id, title, path, repoKey, icon: string \| null }[]`: this computer's T3 Code projects that have a git remote (what T3's own "Add to another machine" accepts), pinned first then most recent, read from T3 Code's server with t337's own session. `icon`: favicon as a `data:` URL, null if none (UI shows a letter tile). A project counts as on a machine when one of its `projects` has the same `repoKey` |
-| `add_project` | `{ id, projectId }` | adds that project the way T3 Code's "Add to another machine" does: `projectClone.start` on the machine (clone over HTTPS from its remote, registered as a T3 project, progress in T3 Code too), then its `.env` files via `projects.writeFile`. Resolves once cloned; not a tracked action, the machine's `projects` show progress. A clone the git host refuses rejects with a pointer to T3 Code's Settings → Source control for that machine |
+| `add_project` | `{ id, projectId }` | adds that project the way T3 Code's "Add to another machine" does: `projectClone.start` on the machine (clone over HTTPS from its remote, registered as a T3 project, progress in T3 Code too), then its `.env` files via `projects.writeFile`. Resolves once cloned; not a tracked action, the machine's `projects` show progress. A clone GitHub refuses rejects with a pointer to signing in to GitHub on that machine (`sign_in_github`): its git uses the GitHub login made there |
 | `wake_machine` | `{ id }` | tries again even right after a failed wake |
-| `sleep_machine` | `{ id }` | rejects with "an agent is working" mid-turn; a run waiting only on the user does sleep, an approval it waits on expires if the resume is cold |
+| `sleep_machine` | `{ id }` | drains it; it sleeps on Agent37 a few seconds later. Rejects with "an agent is working" mid-turn; a run waiting only on the user does sleep, and the approval it waits on survives (Agent37 keeps memory) unless the next wake boots cold |
 | `open_machine` | `{ id, thread? }` | brings T3 Code forward, into `thread` (an id from `latest_thread`) if given; re-sends the "add to T3 Code" dialog if not paired |
 | `pair_machine` | `{ id }` | re-sends T3 Code's "add backend" dialog (secondary "Add to T3 Code again") |
 | `sign_in_agent` | `{ id, instanceId }` | instanceId = an `agents` one's with `canSignIn`; resolves `true` once signed in (user finishes in the browser, up to 10 min), `false` when cancelled. Not a tracked action: the machine's `login` shows it |
 | `sign_in_github` | `{ id }` | `gh auth login` there (device code in the browser), then `gh auth setup-git`; resolves `true` once signed in, `false` when cancelled; shown in `login` like an agent sign-in (`name` "GitHub", `instanceId` "github") |
 | `open_terminal` | `{ id }` | a machine's or the base env's id: opens a shell there in the system terminal (Terminal.app on macOS), over Agent37's SSH with t337 as the ProxyCommand |
-| `start_base_env` | `{ edit }` | creates the base env VM (from the template if `edit`) |
+| `start_base_env` | `{ edit }` | creates the base env VM (from the template if `edit`). This and the five base env commands below reject with "not available yet" until the base env module lands |
 | `base_env_step` | `{ step }` | runs that checklist step there; resolves `true` when done, `false` when cancelled |
 | `cancel_base_env_login` | – | |
 | `save_base_env` | – | snapshot as the template, delete the previous template once saved, delete the VM |
 | `discard_base_env` | – | deletes the VM without saving |
 | `delete_template` | – | machines made from it keep running |
-| `turn_on_connect` | `{ id }` | turns on T3 Connect with T3's own `t3 connect login`, then `t3 up --connect`, on the machine: T3's sign-in page opens in the browser, the user approves it, T3 restarts there (no longer cancellable); resolves `true` once other devices can reach it (up to ~15 min), `false` when cancelled; not a tracked action, the machine's `login` shows it. Rejects while an agent works or waits on the user there, before the sign-in and again before the restart (the restart would stop it, or expire the approval it waits on). Details shows "other devices · T3 Connect" with Turn on, or "on" |
+| `turn_on_connect` | `{ id }` | turns on T3 Connect with T3's own `t3 connect link` on the machine, then restarts T3 there under t337's supervisor, which starts the tunnel: T3's sign-in page opens in the browser (its code in `login.code`), the user approves it, T3 restarts (no longer cancellable); resolves `true` once other devices can reach it (up to ~15 min), `false` when cancelled; not a tracked action, the machine's `login` shows it. Rejects while an agent works or waits on the user there, before the sign-in and again before the restart (the restart would stop it, or expire the approval it waits on). Details shows "other devices · T3 Connect" with Turn on, or "on" |
 | `cancel_login` | `{ id }` | ends the sign-in running there (`login`): stops it on the machine, and its keeping the machine awake |
 | `keep_awake` | `{ id, minutes }` | keeps the machine up that long even unused (`null`: until stopped, i.e. no auto sleep; 0 ends it; "Sleep now" ends it too); wakes it if asleep; enforced on the machine, so it holds with the laptop closed. Details has an **Auto sleep** switch (on = `!keepAwakeForever`; off → `null`, on → `0`) and, while auto sleep is on, a one-time "Stay awake for…" (15m · 30m · 1h · 2h) that runs out by itself, with Stop (`0`) while `keepAwakeUntil` is set |
-| `resize_machine` | `{ id, size }` | asleep: applies on next wake; idle: sleeps and wakes onto it now, keeping a "keep awake"; working (an agent or a build), or an agent there waits on the user: applies after it next sleeps, never mid-turn |
+| `resize_machine` | `{ id, size }` | Agent37 resizes only an awake VM, and the resize reboots it (T3 back in ~10 s). Idle or asleep: resized now (woken first if asleep), keeping a "keep awake"; working (an agent or a build), or an agent there waits on the user: resized once it next goes idle, never mid-turn. Resolves once resized, or once the resize is queued |
 | `delete_machine` | `{ id, discard? }` | permanent; UI must confirm first. Rejects while an agent or build works on it, or while its state can't be told yet (e.g. mid-wake); then offer "Delete anyway" = `discard: true`. An agent there waiting on the user doesn't stop it. T3 Code cannot be told to forget a backend, so deleting a paired machine brings T3 Code to the front with a notification naming the entry to remove under Settings → Environments. Its local port is never given to another machine, so that entry can't reach one. Resolves once the machine is gone here; its instance is deleted on Agent37 in the background until Agent37 confirms (retried, also across launches) |
 | `latest_thread` | `{ id }` | → thread id or null: the machine's most recent non-subagent thread; never wakes it. The details footer reads “Open last thread in T3 Code” (“Open T3 Code” if none) and calls `open_machine` with that id |
 | `get_machine_details` | `{ id }` | → `MachineDetails`; should work while asleep (from cache / the Agent37 API, without waking it). Rejection = toast, last data stays |
@@ -160,4 +164,4 @@ interface MachineDetails {
 | `setup_action` | `{ action }` | `"installT3" \| "recheck"` |
 | `quit_app` | – | |
 
-Machines sleep a fixed 3 minutes after their last agent turn (`provision::SLEEP_AFTER_SECS`); there is no setting. New machines default to `small`. Disks start at 10 GB and grow by 5 GB, up to 30 GB, only while idle, once over 80% full.
+Machines sleep a fixed 3 minutes after their last agent turn (`provision::SLEEP_AFTER_SECS`); there is no setting. New machines default to `small`. Disks start at 10 GB (or the template's disk) and grow by 5 GB, up to 30 GB, only while idle, once over 80% full; a notification says when one is over 95% full while agents work, and when one is full at 30 GB.

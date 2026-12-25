@@ -1,7 +1,7 @@
 # The Agent37 platform layer
 
-For whoever ports `machine/*`, `app.rs`, `tray.rs`, `mcp.rs` and `proxy/*` off `boat.rs`. Three
-modules in `src-tauri/src`:
+Three modules in `src-tauri/src` that the rest of the app (`machine/*`, `app.rs`, `tray.rs`,
+`mcp.rs`, `proxy/*`) runs on:
 
 - `agent37`: an async client for Agent37's control plane, exec plane and instance URLs, plus a fake
   Agent37 server for tests.
@@ -12,29 +12,23 @@ modules in `src-tauri/src`:
 Verified facts about the platform are in `/home/user/t337-spike/FINDINGS.md`. Everything listed
 under "Verified live" below ran against the real API.
 
-## Boat → Agent37 at a glance
+## Where the app uses what
 
-| `boat.rs` | Agent37 | Notes |
+| App | Agent37 | Notes |
 | - | - | - |
-| `Boat::locate()`, `account()` | `KeyStore::key()` then `Client::new(&key)`, `client.check_key()` | No CLI and no sign-in: the user pastes a key in setup. `check_key` returns `Valid(Billing)`, `Rejected(reason)` or `Unreachable(reason)` |
-| `create(name, size, snapshot)` | `create_instance(&NewInstance, idempotency_key)` | Pass an idempotency key you saved first, so a retry never makes a second VM. Tag `metadata: {"app": "t337", "machine_id": …}` |
-| `info` / `find` | `instance(id) -> Option<Instance>` | `None` only on 404, never on a failed call |
-| `list()` (`Listing.complete`) | `instances()` / `instances_of("t337")` | One page with every instance (no pagination per the docs). Every successful list is complete |
-| `stop` | `sleep(id)` | Keeps memory; a wake takes about 1 s. `stop(id)` is a cold halt |
-| `resume(id, size)` | `start(id)`, then `resize(id, &Resize{..})` if the size changed | A resize is a cold boot and needs an awake instance |
-| `delete` | `delete_instance(id)` | A 404 counts as deleted |
-| `exec(id, script, timeout)` | `exec(id, &bash(script))` | Sync, at most 900 s. `ExecResult` keeps `exit_code: Option<i32>`, `stdout`, `stderr`, and adds `truncated` |
-| `exec_ok` | `exec_ok(id, &bash(script))` | Same error text: `command on the machine failed (exit N): <end of stderr>` |
-| `exec_detached` + `attach` → `Attached` | `start_job(id, script) -> Job` | `next_line`, `next_url`, `wait` work as on `Attached` |
-| `kill(id, pid)` | `job.kill()` | |
-| `upload(id, local, remote)` | `upload(id, &bytes, remote_path, 0o600)` | Bytes, not a path. Atomic and checked with SHA-256 |
-| `forward(id, port)` → `Forward` | `Ssh::forward_port(id, port, port)` → `ssh::Forward` | Same number on both sides for OAuth callbacks. `forward(id, remote)` picks a free local port |
-| `host_public(id, port)` | `edge_url(id, port)` (keyed) or `create_public_port` (no key) | Every port already has `https://{id}-{port}.agent37.app` |
-| `save_snapshot` / `delete_snapshot` / `named_snapshots` | `snapshot` / `delete_template` / `templates` | Agent37 keeps the disk, so the per-sleep snapshot isn't needed |
-| `usage_since(id, since)` | `usage(from, to)` → `Usage.row(id)` | UTC days, lagging up to 2 h. Snapshot storage is billed in a row keyed by `snapshot_id` |
-| `starts()`, `extend_trial` | none | Agent37 has no start limits and no trial lifetime. The limits it does have are `Billing.memory_limit_gb` and `instance_limit` |
-| `boat::plain(&e)` | `agent37::plain(&e)` | Same role and shape: context first, then Agent37's refusal in plain words |
-| `refused(&e, code)` (private) | `agent37::is_code(&e, code)`, `is_not_found`, `status`, `is_network` | |
+| Setup (`app::check_setup`, `set_api_key`) | `KeyStore::key()`, `Client::new(&key)`, `check_key()` | `check_key` returns `Valid(Billing)`, `Rejected(reason)` or `Unreachable(reason)`. Then `Ssh::ensure_key()` |
+| The wallet (`tray.rs`) | `billing()` | `balance_usd`, `auto_top_up` |
+| Create (`provision::create`) | `create_instance(&NewInstance, key)`, `create_public_port(id, 3775, …)`, `upload` + `exec_named_ok` | The key is the create's tag, also in `metadata.machine`, so a retry never makes a second VM |
+| Power (`App::poll_power`) | `instances_of(tag)`, `instance(id)` | `None` only on 404, never on a failed call |
+| Wake / sleep (`machine/mod.rs`) | `start(id)` / `sleep(id)` | A wake takes about 1 s; `memory_lost()` says it booted fresh |
+| Resize, disk growth (`machine/resize.rs`) | `resize(id, &Resize{..})` | Needs an awake VM; a cold boot. `still_updating` means poll |
+| Delete (the reaper) | `delete_instance(id)`, then `instance(id)` until `None` | A 404 counts as deleted |
+| Provision, upgrades, tools (`provision.rs`, `signin.rs`) | `upload`, `exec_named_ok`, `exec_ok` | Errors read `command on the machine failed (exit N): <end of stderr>` |
+| Sign-ins (`login.rs`) | `start_job` → `Job` (`next_line`, `finish`, `remove`) | Stopped by its process tree, not `job.kill()`: a CLI under `script` runs in a session of its own |
+| T3 and the watchdog (`machine/mod.rs`, `proxy/*`) | `edge_url(id, port)` with `KEY_HEADER` | Through the app's own `reqwest::Client` (no overall timeout, no redirects), and `upstream::Endpoint` for WebSockets |
+| Costs (`App::refresh_costs`) | `usage(today, today)`, `usage(month start, today)` → `Usage.row(id)` | UTC days, lagging up to 2 h. Snapshot storage is billed in a row keyed by `snapshot_id` |
+| Terminals (`App::open_terminal`) | `Ssh::open_terminal(id, title)` | |
+| Errors shown to the user | `agent37::plain(&e)` | Context first, then Agent37's refusal in plain words |
 
 ## Client
 
@@ -154,6 +148,7 @@ is `None` and `message` is the page title).
 let mut job = a37.start_job(id, &login_script).await?;   // bash script, in $HOME, no stdin
 let url = job.next_url().await?;                          // first https:// in stdout
 job.wait().await?;                                        // Err(last stderr line, else last stdout line)
+job.finish().await?;                                      // wait() that keeps the job, to remove it after
 job.kill().await?;                                        // SIGTERM to the group, SIGKILL after 2 s
 job.remove().await?;                                      // delete its files (they can hold sign-in URLs)
 ```
@@ -183,7 +178,8 @@ exit code, written by rename as the job ends).
 
 `upload(id, &bytes, path, mode)`:
 
-1. Sends 512 KiB chunks as base64 in exec bodies, 4 at a time. That's about 700 KB per call against
+1. Sends 512 KiB chunks as base64 in exec bodies, in groups of 4 (not a buffered stream: the
+   compiler won't call one of borrowing futures `Send`, rust-lang/rust#102211). That's about 700 KB per call against
    the 1 MB body limit: a 990 KiB command ran and 1100 KiB was refused, verified.
 2. Writes each chunk to a part file of its own, so a retried chunk is harmless.
 3. A final named exec joins the parts, checks the SHA-256, sets `mode` and moves the file into
@@ -191,8 +187,8 @@ exit code, written by rename as the job ends).
 4. On failure it removes its temp files and leaves the old file alone.
 
 The base64 shows briefly in `ps` on the VM, which only root can see there. It never appears in this
-computer's process list. `provision.rs` should upload its script (which holds the watchdog secret)
-this way and then `exec_ok("bash /path")`, as it does with boat today. Expect about 2.5 s for
+computer's process list. `provision.rs` uploads its script (which holds the watchdog secret)
+this way and then runs it once with `exec_named_ok("bash /path", name)`. Expect about 2.5 s for
 1.5 MB. Over 100 MB, use ssh instead (`ssh.command(id)` with stdin piped: 10.5 MB in 2.3 s,
 verified).
 
@@ -297,6 +293,8 @@ fake.calls();                                              // ["POST /v1/instanc
   `set_billing`/`set_usage` control the wallet and spend. Create is refused with 402
   `insufficient_balance` under one day of running rate, and 409 `instance_limit_reached` past
   `memory_limit_gb`.
+- **`ExecReply::Run(command)`** runs another command in the local shell, sync or background as the
+  call asked: for commands that name VM paths (`/root/.t337/tools.sh login gh` → a stand-in script).
 - **Not faked.** The fake's `edge` endpoint is a placeholder (`http://<addr>/edge/{id}/{port}`).
   For proxy tests, build a `Client::with_endpoints` whose `edge` pattern points at your own local
   T3 stand-in, for example `http://127.0.0.1:<port>`, with `{id}`/`{port}` in a path if you need
@@ -329,23 +327,25 @@ clock from this Linux box:
 Total spend across all runs was under $0.005. Nothing was left behind: instances, templates and SSH
 keys were checked afterwards.
 
-## Porting notes
+### The app, end to end
 
-- **Setup** (`app::check_setup`). Replace `InstallBoat`/`SignInBoat` with "no key" (paste one, then
-  `check_key`, then `KeyStore::save`). Then run `Ssh::ensure_key()`.
-- **Provisioning.**
-  - Runs as root with `$HOME=/root`, and there's no systemd (FINDINGS §14).
-  - T3 must listen on 0.0.0.0. `upstream_url` becomes `edge_url(id, 3773)` and the proxy sends
-    `X-Agent37-Key`: use `edge_ws_request`, or add `KEY_HEADER` to the requests `proxy/upstream.rs`
-    builds.
-  - Use `exec_named_ok` for steps that must not run twice.
-- **Listing.** A successful `instances()` is complete, so a machine missing from it is gone. Filter
-  with `instances_of("t337")`; the workspace may hold others' instances.
-- **Sleeping and waking.** Close upstream sockets before sleeping: any bytes keep an auto-sleep VM
-  awake. A frame sent on an old socket doesn't wake the VM. Wake explicitly with `start` (about 1 s),
-  then send.
-- **Resize.** The VM must be awake, the resize reboots it cold, and jobs and T3 restart.
-  `still_updating` means poll.
-- **Errors.** Use `agent37::plain` wherever `boat::plain` was used.
-- **Tests.** `machine/*` tests that used fake `boat` shell scripts can use `FakeAgent37` instead. Its
-  local-shell exec runs `provision.sh`-style scripts if they use `$HOME` and not `/root`.
+`cargo run --example live_e2e` with `T337_AGENT37_KEY` set drives `App` itself (no tray, a
+stand-in `t3` for the desktop app's version) on one small VM `t337-dev-p3-*` with metadata
+`app: t337-dev`, and deletes only what it made. It passed twice in full on 2026-12-25 (three
+earlier runs found the bugs fixed in the commit that added it):
+
+| Step | Time |
+| - | - |
+| create: VM, keepalive port, provision.sh (T3 0.1.17 installed), T3 answering | 19.0 / 25.5 s |
+| T3 through the proxy on localhost: descriptor, pairing, shell over HTTP / `server.getConfig` on a WebSocket | 1.2 s / 0.8–1.0 s |
+| "Sleep now" → drain, capture, ack, drained, `/sleep-check`, sleep API → `sleeping` | 9.8 / 10.5 s (the sleep call itself 0.7–2.0 s) |
+| asleep: the shell served from the capture, VM still `sleeping` after | 0.17 s |
+| still `sleeping` 40 s later with T3 Code's socket open | |
+| a request through the proxy wakes it (start, T3 answering, `/activity`, session) and is answered; T3 kept its pid | 2.4 / 4.0 s (wake alone 2.1–4.2 s over four runs) |
+| GitHub sign-in: gh installed, `tools.sh login gh` as a job to its device code, cancelled, no `gh` left | 4.0–5.8 s |
+| resize small → large: cold boot, T3 answering again | 7.5 / 11.5 s |
+| /root filled to 86% while idle → disk grown 10 → 15 GB (`df` 15G) | 24.9 / 37.9 s from the fill |
+| delete: refused while the boot's CPU still counted as busy, then deleted and confirmed gone | 21.7 s |
+
+All five runs together spent $0.0037 by the wallet (compute settles within 2 h). Nothing was left:
+`instances_of("t337-dev")` held none of the run's instances after each.

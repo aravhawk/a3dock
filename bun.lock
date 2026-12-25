@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "t3boat",
+      "name": "t337",
     },
     "apps/desktop": {
       "name": "@t337/desktop",
