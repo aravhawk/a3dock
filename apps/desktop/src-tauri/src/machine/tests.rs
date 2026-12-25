@@ -19,6 +19,8 @@ pub(crate) struct Stand {
     pub status: Value,
     /// T3 doesn't answer: booted without its supervisor.
     pub t3_down: bool,
+    /// The watchdog doesn't answer: dead, or crash-looping.
+    pub watchdog_down: bool,
     /// The shell's sequence: captures check it against the manifest.
     pub sequence: u64,
     /// Upstream WebSockets open now, and ever.
@@ -52,6 +54,7 @@ pub(crate) async fn serve_stand() -> (String, Stage) {
         keyless: 0,
         status: status("active", false),
         t3_down: false,
+        watchdog_down: false,
         sequence: 7,
         sockets: 0,
         sockets_opened: 0,
@@ -96,6 +99,10 @@ async fn answer(stage: Stage, req: Request) -> Response {
     }
     s.requests.push(line);
     let json = |v: Value| axum::Json(v).into_response();
+    const WATCHDOG: [&str; 6] = ["/status", "/activity", "/keep-awake", "/drain", "/sleep-ack", "/sleep-check"];
+    if s.watchdog_down && WATCHDOG.contains(&req.uri().path()) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     match req.uri().path() {
         "/.well-known/t3/environment" | "/api/auth/session" if s.t3_down => StatusCode::BAD_GATEWAY.into_response(),
         "/.well-known/t3/environment" => json(json!({ "environmentId": "env" })),
@@ -660,6 +667,63 @@ async fn a_keepalive_repair_that_failed_is_made_again() {
     let ports = h.fake.instance(&h.machine.id()).unwrap().public_ports;
     let url = ports.iter().find(|p| p.port == provision::KEEPALIVE_PORT).map(|p| p.url.clone());
     assert_eq!(Some(h.machine.record().keepalive_url), url);
+}
+
+/// The watchdog dies (a crash loop after an upgrade): after a few minutes of failed polls it is
+/// provisioned again, once. Still dead, the user is told once, its stale countdown is no longer
+/// shown, and the machine is put to sleep through Agent37 once nothing runs in T3 and nobody
+/// used it. T3 Code's socket stays open on what it was shown, rather than reconnecting (and
+/// waking the machine again).
+#[tokio::test]
+async fn a_dead_watchdog_is_reinstalled_then_the_app_sleeps_the_machine() {
+    let mut h = harness("dead-watchdog", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    h.machine.update_record(|r| r.local_port = port);
+    h.machine.prime().await.unwrap();
+    let proxy = tokio::spawn(crate::proxy::serve(h.machine.clone()));
+    let mut client = open_client(port).await;
+    until("the upstream socket", 5, || h.stage.lock().unwrap().sockets == 1).await;
+    h.machine.on_watchdog_status(serde_json::from_value(status("active", false)).unwrap()).await;
+    h.stage.lock().unwrap().watchdog_down = true;
+    let run = tokio::spawn(h.machine.clone().run());
+    until("its status called stale", 10, || h.machine.watchdog_unanswered()).await;
+    until("provisioned again", 20, || h.ran("bash /tmp/t337-provision-")).await;
+    assert!(!h.machine.unwatched(), "it gets its chance first");
+    until("given up on", 20, || h.machine.unwatched()).await;
+    assert_eq!(h.notifications(), ["dev's watchdog isn't answering"]);
+    until("asleep", 20, || h.machine.power() == Power::Stopped).await;
+    assert!(h.called("sleep"));
+    assert!(h.requested("GET /api/orchestration/shell"), "T3 was asked what runs first");
+    assert_eq!(h.ran.lock().unwrap().iter().filter(|c| c.starts_with("bash /tmp/t337-provision-")).count(), 1);
+    assert!(h.notifications().is_empty(), "told once");
+    until("the upstream closed", 5, || h.stage.lock().unwrap().sockets == 0).await;
+    let ping = tokio_tungstenite::tungstenite::Message::text(json!({"_tag": "Ping"}).to_string());
+    futures_util::SinkExt::send(&mut client, ping).await.unwrap();
+    assert_eq!(next_frame(&mut client).await["_tag"], "Pong", "still open");
+    assert!(!h.called("start"), "nothing woke it");
+    run.abort();
+    proxy.abort();
+}
+
+/// A watchdog that comes back once provisioned again: nobody is told, and polling goes on.
+#[tokio::test]
+async fn a_watchdog_provisioning_brings_back_is_followed_again() {
+    let mut h = harness("watchdog-back", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.stage.lock().unwrap().watchdog_down = true;
+    let stage = h.stage.clone();
+    h.fake.on_exec(move |_, cmd, _| {
+        if cmd.starts_with("bash /tmp/t337-provision-") {
+            stage.lock().unwrap().watchdog_down = false;
+        }
+        None
+    });
+    let run = tokio::spawn(h.machine.clone().run());
+    until("provisioned again", 20, || h.ran("bash /tmp/t337-provision-")).await;
+    until("answering again", 15, || !h.machine.watchdog_unanswered() && h.machine.watchdog_status().is_some()).await;
+    assert!(!h.machine.unwatched());
+    assert!(h.notifications().is_empty());
+    assert_eq!(h.machine.power(), Power::Running);
+    run.abort();
 }
 
 /// A `tools.sh` whose `login` prints what the real one does for `what`.

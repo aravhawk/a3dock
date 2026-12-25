@@ -657,8 +657,9 @@ impl Session {
             return Ok(None);
         }
         // A network blip, or a sleep the client may have missed the end of (the laptop slept
-        // too): let T3 Code reconnect and resync.
-        if power != Power::Stopped || self.m.fresh_capture().is_none() {
+        // too): let T3 Code reconnect and resync. Put to sleep by this app without a watchdog
+        // (no capture), the client was live through the drop: its view holds, as with a capture.
+        if power != Power::Stopped || (self.m.fresh_capture().is_none() && !self.m.slept_unwatched()) {
             return Ok(Some("upstream lost".into()));
         }
         // The machine went to sleep under an open socket, the way the proxy saw it: the

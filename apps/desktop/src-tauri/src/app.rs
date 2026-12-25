@@ -1014,6 +1014,8 @@ fn view(m: &MachineRuntime) -> MachineView {
         (Power::Missing, _) => (Missing, "Deleted on Agent37".to_owned()),
         _ if m.resizing().is_some_and(|r| r.disk) => (Waking, "Growing its disk · back in a few seconds".to_owned()),
         _ if m.resizing().is_some() => (Waking, "Resizing · back in a few seconds".to_owned()),
+        // Its last status, a countdown maybe, is stale: none shown.
+        (Power::Running, _) if m.watchdog_unanswered() => (Idle, "Watchdog not answering".to_owned()),
         (Power::Running, Some(w)) if w.agents_unknown => (Working, "T3 not answering · stays up 30m max".to_owned()),
         (Power::Running, Some(w)) if w.cpu_busy => (Working, "Working · busy CPU".to_owned()),
         (Power::Running, Some(w)) if w.busy => (Working, working_line(w.working_threads, w.working_subagents)),
@@ -1045,7 +1047,7 @@ fn view(m: &MachineRuntime) -> MachineView {
         }
         (Power::Unknown, _) => (Unknown, "Checking".to_owned()),
     };
-    let running_watchdog = watchdog.as_ref().filter(|_| m.power() == Power::Running);
+    let running_watchdog = watchdog.as_ref().filter(|_| m.power() == Power::Running && !m.watchdog_unanswered());
     MachineView {
         id: r.id.clone(),
         name: r.name.clone(),

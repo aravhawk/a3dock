@@ -59,6 +59,15 @@ const LINK_CHECK: Duration = Duration::from_secs(10 * 60);
 /// than Agent37's own sleep of a drained VM (300-360 s after the last edge traffic), so the
 /// retries can't keep it up. That sleep is the fallback.
 const SLEEP_RETRY: Duration = Duration::from_secs(7 * 60);
+/// The watchdog not answering this long: its last status is no longer shown.
+const WATCHDOG_STALE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// Not answering this long while Agent37 lists the machine running: dead or crash-looping. It is
+/// provisioned again (live), once; still not answering this long after, the user is told and
+/// this app looks after the machine's sleep itself.
+const WATCHDOG_DEAD: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 3 * 60 });
+/// Without a watchdog: how often this app asks it again, and checks whether the machine can
+/// sleep. Further apart than Agent37's idle window, so these requests can't keep it up.
+const UNWATCHED_POLL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 * 60 });
 /// Drained this long, the sleep call failed, and still up: Agent37's own sleep didn't come
 /// either. The user is told once.
 const OVERDUE_SLEEP: Duration = Duration::from_secs(8 * 60);
@@ -217,6 +226,19 @@ pub enum Event {
     Notify { title: String, body: String },
 }
 
+/// How the watchdog answers, while it doesn't.
+#[derive(Clone, Debug, Default)]
+struct WatchdogHealth {
+    /// The first failed poll of the current run of them; none while it answers.
+    failing_since: Option<Instant>,
+    /// Provisioned again for this run of failures, at this time.
+    repaired_at: Option<Instant>,
+    /// It didn't answer after that either: this app looks after the machine's sleep.
+    given_up: bool,
+    /// Without it: the last poll and check.
+    last_unwatched: Option<Instant>,
+}
+
 /// What every machine shares: Agent37, the desktop app, settings and the app's event channel.
 pub struct Shared {
     pub a37: Client,
@@ -280,6 +302,12 @@ pub struct MachineRuntime {
     /// As Agent37 last listed it.
     instance: Mutex<Option<Instance>>,
     watchdog: Mutex<Option<WatchdogStatus>>,
+    watchdog_health: Mutex<WatchdogHealth>,
+    /// The user was told its watchdog stopped answering: once per launch.
+    watchdog_dead_told: Mutex<bool>,
+    /// This app put it to sleep without its watchdog (no capture), with T3 Code's sockets live
+    /// through the drop: their view of the machine holds while it sleeps.
+    slept_unwatched: Mutex<bool>,
     /// The watchdog last said its wake cron is in place: Agent37 wakes the VM for work due, this
     /// app needn't.
     wake_cron_scheduled: Mutex<bool>,
@@ -326,6 +354,9 @@ impl MachineRuntime {
             slept_at: Mutex::new(None),
             instance: Mutex::new(None),
             watchdog: Mutex::new(None),
+            watchdog_health: Mutex::new(WatchdogHealth::default()),
+            watchdog_dead_told: Mutex::new(false),
+            slept_unwatched: Mutex::new(false),
             wake_cron_scheduled: Mutex::new(false),
             waking: tokio::sync::Mutex::new(()),
             attempt: tokio::sync::Mutex::new(()),
@@ -401,6 +432,8 @@ impl MachineRuntime {
         if changed {
             if p != Power::Running {
                 *self.watchdog.lock().unwrap() = None;
+                // Counted again once it runs: a wake restarts the watchdog too.
+                *self.watchdog_health.lock().unwrap() = WatchdogHealth::default();
             }
             if matches!(p, Power::Stopped | Power::Missing) {
                 *self.quiet.lock().unwrap() = None;
@@ -417,6 +450,21 @@ impl MachineRuntime {
 
     pub fn watchdog_status(&self) -> Option<WatchdogStatus> {
         self.watchdog.lock().unwrap().clone()
+    }
+
+    /// The watchdog hasn't answered for a while: its last status (a countdown) is stale.
+    pub fn watchdog_unanswered(&self) -> bool {
+        self.watchdog_health.lock().unwrap().failing_since.is_some_and(|t| t.elapsed() >= WATCHDOG_STALE)
+    }
+
+    /// The watchdog is dead even after provisioning it again: this app looks after the sleep.
+    pub fn unwatched(&self) -> bool {
+        self.watchdog_health.lock().unwrap().given_up
+    }
+
+    /// Put to sleep by this app without its watchdog, T3 Code's sockets live through the drop.
+    pub fn slept_unwatched(&self) -> bool {
+        *self.slept_unwatched.lock().unwrap()
     }
 
     /// Why the last wake failed, until one succeeds or T3 answers anyway.
@@ -669,6 +717,7 @@ impl MachineRuntime {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         self.end_quiet();
+        *self.slept_unwatched.lock().unwrap() = false;
         // From here on the machine runs: whatever it slept with is history. A sleep the proxy
         // did not see may have outdated the recorded reads too.
         if !fresh {
@@ -1013,6 +1062,10 @@ impl MachineRuntime {
         if !self.awake_now().await? {
             return Ok(());
         }
+        if self.unwatched() {
+            // No watchdog to drain it: asked for, so put to sleep as it is.
+            return self.sleep_unwatched().await;
+        }
         let s = self.watchdog_post("/drain", json!({})).await?;
         // Any use now calls the sleep off: the next user action must reach the watchdog.
         *self.last_heartbeat.lock().unwrap() = None;
@@ -1181,6 +1234,139 @@ impl MachineRuntime {
         }
     }
 
+    /// Puts the machine to sleep without its watchdog: no capture, so T3 Code's sockets keep what
+    /// they were shown, and anything new that needs the machine wakes it.
+    async fn sleep_unwatched(&self) -> Result<()> {
+        let _guard = self.waking.lock().await;
+        if self.power() != Power::Running {
+            return Ok(());
+        }
+        let id = self.id();
+        tracing::info!("putting {id} to sleep without its watchdog");
+        *self.slept_unwatched.lock().unwrap() = true;
+        *self.sleeping.lock().unwrap() = true;
+        self.set_power(Power::Stopping);
+        let slept = self.shared.a37.sleep(&id).await;
+        *self.sleeping.lock().unwrap() = false;
+        let power = self.refresh_power().await;
+        match slept {
+            Err(e) if !matches!(power, Ok(Power::Stopped)) => {
+                *self.slept_unwatched.lock().unwrap() = false;
+                if !matches!(power, Ok(Power::Running)) {
+                    self.set_power(Power::Unknown);
+                }
+                Err(e.context("putting the machine to sleep on Agent37"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// T3 lists no agent run in flight and no background work: what the watchdog checks, read
+    /// through the edge. Coarser: a run waiting on a person counts as running here.
+    async fn t3_idle(&self) -> Result<bool> {
+        const LIVE: [&str; 5] = ["queued", "preparing", "starting", "running", "waiting"];
+        let shell = self.shell_snapshot().await?;
+        let Some(threads) = shell["threads"].as_array() else { bail!("T3's shell lists no threads") };
+        Ok(threads.iter().all(|t| {
+            t["activeRunId"].is_null()
+                && t["activityRunStatus"].is_null()
+                && !LIVE.contains(&t["status"].as_str().unwrap_or_default())
+                && t["pendingBackgroundTasks"].as_array().is_none_or(|a| a.is_empty())
+        }))
+    }
+
+    /// A poll of the watchdog failed while Agent37 lists the machine running. After
+    /// `WATCHDOG_DEAD` it is provisioned again, live (the scripts and the watchdog's config
+    /// written anew, the watchdog restarted under the supervisor; T3 untouched); still dead
+    /// `WATCHDOG_DEAD` after that, the user is told once and this app looks after the sleep.
+    async fn on_watchdog_failure(&self) {
+        let running_on_agent37 = self.instance().is_some_and(|i| i.status == Status::Running);
+        let (since, repaired_at, given_up) = {
+            let mut h = self.watchdog_health.lock().unwrap();
+            let since = *h.failing_since.get_or_insert_with(Instant::now);
+            (since, h.repaired_at, h.given_up)
+        };
+        // Its last status, a countdown maybe, is stale from here on.
+        self.shared.changed();
+        if !running_on_agent37 || given_up {
+            return;
+        }
+        match repaired_at {
+            None if since.elapsed() >= WATCHDOG_DEAD => {
+                self.watchdog_health.lock().unwrap().repaired_at = Some(Instant::now());
+                tracing::warn!("the watchdog on {} hasn't answered for {:?}: provisioning it again", self.id(), since.elapsed());
+                if let Err(e) = self.provision(None).await {
+                    tracing::warn!("provisioning {} again: {e:#}", self.id());
+                }
+            }
+            Some(at) if at.elapsed() >= WATCHDOG_DEAD => {
+                tracing::warn!("the watchdog on {} still doesn't answer: t337 looks after its sleep", self.id());
+                {
+                    let mut h = self.watchdog_health.lock().unwrap();
+                    h.given_up = true;
+                    h.last_unwatched = None;
+                }
+                if !std::mem::replace(&mut *self.watchdog_dead_told.lock().unwrap(), true) {
+                    self.shared.notify(
+                        format!("{}'s watchdog isn't answering", self.record().name),
+                        "t337 reinstalled it and it still doesn't answer, so t337 can't see what runs there. \
+                         It puts the machine to sleep once nothing runs in T3 and nobody has used it for 3 minutes. \
+                         While this computer sleeps, Agent37 may put it to sleep mid-run.",
+                    );
+                }
+                self.shared.changed();
+            }
+            _ => {}
+        }
+    }
+
+    /// The watchdog answered: whatever was wrong is over.
+    fn on_watchdog_answer(&self) {
+        let was = std::mem::take(&mut *self.watchdog_health.lock().unwrap());
+        if was.failing_since.is_some() {
+            if was.given_up || was.repaired_at.is_some() {
+                tracing::info!("the watchdog on {} answers again", self.id());
+            }
+            self.shared.changed();
+        }
+    }
+
+    /// Without its watchdog, every `UNWATCHED_POLL`: asks it again, and puts the machine to sleep
+    /// once nothing runs in T3 and nobody used it through t337 for the idle window. False: not
+    /// due yet.
+    async fn unwatched_tick(&self) -> bool {
+        {
+            let mut h = self.watchdog_health.lock().unwrap();
+            if h.last_unwatched.is_some_and(|t| t.elapsed() < UNWATCHED_POLL) {
+                return false;
+            }
+            h.last_unwatched = Some(Instant::now());
+        }
+        // Agent37 may have put it to sleep meanwhile: a request through the edge would wake it.
+        if !matches!(self.refresh_power().await, Ok(Power::Running)) {
+            return true;
+        }
+        if let Ok(s) = self.watchdog_get("/status").await {
+            self.on_watchdog_answer();
+            self.on_watchdog_status(s).await;
+            return true;
+        }
+        let unused = self.since_user_action().is_none_or(|d| d.as_secs() >= provision::SLEEP_AFTER_SECS);
+        if !unused {
+            return true;
+        }
+        match self.t3_idle().await {
+            Ok(true) => {
+                if let Err(e) = self.sleep_unwatched().await {
+                    tracing::warn!("{e:#}");
+                }
+            }
+            Ok(false) => tracing::info!("{} has no watchdog, and T3 lists work running: it stays up", self.id()),
+            Err(e) => tracing::warn!("reading T3's shell on {}: {e:#}", self.id()),
+        }
+        true
+    }
+
     /// Background loop: follows the machine's watchdog while it runs, and acts on what it says.
     pub async fn run(self: Arc<Self>) {
         let unprimed = {
@@ -1258,11 +1444,14 @@ impl MachineRuntime {
                 }
                 // Retries a send that failed during the wake.
                 self.flush_deferred_commands().await;
-                if !self.is_quiet() {
+                if self.unwatched() {
+                    self.unwatched_tick().await;
+                } else if !self.is_quiet() {
                     overdue_told = false;
                     match self.watchdog_get("/status").await {
                         Ok(s) => {
                             watchdog_failures = 0;
+                            self.on_watchdog_answer();
                             if was_busy && !s.busy {
                                 // The turn's last edits may have landed after the last busy poll.
                                 self.cache.lock().unwrap().bump_epoch();
@@ -1272,7 +1461,10 @@ impl MachineRuntime {
                             was_busy = s.busy;
                             self.after_status(s, &mut last_upgrade, &mut last_stage).await;
                         }
-                        Err(_) => watchdog_failures += 1,
+                        Err(_) => {
+                            watchdog_failures += 1;
+                            self.on_watchdog_failure().await;
+                        }
                     }
                 }
                 // Drained, by this poll or before: asleep within seconds, not Agent37's minutes.
