@@ -27,7 +27,8 @@ not on Tauri or `app.rs`.
 | `refresh()` | | Re-checks `tools.sh status`; the caller decides when |
 
 One operation runs at a time (start, step, save, delete, resume); another is refused with a plain
-message. `discard` cancels a running start or step and waits for it, but is refused during a save.
+message. `discard` cancels a running start or step and waits for it, but is refused during a save,
+including one that `resume_on_launch` is finishing.
 `delete_template` also runs beside a sign-in. Operations run in tasks of their own, so dropping the
 returned future (a closed window) doesn't abandon them half way.
 
@@ -56,7 +57,7 @@ returned future (a closed window) doesn't abandon them half way.
 ```
 
 `failed` also covers a saved base env whose VM couldn't be deleted (Discard or Save deletes it)
-and a launch that couldn't reach Agent37 (the next `refresh` tries again).
+and a launch that couldn't reach Agent37 about a recorded base env (the next `refresh` tries again).
 
 ## Steps
 
@@ -107,10 +108,22 @@ sign-in job) and `staleTemplates`. `JsonFile(path)` keeps it in a file of its ow
 `resume_on_launch` looks for an instance with `app: t337`, `role: baseenv`:
 
 - Found: adopts it, stops a leftover sign-in, finishes an unfinished install, starts it if stopped.
-- Recorded but gone: forgets it. A failed list call keeps the record.
+- Recorded but gone: forgets it.
+- Recorded with no instance id (the create was never answered) and not listed: kept for 5 minutes
+  from the create (`Options::create_grace`), shown as `creating`, and looked for again by
+  `refresh`. Discarding it in that time forgets it, and a VM that appears afterwards is adopted at
+  the next launch.
+- A failed list call keeps the record, and `refresh` tries again, with or without a record. Until a
+  lookup succeeds, `start` without a record looks first and creates nothing if it can't.
 - A save was interrupted: finishes it if the snapshot exists, otherwise goes back to ready.
 
-The base env and template belong to the workspace key. Keep one `BaseEnv` per key.
+**One base env per workspace, on purpose.** Discovery goes by `app` and `role` alone, so that a lost
+record still finds the VM. A second computer using the same Agent37 key therefore adopts a base env
+started on the first, when it launches without a record of its own. It can then run sign-ins on it,
+save it or discard it. The template record is local, so each computer keeps its own.
+
+The base env and template belong to the workspace key. Keep one `BaseEnv` per key, and see
+"Changing the key" below.
 
 ## Wiring (tray.rs)
 
@@ -120,6 +133,7 @@ use crate::baseenv::{BaseEnv, BaseEnvView, JsonFile, StepId, TemplateView};
 use crate::ssh::Ssh;
 
 // In `Ui`:      base_env: Mutex<Option<BaseEnv>>,
+//               base_env_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
 // In `UiState`: template: Option<TemplateView>, base_env: Option<BaseEnvView>,
 // In `Ui::state()`:
 let (base_env, template) = self.base_env.lock().unwrap().as_ref().map(|b| b.view()).unwrap_or_default();
@@ -130,8 +144,20 @@ impl Ui {
     }
 }
 
+/// Call before dropping the key (sign-out, or a new key).
+fn stop_base_env_manager(handle: &AppHandle) {
+    let ui = handle.state::<Ui>();
+    for task in ui.base_env_tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
+    if let Some(env) = ui.base_env.lock().unwrap().take() {
+        env.cancel_login();
+    }
+}
+
 /// Call from `init`, once the key is known.
 fn start_base_env_manager(handle: &AppHandle, client: Client) -> anyhow::Result<()> {
+    stop_base_env_manager(handle);
     let data_dir = handle.path().app_data_dir()?;
     let changed = handle.clone();
     let env = BaseEnv::new(
@@ -143,22 +169,23 @@ fn start_base_env_manager(handle: &AppHandle, client: Client) -> anyhow::Result<
     )?;
     *handle.state::<Ui>().base_env.lock().unwrap() = Some(env.clone());
     let resume = env.clone();
-    tauri::async_runtime::spawn(async move {
+    let resuming = tauri::async_runtime::spawn(async move {
         if let Err(e) = resume.resume_on_launch().await {
             tracing::warn!("resuming the base env: {e:#}");
         }
     });
-    let handle = handle.clone();
-    tauri::async_runtime::spawn(async move {
+    let panel = handle.clone();
+    let refreshing = tauri::async_runtime::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
         loop {
             tick.tick().await;
-            let shown = handle.get_webview_window(PANEL).is_some_and(|p| p.is_visible().unwrap_or(false));
+            let shown = panel.get_webview_window(PANEL).is_some_and(|p| p.is_visible().unwrap_or(false));
             if shown && let Err(e) = env.refresh().await {
                 tracing::debug!("checking the base env: {e:#}");
             }
         }
     });
+    handle.state::<Ui>().base_env_tasks.lock().unwrap().extend([resuming, refreshing]);
     Ok(())
 }
 
@@ -213,6 +240,13 @@ fn open_terminal(ui: State<'_, Ui>, id: String) -> Res {
 ```
 
 `machine.name()` and `ssh` stand for whatever the ported `app.rs` offers.
+
+**Changing the key.** Without `stop_base_env_manager`, the old refresh loop keeps the old manager
+alive, and two managers overwrite each other's `baseenv.json`. Stopping it does not end an operation
+already running: a start, sign-in step or save finishes on the old manager and can still write the
+file. So refuse to change the key while the view's state is `creating` or `saving`, or a sign-in is
+open. If the new key belongs to another workspace, delete `baseenv.json` after stopping, because its
+records name things in the old one.
 
 **Creating a machine from the template:** take `template_record()`, use
 `NewInstance::vm(&t.name, size.resources(disk.max(t.disk_gb)))` with `kind = None`, then provision
