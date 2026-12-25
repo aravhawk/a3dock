@@ -3,6 +3,8 @@
 use super::*;
 use crate::agent37::fake::{ExecReply, FakeAgent37};
 use crate::agent37::{ExecResult, Resources, Usage, UsageRow};
+use crate::baseenv::tests::FakeForwarder;
+use crate::baseenv::{LoginPhase, Persisted, StepId};
 use crate::machine::tests::{client, desktop, script_vm, serve_stand, temp_dir, Ran};
 use axum::http::Method;
 use serde_json::json;
@@ -53,16 +55,32 @@ impl Drop for Launched {
 
 /// The app on a fake Agent37 with `state` saved from an earlier launch.
 async fn launch(test: &str, fake: FakeAgent37, state: Option<State>) -> Launched {
+    launch_with(test, fake, state, Persisted::default()).await
+}
+
+/// Also with `base_env` saved by an earlier launch's base env. Its VM runs the stub `tools.sh`
+/// in the fake's home, and no SSH.
+async fn launch_with(test: &str, fake: FakeAgent37, state: Option<State>, base_env: Persisted) -> Launched {
     let dir = temp_dir(test);
     if let Some(state) = state {
         Store::new(&dir).save(&state).unwrap();
     }
+    JsonFile(dir.join(BASE_ENV_FILE)).save(&base_env).unwrap();
     let (url, stage) = serve_stand().await;
     let ran = Ran::default();
     script_vm(&fake, &stage, &ran);
     let (tx, events) = mpsc::unbounded_channel();
-    let app = App::new(client(&fake, &url), desktop(&dir, "1.0"), dir.clone(), tx, "t337-test").unwrap();
+    let setup = BaseEnvSetup { forwarder: Arc::new(FakeForwarder::default()), options: crate::baseenv::tests::options(&fake) };
+    let app = App::with_base_env(client(&fake, &url), desktop(&dir, "1.0"), dir.clone(), tx, "t337-test", Some(setup)).unwrap();
     Launched { fake, app, dir, ran, _events: events }
+}
+
+fn template(name: &str, snapshot_id: &str, disk_gb: u32) -> TemplateRecord {
+    TemplateRecord { name: name.into(), snapshot_id: snapshot_id.into(), disk_gb, saved_at_ms: 1, size_bytes: 1 }
+}
+
+fn with_template(t: TemplateRecord) -> Persisted {
+    Persisted { template: Some(t), ..Persisted::default() }
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
@@ -286,9 +304,8 @@ async fn costs_count_this_apps_rows_only() {
         instances: vec![row("deleted000", 500_000), row("someoneelse", 9_000_000), row("snapshot01", 10_000)],
         ..Default::default()
     });
-    let l = launch("costs", fake, None).await;
+    let l = launch_with("costs", fake, None, with_template(template("t", "snapshot01", 10))).await;
     l.app.track_spend("deleted000", "deleted000");
-    l.app.set_template(Some(TemplateRecord { name: "t".into(), snapshot_id: "snapshot01".into(), disk_gb: 10, saved_at: 0, size_bytes: 1 }));
     l.app.refresh_costs().await;
     let costs = l.app.costs();
     assert!((costs.today - 0.51).abs() < 1e-9, "{costs:?}");
@@ -319,14 +336,12 @@ async fn spend_of_gone_instances_is_dropped_once_it_bills_nothing() {
 #[tokio::test]
 async fn creates_a_machine_from_the_template() {
     let fake = FakeAgent37::start().await;
-    let l = launch("create", fake, None).await;
-    assert!(l.app.create_machine("dev", "small", true, Vec::new()).await.is_err(), "no template yet");
-    let a37 = l.app.a37().clone();
-    let source = vm(&l.fake, json!({}));
-    a37.snapshot(&source, "t337-base-1", None).await.unwrap();
+    // On Agent37 and recorded as the base env saved it, from a 12 GB disk.
+    let a37 = fake.client();
+    a37.snapshot(&vm(&fake, json!({})), "t337-base-1", None).await.unwrap();
     let saved = a37.template("t337-base-1").await.unwrap().unwrap();
     let snapshot_id = saved.revisions[0].snapshot_id.clone().unwrap();
-    l.app.set_template(Some(TemplateRecord { name: "t337-base-1".into(), snapshot_id, disk_gb: 12, saved_at: 1, size_bytes: 1 }));
+    let l = launch_with("create", fake, None, with_template(template("t337-base-1", &snapshot_id, 12))).await;
 
     let m = l.app.create_machine("dev", "small", true, Vec::new()).await.unwrap();
     let i = l.fake.instance(&m.id()).unwrap();
@@ -362,4 +377,138 @@ async fn a_failed_create_deletes_its_vm() {
     until("its VM deleted", || l.fake.instances().is_empty()).await;
     l.app.reaper.notify_one();
     until("confirmed", || l.app.doomed.lock().unwrap().is_empty()).await;
+}
+
+impl Launched {
+    fn stub(&self, file: &str) {
+        let dir = self.fake.home().join("stub");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file), "").unwrap();
+    }
+
+    fn base_env(&self) -> Option<crate::baseenv::BaseEnvView> {
+        self.app.base_env().view().0
+    }
+}
+
+/// The base env as the panel's commands drive it through the app: it shows creating, then
+/// ready; its VM is no machine and no untracked VM, but its usage counts; a sign-in resolves;
+/// the save makes the template (shown, the base env gone), which a machine is then made from
+/// with its name and disk; deleting the template leaves that machine; open_terminal takes the
+/// base env's id.
+#[tokio::test]
+async fn the_base_env_makes_the_template_machines_start_from() {
+    let fake = FakeAgent37::start().await;
+    let mut l = launch("baseenv", fake, None).await;
+    let env = l.app.base_env().clone();
+    env.resume_on_launch().await.unwrap();
+    assert_eq!(env.view(), (None, None));
+    let Err(e) = l.app.create_machine("dev", "small", true, Vec::new()).await else { panic!("made without a template") };
+    assert!(e.to_string().contains("no base env template"), "{e}");
+
+    l.stub("hold-install");
+    let starting = tokio::spawn({
+        let env = env.clone();
+        async move { env.start(false).await }
+    });
+    until("installing", || l.base_env().is_some_and(|v| v.state == EnvState::Creating && v.detail.starts_with("Installing"))).await;
+    let id = env.instance_id().unwrap();
+    assert!(l.app.check_key_change().is_err(), "a key change while it is set up");
+    assert!(l.app.terminal_target(&id).unwrap().1.ends_with("base env"));
+    l.app.poll_power().await.unwrap();
+    assert!(l.app.views().is_empty() && l.app.untracked().is_empty(), "the base env is no machine");
+    assert!(notifications(&mut l).is_empty());
+    l.stub("release-install");
+    starting.await.unwrap().unwrap();
+    let view = l.base_env().unwrap();
+    assert_eq!((view.state, view.id.as_str()), (EnvState::Ready, id.as_str()));
+    assert_eq!(view.steps.iter().map(|s| s.done).collect::<Vec<_>>(), [Some(false); 4]);
+    l.app.check_key_change().unwrap();
+
+    // Its VM bills: counted with the app's costs.
+    let row = UsageRow { id: id.clone(), total_micros: 20_000, awake_minutes: 1, ..Default::default() };
+    l.fake.set_usage(Usage { instances: vec![row], ..Default::default() });
+    l.app.refresh_costs().await;
+    assert!((l.app.costs().month - 0.02).abs() < 1e-9, "{:?}", l.app.costs());
+
+    let signing_in = tokio::spawn({
+        let env = env.clone();
+        async move { env.step(StepId::Github).await }
+    });
+    until("the device code", || {
+        l.base_env().and_then(|v| v.login).is_some_and(|g| g.phase == LoginPhase::Browser && g.code.as_deref() == Some("ABCD-1234"))
+    })
+    .await;
+    assert!(OPENED.lock().unwrap().iter().any(|u| u == "https://github.com/login/device"));
+    let e = l.app.check_key_change().unwrap_err();
+    assert!(e.to_string().contains("sign-in"), "{e}");
+    l.stub("approve");
+    assert!(signing_in.await.unwrap().unwrap(), "the step resolves done");
+
+    env.save().await.unwrap();
+    let (base_env, shown) = env.view();
+    assert!(base_env.is_none() && env.instance_id().is_none(), "the base env is gone after the save");
+    let t = l.app.template().expect("the template");
+    assert!(t.name.starts_with("t337-base-"), "{t:?}");
+    assert_eq!(shown.map(|v| v.disk_gb), Some(10));
+    assert!(l.fake.instance(&id).is_none(), "its VM deleted");
+    assert!(l.app.terminal_target(&id).is_err());
+
+    let m = l.app.create_machine("dev", "small", true, Vec::new()).await.unwrap();
+    let i = l.fake.instance(&m.id()).unwrap();
+    assert_eq!((i.template.as_str(), i.resources), (t.name.as_str(), Resources { cpu: 2, memory: 4, disk: 10 }));
+    assert!(m.record().from_template);
+    assert_eq!(l.app.views().iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["dev"]);
+
+    env.delete_template().await.unwrap();
+    assert!(l.app.template().is_none() && env.view().1.is_none());
+    assert!(l.fake.template(&t.name).is_none(), "deleted on Agent37");
+    assert!(l.fake.instance(&m.id()).is_some(), "the machine stays");
+}
+
+/// Shutting the app down (the key cleared or changed) ends a sign-in on the base env: its step
+/// resolves cancelled, and the key may change.
+#[tokio::test]
+async fn shutdown_ends_a_base_env_sign_in() {
+    let fake = FakeAgent37::start().await;
+    let l = launch("baseenv-shutdown", fake, None).await;
+    let env = l.app.base_env().clone();
+    env.start(false).await.unwrap();
+    let signing_in = tokio::spawn({
+        let env = env.clone();
+        async move { env.step(StepId::Claude).await }
+    });
+    until("the sign-in page", || l.base_env().and_then(|v| v.login).is_some_and(|g| g.phase == LoginPhase::Browser)).await;
+    assert!(l.app.check_key_change().is_err());
+    l.app.shutdown();
+    assert!(!signing_in.await.unwrap().unwrap(), "cancelled");
+    l.app.check_key_change().unwrap();
+}
+
+/// After a key change, `baseenv.json` stays when the key's workspace has what it names, and is
+/// moved aside (not deleted) when it has none of it.
+#[tokio::test]
+async fn another_workspaces_base_env_is_set_aside() {
+    let workspace_a = FakeAgent37::start().await;
+    let workspace_b = FakeAgent37::start().await;
+    let dir = temp_dir("baseenv-aside");
+    assert_eq!(set_aside_other_workspaces_base_env(&dir, &workspace_b.client()).await.unwrap(), None, "no file");
+    let a37 = workspace_a.client();
+    a37.snapshot(&vm(&workspace_a, json!({})), "t337-base-a", None).await.unwrap();
+    let file = JsonFile(dir.join(BASE_ENV_FILE));
+    let saved = with_template(template("t337-base-a", "snap", 10));
+    file.save(&saved).unwrap();
+    assert_eq!(set_aside_other_workspaces_base_env(&dir, &a37).await.unwrap(), None);
+    assert_eq!(file.load().unwrap(), saved, "kept for its own workspace");
+    let set_aside = set_aside_other_workspaces_base_env(&dir, &workspace_b.client()).await.unwrap();
+    assert_eq!(set_aside.map(|t| t.name).as_deref(), Some("t337-base-a"));
+    assert_eq!(file.load().unwrap(), Persisted::default(), "the new key starts with none");
+    let aside: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("baseenv.other-workspace-"))
+        .collect();
+    assert_eq!(aside.len(), 1);
+    assert_eq!(JsonFile(aside[0].clone()).load().unwrap(), saved, "kept aside");
+    let _ = std::fs::remove_dir_all(&dir);
 }

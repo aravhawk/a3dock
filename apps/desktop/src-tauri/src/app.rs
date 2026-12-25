@@ -2,17 +2,18 @@
 //! and the dev CLI both drive it.
 
 use crate::agent37::{self, pricing, Client, KeyCheck};
+use crate::baseenv::{self, BaseEnv, EnvState, Forwarder, JsonFile, Persist, TemplateRecord};
 use crate::keychain::KeyStore;
 use crate::machine::resize::DiskView;
 use crate::machine::{provision, signin, Event, MachineRuntime, Power, Shared, WatchdogPhase};
 use crate::proxy;
 use crate::ssh::Ssh;
-use crate::store::{Doomed, Settings, Spend, State, Store, TemplateRecord};
+use crate::store::{Doomed, Settings, Spend, State, Store};
 use crate::t3desktop::T3Desktop;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Notify};
@@ -39,6 +40,8 @@ const COSTS_EVERY: Duration = Duration::from_secs(300);
 const COSTS_FRESH: Duration = Duration::from_secs(30);
 /// `metadata.app` of this app's instances.
 pub const APP_TAG: &str = "t337";
+/// The base env module's state, in the app data dir.
+pub const BASE_ENV_FILE: &str = "baseenv.json";
 
 /// Why the app cannot run yet, in the order the user has to fix it.
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
@@ -99,13 +102,21 @@ pub fn tracked_instances(state: &State) -> Vec<String> {
 /// Checks a pasted key with Agent37, then keeps it: the client for it. With machines tracked
 /// (`tracked`: instance ids), the key must reach one of them, unless `confirm`: a key for
 /// another workspace would show every machine deleted and leave its VMs billing unseen.
-pub async fn set_api_key(keys: &KeyStore, key: &str, tracked: &[String], confirm: bool) -> Result<Client> {
+/// `may_change` runs last before the key is kept: whatever refuses a key change now.
+pub async fn set_api_key(
+    keys: &KeyStore,
+    key: &str,
+    tracked: &[String],
+    confirm: bool,
+    may_change: impl FnOnce() -> Result<()>,
+) -> Result<Client> {
     let key = key.trim();
     if key.is_empty() {
         bail!("paste your Agent37 API key");
     }
     let a37 = Client::new(key)?;
     check_new_key(&a37, tracked, confirm).await?;
+    may_change()?;
     keys.save(key)?;
     Ok(a37)
 }
@@ -291,10 +302,9 @@ pub struct App {
     retired_ports: Mutex<Vec<u16>>,
     /// What the reaper deletes until Agent37 confirms it gone. Saved, so a quit picks up next launch.
     doomed: Mutex<Vec<Doomed>>,
-    /// The user's base env template, kept by the base env module.
-    template: Mutex<Option<TemplateRecord>>,
-    /// Other instances `open_terminal` takes by id (the base env), with their window titles.
-    terminals: RwLock<HashMap<String, String>>,
+    /// The setup VM and the user's template, kept in `baseenv.json`: the one record of the
+    /// template machines are made from.
+    base_env: BaseEnv,
     /// Wakes the reaper for something just given up.
     reaper: Notify,
     /// `key_id` of the key last seen to reach the tracked instances: saved with the state.
@@ -306,6 +316,13 @@ pub struct App {
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
+/// How the base env reaches its VM, and its options. `App::new` takes this app's SSH and t337's
+/// names; tests and the live check bring their own. `options.app` is always the app's tag.
+pub struct BaseEnvSetup {
+    pub forwarder: Arc<dyn Forwarder>,
+    pub options: baseenv::Options,
+}
+
 impl App {
     /// `app_tag`: `metadata.app` of this app's instances, `APP_TAG` but in tests.
     pub fn new(
@@ -314,6 +331,19 @@ impl App {
         data_dir: PathBuf,
         events: mpsc::UnboundedSender<Event>,
         app_tag: &str,
+    ) -> Result<Arc<Self>> {
+        Self::with_base_env(a37, t3, data_dir, events, app_tag, None)
+    }
+
+    /// `App::new` with the base env's SSH and options given (`None`: the app's own). The caller
+    /// runs `base_env().resume_on_launch()` once, and `refresh` while the user looks at it.
+    pub fn with_base_env(
+        a37: Client,
+        t3: T3Desktop,
+        data_dir: PathBuf,
+        events: mpsc::UnboundedSender<Event>,
+        app_tag: &str,
+        base_env: Option<BaseEnvSetup>,
     ) -> Result<Arc<Self>> {
         let store = Store::new(&data_dir);
         let state = store.load().context("reading t337 state")?;
@@ -329,6 +359,21 @@ impl App {
         let vouched = state.key_id.as_ref().is_none_or(|k| *k == current_key) || (state.machines.is_empty() && doomed.is_empty());
         let key_id = if vouched { Some(current_key) } else { state.key_id.clone() };
         let ssh = Ssh::new(a37.clone(), &data_dir)?;
+        let BaseEnvSetup { forwarder, mut options } =
+            base_env.unwrap_or_else(|| BaseEnvSetup { forwarder: Arc::new(ssh.clone()), options: baseenv::Options::default() });
+        options.app = app_tag.to_owned();
+        let changed = events.clone();
+        let base_env = BaseEnv::with_options(
+            a37.clone(),
+            forwarder,
+            Arc::new(JsonFile(data_dir.join(BASE_ENV_FILE))),
+            move || {
+                let _ = changed.send(Event::Changed);
+            },
+            open_web_page,
+            options,
+        )
+        .context("reading t337's base env state")?;
         let shared = Arc::new(Shared {
             a37,
             ssh,
@@ -351,8 +396,7 @@ impl App {
             spend: Mutex::new(state.spend),
             retired_ports: Mutex::new(state.retired_ports),
             doomed: Mutex::new(doomed),
-            template: Mutex::new(state.template),
-            terminals: RwLock::new(HashMap::new()),
+            base_env,
             reaper: Notify::new(),
             key_id: Mutex::new(key_id),
             untracked: Mutex::new(Vec::new()),
@@ -383,8 +427,10 @@ impl App {
     }
 
     /// Stops every loop and proxy of this app: the key it runs with was forgotten. Machines keep
-    /// existing on Agent37; a new App takes them up again.
+    /// existing on Agent37; a new App takes them up again. So does the base env, whose sign-in
+    /// ends here (`check_key_change` refuses while one runs).
     pub fn shutdown(&self) {
+        self.base_env.cancel_login();
         self.tasks.lock().unwrap().drain(..).for_each(|t| t.abort());
         for r in self.machines.write().unwrap().drain(..) {
             r.tasks.iter().for_each(JoinHandle::abort);
@@ -472,7 +518,7 @@ impl App {
             let doomed = self.doomed.lock().unwrap();
             (doomed.iter().filter_map(|d| d.instance.clone()).collect(), doomed.iter().filter_map(|d| d.tag.clone()).collect())
         };
-        let terminals = self.terminals.read().unwrap();
+        let base_env = self.base_env.instance_id();
         let untracked: Vec<Untracked> = listed
             .iter()
             .filter(|i| {
@@ -482,7 +528,7 @@ impl App {
                     && !doomed_ids.contains(&i.id)
                     && !creating_tags.contains(tag)
                     && !doomed_tags.contains(tag)
-                    && !terminals.contains_key(&i.id)
+                    && base_env.as_ref() != Some(&i.id)
                     && i.meta("role") != Some("baseenv")
                     && !matches!(i.status, agent37::Status::Deleting | agent37::Status::Deleted)
             })
@@ -493,7 +539,6 @@ impl App {
                 created: i.created,
             })
             .collect();
-        drop(terminals);
         let new: Vec<Untracked> = {
             let mut told = self.untracked_told.lock().unwrap();
             untracked.iter().filter(|u| told.insert(u.id.clone())).cloned().collect()
@@ -704,9 +749,8 @@ impl App {
         let creating: Vec<Doomed> = self.creating.lock().unwrap().iter().map(Creating::doomed).collect();
         let machines = self.machines().iter().map(|m| m.record()).collect();
         let doomed = self.doomed.lock().unwrap().iter().cloned().chain(creating).collect();
-        let template = self.template();
         let key_id = self.key_id.lock().unwrap().clone();
-        let state = State { machines, settings: self.settings(), spend, retired_ports, doomed, template, key_id };
+        let state = State { machines, settings: self.settings(), spend, retired_ports, doomed, key_id };
         if let Err(e) = self.store.save(&state) {
             tracing::error!("saving state: {e:#}");
         }
@@ -950,8 +994,8 @@ impl App {
         views
     }
 
-    /// Totals count every usage row of this app this month: deleted machines' and the
-    /// template's included.
+    /// Totals count every usage row of this app this month: deleted machines', the base env's
+    /// and the template's included.
     pub fn costs(&self) -> Costs {
         let (day, month) = periods(chrono::Utc::now());
         let mut costs = Costs::default();
@@ -977,7 +1021,7 @@ impl App {
     }
 
     /// Counts usage row `id` (an instance, a snapshot) in the totals from the next lookup on,
-    /// under `machine` (empty: none, such as the template).
+    /// under `machine` (empty: none, such as the base env and the template).
     pub fn track_spend(&self, id: &str, machine: &str) {
         let (day, _) = periods(chrono::Utc::now());
         let blank = Spend { machine: machine.to_owned(), at: 0, day, today: 0.0, awake_secs_today: 0, month: 0.0 };
@@ -995,19 +1039,21 @@ impl App {
             Ok(rows) => rows,
             Err(e) => return tracing::warn!("reading usage: {e:#}"),
         };
-        // What is this app's: its machines, what it deleted, and the template's snapshot.
+        // What is this app's: its machines, what it deleted, the base env VM and the template's
+        // snapshot (its storage, a row by its snapshot id). A replaced template's and a deleted
+        // base env's rows stay in `spend` while they bill this month.
+        let base_env: Vec<String> =
+            self.base_env.instance_id().into_iter().chain(self.template().map(|t| t.snapshot_id)).filter(|id| !id.is_empty()).collect();
         let mut ours: HashMap<String, String> =
             self.spend.lock().unwrap().iter().map(|(id, s)| (id.clone(), s.machine.clone())).collect();
         ours.extend(self.machines().iter().map(|m| (m.id(), m.id())));
         ours.extend(self.doomed.lock().unwrap().iter().filter_map(|d| d.instance.clone()).map(|id| (id.clone(), id)));
-        if let Some(t) = self.template() {
-            ours.insert(t.snapshot_id, String::new());
-        }
+        ours.extend(base_env.iter().map(|id| (id.clone(), String::new())));
         // What still bills: kept at zero until its first rows. The rest goes once it has none
         // this month (a deleted machine's last month).
         let mut live: HashSet<String> = self.machines().iter().map(|m| m.id()).collect();
         live.extend(self.doomed.lock().unwrap().iter().filter_map(|d| d.instance.clone()));
-        live.extend(self.template().map(|t| t.snapshot_id));
+        live.extend(base_env);
         let (day, month) = periods(now);
         let mut spend = self.spend.lock().unwrap();
         for (id, machine) in ours {
@@ -1033,8 +1079,6 @@ impl App {
         self.shared.changed();
     }
 
-    // For the base env module: what it needs of the app.
-
     pub fn a37(&self) -> &Client {
         &self.shared.a37
     }
@@ -1043,49 +1087,77 @@ impl App {
         &self.shared.ssh
     }
 
+    /// The setup VM and the template: the base env commands go to it.
+    pub fn base_env(&self) -> &BaseEnv {
+        &self.base_env
+    }
+
+    /// The template `create_machine` makes machines from, as the base env saved it.
     pub fn template(&self) -> Option<TemplateRecord> {
-        self.template.lock().unwrap().clone()
+        self.base_env.template_record()
     }
 
-    /// Saved with the state; the template's storage counts in the costs from then on.
-    pub fn set_template(&self, template: Option<TemplateRecord>) {
-        if let Some(t) = &template {
-            self.track_spend(&t.snapshot_id, "");
+    /// Refuses to give up this app's key while the base env runs something that writes its state
+    /// when it ends (a setup, a save, a sign-in): it would finish after the next app on the new
+    /// key loaded that state, and write over it.
+    pub fn check_key_change(&self) -> Result<()> {
+        let Some(env) = self.base_env.view().0 else { return Ok(()) };
+        if env.login.is_some() {
+            bail!("a sign-in is open on your base env; finish or cancel it first");
         }
-        *self.template.lock().unwrap() = template;
-        self.shared.persist();
-        self.shared.changed();
+        match env.state {
+            EnvState::Creating => bail!("your base env is still being set up; wait for it, or discard it first"),
+            EnvState::Saving => bail!("your template is being saved; wait for it to finish"),
+            EnvState::Ready | EnvState::Failed => Ok(()),
+        }
     }
 
-    /// The UI's state moved: sent to the panel.
-    pub fn changed(&self) {
-        self.shared.changed();
-    }
-
-    pub fn notify(&self, title: impl Into<String>, body: impl Into<String>) {
-        self.shared.notify(title, body);
-    }
-
-    /// Lets `open_terminal` open instance `id` too, its window titled `title`.
-    pub fn add_terminal(&self, id: &str, title: &str) {
-        self.terminals.write().unwrap().insert(id.to_owned(), title.to_owned());
-    }
-
-    pub fn remove_terminal(&self, id: &str) {
-        self.terminals.write().unwrap().remove(id);
-    }
-
-    /// A shell on a machine (by id or name) or another known instance, in the system terminal.
+    /// A shell on a machine (by id or name) or the base env (by id), in the system terminal.
     pub fn open_terminal(&self, id: &str) -> Result<()> {
-        let (instance, title) = match self.machine(id) {
-            Ok(m) => (m.id(), format!("t337 · {}", m.record().name)),
-            Err(e) => match self.terminals.read().unwrap().get(id) {
-                Some(title) => (id.to_owned(), title.clone()),
-                None => return Err(e),
-            },
-        };
+        let (instance, title) = self.terminal_target(id)?;
         self.shared.ssh.open_terminal(&instance, &title)
     }
+
+    /// The instance `open_terminal` reaches for `id`, and its window's title.
+    fn terminal_target(&self, id: &str) -> Result<(String, String)> {
+        match self.machine(id) {
+            Ok(m) => Ok((m.id(), format!("t337 · {}", m.record().name))),
+            Err(_) if self.base_env.instance_id().as_deref() == Some(id) => Ok((id.to_owned(), "t337 · base env".to_owned())),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// After a new key was saved, with no app running: when the key's workspace has none of what
+/// `baseenv.json` names (its template, its VM, templates still to delete), that file is another
+/// workspace's. It is moved aside, so the new key's base env starts empty instead of acting on
+/// names its workspace doesn't have; nothing is deleted. Kept when any of them is found, and
+/// when Agent37 can't say. Returns the template it named, for telling the user it still bills
+/// in the other workspace.
+pub async fn set_aside_other_workspaces_base_env(data_dir: &Path, a37: &Client) -> Result<Option<TemplateRecord>> {
+    let file = JsonFile(data_dir.join(BASE_ENV_FILE));
+    let saved = file.load()?;
+    let templates = saved.template.iter().map(|t| t.name.clone()).chain(saved.stale_templates.iter().cloned());
+    let mut checked = false;
+    for name in templates.collect::<Vec<_>>() {
+        if a37.template(&name).await.context("checking the key's workspace")?.is_some() {
+            return Ok(None);
+        }
+        checked = true;
+    }
+    if let Some(id) = saved.base_env.as_ref().and_then(|r| r.instance_id.as_deref()) {
+        if a37.instance(id).await.context("checking the key's workspace")?.is_some() {
+            return Ok(None);
+        }
+        checked = true;
+    }
+    if !checked {
+        return Ok(None);
+    }
+    let aside = data_dir.join(format!("baseenv.other-workspace-{}.json", chrono::Utc::now().timestamp_millis()));
+    std::fs::rename(&file.0, &aside).with_context(|| format!("moving {} aside", file.0.display()))?;
+    tracing::warn!("the new key's workspace has none of the base env's records: moved them to {}", aside.display());
+    Ok(saved.template)
 }
 
 /// "at 14:30" today, "Tue 14:30" on another day.

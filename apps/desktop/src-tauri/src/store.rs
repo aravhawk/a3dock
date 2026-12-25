@@ -1,5 +1,5 @@
-//! Persistent app state: machines, settings, this month's spend and the base env template, one
-//! JSON file in the app data dir.
+//! Persistent app state: machines, settings and this month's spend, one JSON file in the app data
+//! dir. The base env and its template are the base env module's (`baseenv.json`).
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -67,13 +67,13 @@ impl Default for Settings {
     }
 }
 
-/// One usage row's spend as last looked up: an instance's, or the template snapshot's. Kept
-/// after the instance is gone (its machine deleted) so the totals still count it until its month
-/// is over.
+/// One usage row's spend as last looked up: an instance's (a machine's, the base env's), or the
+/// template snapshot's. Kept after the instance is gone (its machine deleted) so the totals still
+/// count it until its month is over.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Spend {
-    /// Id of the machine it belongs to; empty for the template.
+    /// Id of the machine it belongs to; empty for the base env and the template.
     pub machine: String,
     /// When it was looked up, unix seconds.
     #[serde(default)]
@@ -85,23 +85,6 @@ pub struct Spend {
     pub awake_secs_today: u64,
     /// Dollars since the start of `day`'s month.
     pub month: f64,
-}
-
-/// The user's base env template, as the base env module saved it. Machines with `template: true`
-/// are made from it.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct TemplateRecord {
-    /// The Agent37 template name.
-    pub name: String,
-    /// Its snapshot's id: its storage's row in usage.
-    pub snapshot_id: String,
-    /// The disk it was saved from: machines made from it get at least this.
-    pub disk_gb: u32,
-    /// Unix ms.
-    pub saved_at: i64,
-    /// What its storage bills on.
-    pub size_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -116,7 +99,6 @@ pub struct State {
     pub retired_ports: Vec<u16>,
     /// What to delete on Agent37 until Agent37 confirms each gone.
     pub doomed: Vec<Doomed>,
-    pub template: Option<TemplateRecord>,
     /// `app::key_id` of the Agent37 key last seen to reach the instances above. None: saved
     /// before it was kept, by the key in use since.
     pub key_id: Option<String>,

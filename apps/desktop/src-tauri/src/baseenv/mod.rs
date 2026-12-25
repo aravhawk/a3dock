@@ -7,7 +7,7 @@
 mod save;
 mod signin;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod types;
 
 pub use types::*;

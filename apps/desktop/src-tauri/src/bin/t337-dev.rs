@@ -46,6 +46,12 @@ async fn run() -> anyhow::Result<()> {
             }
         }
     });
+    let env = app.base_env().clone();
+    tokio::spawn(async move {
+        if let Err(e) = env.resume_on_launch().await {
+            println!("ERROR resuming the base env: {e:#}");
+        }
+    });
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();

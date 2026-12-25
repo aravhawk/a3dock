@@ -191,7 +191,10 @@ fn tool_list() -> Value {
              is being added), whether T3 Connect is on (connect), its disk (usedGb, sizeGb, maxGb, warning), whether GitHub is \
              signed in there (github), whether it was made from the user's base env template (fromTemplate), plus Agent37 costs \
              today and this month (UTC days). `untracked` lists VMs that carry t337's tag on Agent37 but aren't machines \
-             here (id, name, status, created): they bill for their disk until deleted; t337 never deletes them on its own.",
+             here (id, name, status, created): they bill for their disk until deleted; t337 never deletes them on its own. \
+             `template` is the user's base env template new machines start from (savedAt, sizeGb, monthly, diskGb), or null; \
+             `baseEnv` the setup VM the user signs in on in t337's panel to make it (state, its checklist's steps, a sign-in \
+             running there), or null. The base env is set up and saved in t337's panel, not here.",
             json!({}),
             &[],
         ),
@@ -388,7 +391,11 @@ impl Tools for App {
 
 async fn run(app: &Arc<App>, call: Call) -> Result<String> {
     Ok(match call {
-        Call::ListMachines {} => json!({ "machines": app.views(), "costs": app.costs(), "untracked": app.untracked() }).to_string(),
+        Call::ListMachines {} => {
+            let (base_env, template) = app.base_env().view();
+            json!({ "machines": app.views(), "costs": app.costs(), "untracked": app.untracked(), "template": template, "baseEnv": base_env })
+                .to_string()
+        }
         Call::CreateMachine { name, size, template, projects } => {
             let template = template.unwrap_or(app.template().is_some());
             let m = app.create_machine(&name, size.as_deref().unwrap_or("small"), template, projects).await?;

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Behaves as tools.sh does, scripted by files under `$HOME/stub`.
-const STUB: &str = r#"#!/usr/bin/env bash
+pub(crate) const STUB: &str = r#"#!/usr/bin/env bash
 H="$(cd "$(dirname "$0")/.." && pwd)"
 S="$H/stub"
 mkdir -p "$S"
@@ -19,6 +19,7 @@ wait_for() { while [ ! -e "$S/$1" ]; do sleep 0.05; done; }
 case "$1" in
   install)
     [ -e "$S/fail-install-$2" ] && { echo "no network for $2" >&2; exit 1; }
+    [ -e "$S/hold-install" ] && wait_for release-install
     [ -e "$S/slow-install" ] && sleep 30
     echo "{\"$2\":\"1.0\"}" ;;
   status)
@@ -67,7 +68,7 @@ impl Persist for Memory {
 }
 
 #[derive(Default)]
-struct FakeForwarder {
+pub(crate) struct FakeForwarder {
     log: Arc<Mutex<Vec<String>>>,
     fail: AtomicBool,
 }
@@ -107,7 +108,8 @@ struct Setup {
     seen: Arc<Mutex<Vec<String>>>,
 }
 
-fn options(fake: &FakeAgent37) -> Options {
+/// Everything under the fake's home, with the stub `tools.sh` and short waits.
+pub(crate) fn options(fake: &FakeAgent37) -> Options {
     let home = fake.home().to_string_lossy().into_owned();
     Options {
         system_root: format!("{home}/sys"),

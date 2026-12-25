@@ -3,6 +3,7 @@
 
 use crate::agent37::{pricing, Client};
 use crate::app::{self, App, Costs, MachineState, MachineView, Setup};
+use crate::baseenv::{BaseEnv, BaseEnvView, StepId, TemplateView};
 use crate::keychain::KeyStore;
 use crate::machine::provision::{self, SizeInfo};
 use crate::machine::Event;
@@ -20,6 +21,8 @@ use tauri_plugin_notification::NotificationExt;
 
 const PANEL: &str = "panel";
 const ACCOUNT_EVERY: Duration = Duration::from_secs(300);
+/// How often the base env's checklist is read again while the panel is shown.
+const BASE_ENV_EVERY: Duration = Duration::from_secs(20);
 /// macOS tints the black template icon to its menu bar; other trays show it as is, and their
 /// panels are often dark, so they get the app icon.
 const TRAY_ICON: &[u8] = if cfg!(target_os = "macos") {
@@ -27,14 +30,14 @@ const TRAY_ICON: &[u8] = if cfg!(target_os = "macos") {
 } else {
     include_bytes!("../icons/64x64.png")
 };
-/// What the base env commands answer until the base env module takes them.
-const NOT_YET: &str = "not available yet";
 
 #[derive(Default)]
 struct Ui {
     app: Mutex<Option<Arc<App>>>,
     /// The app's MCP server: stopped with the app when the key is forgotten.
     mcp_server: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// The base env's launch check and refresh loop: stopped with the app.
+    base_env_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     setup: Mutex<SetupState>,
     account: Mutex<Option<Account>>,
     mcp: Mutex<McpStatus>,
@@ -95,9 +98,8 @@ struct UiState {
     settings: Settings,
     sizes: Vec<SizeInfo>,
     disk_monthly_per_gb: f64,
-    /// The base env module fills these in; null until then.
-    template: Option<serde_json::Value>,
-    base_env: Option<serde_json::Value>,
+    template: Option<TemplateView>,
+    base_env: Option<BaseEnvView>,
     mcp: McpStatus,
 }
 
@@ -106,9 +108,14 @@ impl Ui {
         self.app.lock().unwrap().clone().ok_or_else(|| "t337 is not set up yet".to_owned())
     }
 
+    fn base_env(&self) -> Result<BaseEnv, String> {
+        Ok(self.app()?.base_env().clone())
+    }
+
     fn state(&self) -> UiState {
         let setup = self.setup.lock().unwrap().clone();
         let app = self.app.lock().unwrap().clone();
+        let (base_env, template) = app.as_ref().map(|a| a.base_env().view()).unwrap_or_default();
         UiState {
             setup: setup.setup,
             setup_busy: setup.busy,
@@ -118,8 +125,8 @@ impl Ui {
             settings: app.as_ref().map(|a| a.settings()).unwrap_or_default(),
             sizes: provision::sizes(),
             disk_monthly_per_gb: pricing::DISK_USD_PER_GB_MONTH,
-            template: None,
-            base_env: None,
+            template,
+            base_env,
             mcp: self.mcp.lock().unwrap().clone(),
         }
     }
@@ -198,6 +205,14 @@ fn start(handle: &AppHandle, a37: Client, t3: crate::t3desktop::T3Desktop) {
     }
     tauri::async_runtime::spawn(events(handle.clone(), app.clone(), rx));
     tauri::async_runtime::spawn(background(handle.clone(), app.clone()));
+    let env = app.base_env().clone();
+    let resuming = tauri::async_runtime::spawn(async move {
+        if let Err(e) = env.resume_on_launch().await {
+            tracing::warn!("resuming the base env: {e:#}");
+        }
+    });
+    let refreshing = tauri::async_runtime::spawn(refresh_base_env(handle.clone(), app.base_env().clone()));
+    ui.base_env_tasks.lock().unwrap().extend([resuming, refreshing]);
     let (mcp_handle, mcp_app) = (handle.clone(), app.clone());
     *ui.mcp_server.lock().unwrap() = Some(tauri::async_runtime::spawn(async move {
         if let Err(e) = mcp::serve(mcp_app).await {
@@ -247,6 +262,20 @@ async fn background(handle: AppHandle, app: Arc<App>) {
         refresh_account(&handle, app.a37()).await;
         emit_state(&handle);
         tokio::time::sleep(ACCOUNT_EVERY).await;
+    }
+}
+
+/// Reads the base env's checklist again every 20 s while the panel is shown: a sign-in made in
+/// its terminal shows up. Ends with the app (`stop`).
+async fn refresh_base_env(handle: AppHandle, env: BaseEnv) {
+    let mut tick = tokio::time::interval(BASE_ENV_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let shown = handle.get_webview_window(PANEL).is_some_and(|p| p.is_visible().unwrap_or(false));
+        if shown && let Err(e) = env.refresh().await {
+            tracing::debug!("checking the base env: {e:#}");
+        }
     }
 }
 
@@ -450,6 +479,9 @@ fn get_state(ui: State<'_, Ui>) -> UiState {
 /// `confirm`.
 #[tauri::command]
 async fn set_api_key(handle: AppHandle, ui: State<'_, Ui>, key: String, confirm: Option<bool>) -> Res {
+    // Asked now and again right before the key is kept: the check with Agent37 takes a moment.
+    let may_change = || ui.app().map_or(Ok(()), |app| app.check_key_change());
+    may_change().map_err(err)?;
     let set_busy = |busy: bool| {
         handle.state::<Ui>().setup.lock().unwrap().busy = busy;
         emit_state(&handle);
@@ -458,16 +490,33 @@ async fn set_api_key(handle: AppHandle, ui: State<'_, Ui>, key: String, confirm:
     // As last saved: the app runs on no key while one is being set.
     let tracked = crate::store::Store::new(&data_dir).load().map(|s| app::tracked_instances(&s)).unwrap_or_default();
     set_busy(true);
-    let saved = app::set_api_key(&keys(&handle), &key, &tracked, confirm.unwrap_or(false)).await;
+    let saved = app::set_api_key(&keys(&handle), &key, &tracked, confirm.unwrap_or(false), may_change).await;
     set_busy(false);
-    saved.map_err(err)?;
+    let a37 = saved.map_err(err)?;
     stop(&ui);
+    match app::set_aside_other_workspaces_base_env(&data_dir, &a37).await {
+        Ok(Some(t)) => notify(
+            &handle,
+            "Your template isn't in this workspace",
+            &format!(
+                "This key's Agent37 workspace doesn't have your base env template {}, so t337 starts without one. If it \
+                 is in your other workspace, it bills for its storage there until you delete it in that workspace's \
+                 Agent37 dashboard.",
+                t.name
+            ),
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("checking the base env against the new key: {e:#}"),
+    }
     init(handle.clone()).await;
     Ok(())
 }
 
-/// Stops the app running on the old key, its MCP server with it.
+/// Stops the app running on the old key, its MCP server and base env loops with it.
 fn stop(ui: &Ui) {
+    for task in ui.base_env_tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
     if let Some(app) = ui.app.lock().unwrap().take() {
         app.shutdown();
     }
@@ -479,6 +528,9 @@ fn stop(ui: &Ui) {
 /// Forgets the key: the app stops until a key is set again. Machines keep existing on Agent37.
 #[tauri::command]
 async fn clear_api_key(handle: AppHandle, ui: State<'_, Ui>) -> Res {
+    if let Ok(app) = ui.app() {
+        app.check_key_change().map_err(err)?;
+    }
     keys(&handle).delete().map_err(err)?;
     stop(&ui);
     *ui.account.lock().unwrap() = None;
@@ -577,36 +629,40 @@ fn open_url(url: String) -> Res {
     app::open_web_page(&url).map_err(err)
 }
 
+/// Creates the base env VM (from the template if `edit`) and installs the tools; resolves once
+/// it is ready.
 #[tauri::command]
-fn start_base_env(edit: bool) -> Res {
-    let _ = edit;
-    Err(NOT_YET.into())
+async fn start_base_env(ui: State<'_, Ui>, edit: bool) -> Res {
+    ui.base_env()?.start(edit).await.map_err(err)
+}
+
+/// A checklist step on the base env: true when done, false when cancelled.
+#[tauri::command]
+async fn base_env_step(ui: State<'_, Ui>, step: StepId) -> Res<bool> {
+    ui.base_env()?.step(step).await.map_err(err)
 }
 
 #[tauri::command]
-fn base_env_step(step: String) -> Res<bool> {
-    let _ = step;
-    Err(NOT_YET.into())
+fn cancel_base_env_login(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.cancel_login();
+    Ok(())
+}
+
+/// Saves the base env as the template, then deletes the old template and the VM.
+#[tauri::command]
+async fn save_base_env(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.save().await.map_err(err)
 }
 
 #[tauri::command]
-fn cancel_base_env_login() -> Res {
-    Err(NOT_YET.into())
+async fn discard_base_env(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.discard().await.map_err(err)
 }
 
+/// Machines made from it keep running.
 #[tauri::command]
-fn save_base_env() -> Res {
-    Err(NOT_YET.into())
-}
-
-#[tauri::command]
-fn discard_base_env() -> Res {
-    Err(NOT_YET.into())
-}
-
-#[tauri::command]
-fn delete_template() -> Res {
-    Err(NOT_YET.into())
+async fn delete_template(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.delete_template().await.map_err(err)
 }
 
 /// Turns on T3 Connect there; resolves once other devices can reach it, after the user signed in

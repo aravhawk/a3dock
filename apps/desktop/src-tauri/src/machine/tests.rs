@@ -185,7 +185,8 @@ pub(crate) fn script_vm(fake: &FakeAgent37, stage: &Stage, ran: &Ran) {
             stage.lock().unwrap().t3_down = false;
             return done("{\"environmentId\":\"env\",\"upstreamToken\":\"up\"}\n");
         }
-        if cmd.contains("t337-provision-") || cmd.contains("tools.sh stage-t3") || cmd.contains("tools.sh install") {
+        // The machine's own tools.sh; the base env's runs its stub under the fake's home.
+        if cmd.contains("t337-provision-") || cmd.contains("/root/.t337/tools.sh stage-t3") || cmd.contains("/root/.t337/tools.sh install") {
             return done("");
         }
         if cmd == "/root/.t337/tools.sh status" {

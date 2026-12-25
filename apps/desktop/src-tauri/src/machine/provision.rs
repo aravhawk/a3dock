@@ -2,8 +2,9 @@
 //! which is idempotent. docs/vm-protocol.md is the contract.
 
 use crate::agent37::{self, pricing, Client, Instance, NewInstance};
+use crate::baseenv::TemplateRecord;
 use crate::proxy::auth::random_token;
-use crate::store::{Machine, TemplateRecord};
+use crate::store::Machine;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use serde::Deserialize;
@@ -246,7 +247,7 @@ mod tests {
     use super::*;
 
     fn template() -> TemplateRecord {
-        TemplateRecord { name: "t337-base-2".into(), snapshot_id: "snap".into(), disk_gb: 12, saved_at: 0, size_bytes: 1 }
+        TemplateRecord { name: "t337-base-2".into(), snapshot_id: "snap".into(), disk_gb: 12, saved_at_ms: 0, size_bytes: 1 }
     }
 
     #[test]
