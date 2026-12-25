@@ -217,3 +217,40 @@ fn open_terminal(ui: State<'_, Ui>, id: String) -> Res {
 **Creating a machine from the template:** take `template_record()`, use
 `NewInstance::vm(&t.name, size.resources(disk.max(t.disk_gb)))` with `kind = None`, then provision
 as usual.
+
+## Live check
+
+`T337_AGENT37_KEY=... cargo run --example baseenv_smoke` runs the flow against real Agent37 with
+no account signed in. It names things `t337-dev-p4-*` (`app: t337-dev`), deletes only what it made
+and needs port 1455 free on the computer running it.
+
+Two runs from Linux, both passing with nothing left behind (ranges cover both):
+
+| | Seconds |
+| - | - |
+| Start fresh, to ready (tools.sh and the four installs included) | 27 to 32 |
+| Sign-in page shown: GitHub / Claude Code / Codex | 1.6 / 5 to 7 / 5 to 7 |
+| Cancel a sign-in | 2 to 5 |
+| Resume on launch with a sign-in left running | 9 to 13 |
+| Save, to VM deleted (first / replacing a template) | 16 / 7 |
+| Start from the template | 6 to 15 |
+| Discard during setup | 3 to 4 |
+| Delete the template | 1 |
+
+Also seen:
+
+- The image has no Claude Code or Codex; both install under `/root`, which is a disk of its own
+  and part of the snapshot.
+- A saved template with only the tools is 918 to 920 MB, about $0.074 a month. Codex takes 493 MB
+  of it and Claude Code 312 MB. The template saved after an edit was 1031 MB in one run and 919 MB
+  in the other; the cause of the larger one is unknown.
+- The Claude Code and Codex callback servers answered an HTTP request sent through the forwarded
+  port. Claude Code's port differs each time; Codex's is 1455.
+- The old template stayed until the new one was `ready`.
+
+**Spend:** under $0.01 for both runs and the disk measurements (balance $4.9507 before, $4.9429
+after, in a shared workspace; compute can settle for 2 h).
+
+**Not verified:** approving any sign-in in a browser (so `finishing`, `done: true` and sign-ins
+surviving the snapshot), `ssh-key` against GitHub, the tray wiring, and anything on macOS
+(including "Open terminal" opening a window).
