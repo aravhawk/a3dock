@@ -125,132 +125,40 @@ save it or discard it. The template record is local, so each computer keeps its 
 The base env and template belong to the workspace key. Keep one `BaseEnv` per key, and see
 "Changing the key" below.
 
-## Wiring (tray.rs)
+## Wiring
 
-```rust
-use crate::agent37::{self, Client};
-use crate::baseenv::{BaseEnv, BaseEnvView, JsonFile, StepId, TemplateView};
-use crate::ssh::Ssh;
+`App` (`app.rs`) owns one `BaseEnv` for its key. `App::new` makes it with `JsonFile(<app data
+dir>/baseenv.json)`, the app's `Ssh` as the forwarder, the app's tag as `Options::app`,
+`on_change` sending `Event::Changed` (the panel gets the new state) and `app::open_web_page`
+for sign-in pages (https only; `T337_NO_BROWSER` opens nothing). `App::with_base_env` takes
+another forwarder and `Options` (tests, the live check); `Options::app` is always the app's tag.
 
-// In `Ui`:      base_env: Mutex<Option<BaseEnv>>,
-//               base_env_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
-// In `UiState`: template: Option<TemplateView>, base_env: Option<BaseEnvView>,
-// In `Ui::state()`:
-let (base_env, template) = self.base_env.lock().unwrap().as_ref().map(|b| b.view()).unwrap_or_default();
+| Where | What |
+| - | - |
+| `App::base_env()` | The handle the commands use |
+| `App::template()` | `BaseEnv::template_record()`: `baseenv.json` is the only record of the template |
+| `App::create_machine(.., template: true, ..)` | `provision::new_instance`: `NewInstance::vm(&t.name, size.resources(10.max(t.disk_gb)))`, `kind = None`, then `provision.sh` as for any machine, which applies the entrypoint patch |
+| `App::open_terminal(id)` | A machine by id or name, else the base env's id ("t337 · base env") |
+| `App::refresh_costs` | Counts the base env VM's and the template snapshot's usage rows |
+| `App::note_untracked` | Skips `role == "baseenv"` and the base env's id; the power poll follows only tracked machines |
+| `App::check_key_change()` | Refuses while `view()` says `creating` or `saving`, or a sign-in is open |
+| `App::shutdown()` | Also `cancel_login()` |
+| `app::set_aside_other_workspaces_base_env` | After a key change, see below |
+| tray `start` | Spawns `resume_on_launch` and a loop calling `refresh` every 20 s while the panel is shown; `stop` aborts both |
+| tray commands | `start_base_env`, `base_env_step`, `cancel_base_env_login`, `save_base_env`, `discard_base_env`, `delete_template` call the handle; errors in `agent37::plain` words |
+| `UiState` | `template` and `baseEnv` are `view()` |
+| MCP `list_machines` | Also returns `template` and `baseEnv` |
 
-impl Ui {
-    fn base_env(&self) -> Res<BaseEnv> {
-        self.base_env.lock().unwrap().clone().ok_or_else(|| "t337 is still starting".to_owned())
-    }
-}
-
-/// Call before dropping the key (sign-out, or a new key).
-fn stop_base_env_manager(handle: &AppHandle) {
-    let ui = handle.state::<Ui>();
-    for task in ui.base_env_tasks.lock().unwrap().drain(..) {
-        task.abort();
-    }
-    if let Some(env) = ui.base_env.lock().unwrap().take() {
-        env.cancel_login();
-    }
-}
-
-/// Call from `init`, once the key is known.
-fn start_base_env_manager(handle: &AppHandle, client: Client) -> anyhow::Result<()> {
-    stop_base_env_manager(handle);
-    let data_dir = handle.path().app_data_dir()?;
-    let changed = handle.clone();
-    let env = BaseEnv::new(
-        client.clone(),
-        Ssh::new(client, &data_dir)?,
-        std::sync::Arc::new(JsonFile(data_dir.join("baseenv.json"))),
-        move || emit_state(&changed),
-        crate::app::open_url,
-    )?;
-    *handle.state::<Ui>().base_env.lock().unwrap() = Some(env.clone());
-    let resume = env.clone();
-    let resuming = tauri::async_runtime::spawn(async move {
-        if let Err(e) = resume.resume_on_launch().await {
-            tracing::warn!("resuming the base env: {e:#}");
-        }
-    });
-    let panel = handle.clone();
-    let refreshing = tauri::async_runtime::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
-        loop {
-            tick.tick().await;
-            let shown = panel.get_webview_window(PANEL).is_some_and(|p| p.is_visible().unwrap_or(false));
-            if shown && let Err(e) = env.refresh().await {
-                tracing::debug!("checking the base env: {e:#}");
-            }
-        }
-    });
-    handle.state::<Ui>().base_env_tasks.lock().unwrap().extend([resuming, refreshing]);
-    Ok(())
-}
-
-fn plain(e: anyhow::Error) -> String {
-    tracing::info!("command failed: {e:#}");
-    agent37::plain(&e)
-}
-
-#[tauri::command]
-async fn start_base_env(ui: State<'_, Ui>, edit: bool) -> Res {
-    ui.base_env()?.start(edit).await.map_err(plain)
-}
-
-#[tauri::command]
-async fn base_env_step(ui: State<'_, Ui>, step: StepId) -> Res<bool> {
-    ui.base_env()?.step(step).await.map_err(plain)
-}
-
-#[tauri::command]
-fn cancel_base_env_login(ui: State<'_, Ui>) -> Res {
-    ui.base_env()?.cancel_login();
-    Ok(())
-}
-
-#[tauri::command]
-async fn save_base_env(ui: State<'_, Ui>) -> Res {
-    ui.base_env()?.save().await.map_err(plain)
-}
-
-#[tauri::command]
-async fn discard_base_env(ui: State<'_, Ui>) -> Res {
-    ui.base_env()?.discard().await.map_err(plain)
-}
-
-#[tauri::command]
-async fn delete_template(ui: State<'_, Ui>) -> Res {
-    ui.base_env()?.delete_template().await.map_err(plain)
-}
-
-/// A machine's or the base env's id.
-#[tauri::command]
-fn open_terminal(ui: State<'_, Ui>, id: String) -> Res {
-    let title = if ui.base_env()?.instance_id().as_deref() == Some(id.as_str()) {
-        "t337 · base env".to_owned()
-    } else {
-        format!("t337 · {}", ui.app()?.machine(&id).map_err(plain)?.name())
-    };
-    ssh.open_terminal(&id, &title).map_err(plain) // `ssh`: the app's `Ssh`
-}
-
-// Add all seven commands to `generate_handler!`.
-```
-
-`machine.name()` and `ssh` stand for whatever the ported `app.rs` offers.
-
-**Changing the key.** Without `stop_base_env_manager`, the old refresh loop keeps the old manager
-alive, and two managers overwrite each other's `baseenv.json`. Stopping it does not end an operation
-already running: a start, sign-in step or save finishes on the old manager and can still write the
-file. So refuse to change the key while the view's state is `creating` or `saving`, or a sign-in is
-open. If the new key belongs to another workspace, delete `baseenv.json` after stopping, because its
-records name things in the old one.
-
-**Creating a machine from the template:** take `template_record()`, use
-`NewInstance::vm(&t.name, size.resources(disk.max(t.disk_gb)))` with `kind = None`, then provision
-as usual.
+**Changing the key.** Without stopping the old app, its refresh loop would keep the old manager
+alive, and two managers would overwrite each other's `baseenv.json`. Stopping it does not end an
+operation already running: a start, sign-in step or save finishes on the old manager and can
+still write the file. So `set_api_key` and `clear_api_key` call `App::check_key_change` first,
+and `set_api_key` again right before it keeps the new key. After the app stopped,
+`set_aside_other_workspaces_base_env` looks up what `baseenv.json` names (template, stale
+templates, the VM) with the new key. None found, with every lookup answered: the file is
+another workspace's and is moved to `baseenv.other-workspace-<ms>.json` (kept, not deleted), and
+a notification names the template, which bills in the other workspace until deleted there.
+Anything found, or a lookup failing: the file stays.
 
 ## Live check
 
@@ -285,6 +193,33 @@ Also seen:
 **Spend:** under $0.01 for both runs and the disk measurements (balance $4.9507 before, $4.9429
 after, in a shared workspace; compute can settle for 2 h).
 
+**Through the app** (`T337_AGENT37_KEY=... cargo run --example live_e2e -- --template-flow`, names
+`t337-dev-p5-*`, `app: t337-dev`): the base env and a machine made from its template, driven
+through `App` as the tray does. One run passed end to end on Linux (an earlier one stopped at a
+check of the example itself, which read the watchdog's status after the app had dropped it, and
+cleaned up):
+
+| | Seconds |
+| - | - |
+| `start_base_env` to ready (two runs) | 17.6 / 25.6 |
+| GitHub step to its device code / cancel to `false`, `gh` gone | 1.5 to 1.8 / 1.8 to 2.4 |
+| `save_base_env` to the VM deleted (918 MB, $0.0734 a month, no entrypoint) | 13.6 / 21.3 |
+| `create_machine {template: true}` to provisioned (template name, disk 10, `type: vm`) | 19.9 / 17.1 |
+| T3 through the proxy on localhost: descriptor, pairing, a WebSocket | 1.1 |
+| Sleep now: drain, capture, sleep | 5.3 |
+| A request through the proxy wakes it (VM awake in 2.6 s; the request answered in 9.3 s), same T3 pid | 9.9 |
+| Asleep with work due 8 min out → running again by the wake cron | 367 after the sleep, 32 s into the cron's minute |
+| Delete the machine / the template | 0.6 / 1.2 |
+
+On the machine: the marker written in `/root` on the base env, Claude Code, Codex and gh on a login
+PATH; none of a planted `~/.t3` file, a job log in `~/.t337/jobs` or `~/.bash_history`. The base env
+VM was neither a machine nor untracked, and a key change was refused during the sign-in. The
+example checks `untracked` only for the base env's own id: the workspace may hold other
+`t337-dev` VMs. Spend: $0.0005 and $0.0009 by the balance (before settling); nothing of either
+run left, the run's SSH key included.
+
 **Not verified:** approving any sign-in in a browser (so `finishing`, `done: true` and sign-ins
-surviving the snapshot), `ssh-key` against GitHub, the tray wiring, and anything on macOS
-(including "Open terminal" opening a window).
+surviving the snapshot), `ssh-key` against GitHub, the Tauri app itself (the tray commands and
+panel; the run goes through `App`, not `tray.rs`), the set-aside of another workspace's
+`baseenv.json` against real Agent37 (tested on the fake), and anything on macOS (including "Open
+terminal" opening a window).

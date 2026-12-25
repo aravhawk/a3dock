@@ -77,17 +77,16 @@ interface UiState {
   setupBusy: boolean;              // an install / sign-in started from the UI is running
   account: { workspace: string | null; balance: number; autoTopUp: boolean } | null; // Agent37 wallet
   machines: MachineView[];
-  costs: { today: number; month: number }; // dollars, t337's machines (deleted ones included in their period)
-                                   // and the template, by UTC day as Agent37 bills (settling within 2 h).
+  costs: { today: number; month: number }; // dollars, t337's machines (deleted ones included in their period),
+                                   // the base env VM and the template's storage, by UTC day as Agent37 bills (settling within 2 h).
                                    // Looked up every 5 min, when a machine starts or stops,
                                    // and as the panel opens (at most every 30 s)
   settings: { startAtLogin: boolean };
   sizes: { id: "small" | "large"; spec: string; hourly: number }[]; // {id:"small", spec:"2 vCPU · 4 GB", hourly:0.0151}
   diskMonthlyPerGb: number;        // 0.08: disk bills while asleep too
   template: { savedAt: number; sizeGb: number; monthly: number; diskGb: number } | null;
-                                   // the user's one base env template; null: none yet → the list offers "Set up your base env".
-                                   // Always null until the base env module lands
-  baseEnv: BaseEnvView | null;     // the setup VM, while one exists (see below); null until then too
+                                   // the user's one base env template; null: none yet → the list offers "Set up your base env"
+  baseEnv: BaseEnvView | null;     // the setup VM, while one exists (see below)
   mcp: { claudeCode: boolean | null; codex: boolean | null };
                                    // t337 registered as an MCP server in that CLI; null = CLI not installed
                                    // (Settings → "Coding agents" disables its button with a hint)
@@ -133,8 +132,8 @@ interface MachineDetails {
 | command | args | notes |
 |---|---|---|
 | `get_state` | – | |
-| `set_api_key` | `{ key, confirm? }` | checks it with Agent37, then keeps it in the OS keychain; rejects with Agent37's reason. With machines tracked (in the saved state), the key must reach one of them: a key for another workspace rejects with a message starting `None of your t337 machines are in this key's Agent37 workspace` (`OTHER_WORKSPACE` in types.ts), and the UI offers to use it anyway with `confirm: true`. Under such a key no machine shows as deleted and no pending delete is dropped: their rows read "Not in this key's Agent37 workspace" until a key for their workspace is set again |
-| `clear_api_key` | – | forgets the key; machines keep existing on Agent37 |
+| `set_api_key` | `{ key, confirm? }` | checks it with Agent37, then keeps it in the OS keychain; rejects with Agent37's reason. With machines tracked (in the saved state), the key must reach one of them: a key for another workspace rejects with a message starting `None of your t337 machines are in this key's Agent37 workspace` (`OTHER_WORKSPACE` in types.ts), and the UI offers to use it anyway with `confirm: true`. Under such a key no machine shows as deleted and no pending delete is dropped: their rows read "Not in this key's Agent37 workspace" until a key for their workspace is set again. Rejects while the base env is being set up or saved, or a sign-in is open on it. When the new key's workspace has none of the base env's records, they are set aside (template null) and a notification names the template |
+| `clear_api_key` | – | forgets the key; machines keep existing on Agent37, so do the base env and the template |
 | `create_machine` | `{ name, size, template, projects? }` | `template: true` starts it from the user's template (the default when there is one; rejects when there is none). Resolves when done (~15–30 s); a `creating` row shows progress meanwhile; at the end T3 Code shows its own "Add backend?" dialog. `projects`: `local_projects` ids, added one after another once it is up (progress in `projects`; a failure notifies) |
 | `local_projects` | – | → `{ id, title, path, repoKey, icon: string \| null }[]`: this computer's T3 Code projects that have a git remote (what T3's own "Add to another machine" accepts), pinned first then most recent, read from T3 Code's server with t337's own session. `icon`: favicon as a `data:` URL, null if none (UI shows a letter tile). A project counts as on a machine when one of its `projects` has the same `repoKey` |
 | `add_project` | `{ id, projectId }` | adds that project the way T3 Code's "Add to another machine" does: `projectClone.start` on the machine (clone over HTTPS from its remote, registered as a T3 project, progress in T3 Code too), then its `.env` files via `projects.writeFile`. Resolves once cloned; not a tracked action, the machine's `projects` show progress. A clone GitHub refuses rejects with a pointer to signing in to GitHub on that machine (`sign_in_github`): its git uses the GitHub login made there |
@@ -145,11 +144,11 @@ interface MachineDetails {
 | `sign_in_agent` | `{ id, instanceId }` | instanceId = an `agents` one's with `canSignIn`; resolves `true` once signed in (user finishes in the browser, up to 10 min), `false` when cancelled. Not a tracked action: the machine's `login` shows it |
 | `sign_in_github` | `{ id }` | `gh auth login` there (device code in the browser), then `gh auth setup-git`; resolves `true` once signed in, `false` when cancelled; shown in `login` like an agent sign-in (`name` "GitHub", `instanceId` "github") |
 | `open_terminal` | `{ id }` | a machine's or the base env's id: opens a shell there in the system terminal (Terminal.app on macOS), over Agent37's SSH with t337 as the ProxyCommand |
-| `start_base_env` | `{ edit }` | creates the base env VM (from the template if `edit`). This and the five base env commands below reject with "not available yet" until the base env module lands |
-| `base_env_step` | `{ step }` | runs that checklist step there; resolves `true` when done, `false` when cancelled |
-| `cancel_base_env_login` | – | |
+| `start_base_env` | `{ edit }` | creates the base env VM (from the template if `edit`) and installs the tools there; resolves once it is ready (about 20–30 s), or once discarded meanwhile; `baseEnv` shows `creating` with the step in `detail` until then. One base env operation runs at a time: another rejects with a plain message (e.g. "your base env is still being set up"). While a base env is being set up or saved, or a sign-in is open on it, `set_api_key` and `clear_api_key` reject too. Its checklist is read again every 20 s while the panel is shown |
+| `base_env_step` | `{ step }` | runs that checklist step there; resolves `true` when done, `false` when cancelled. `github`, `claude`, `codex` open the sign-in page in the browser (`login` shows it, with GitHub's device code); `ssh` rejects with "Sign in to GitHub first" until GitHub is signed in |
+| `cancel_base_env_login` | – | ends the sign-in running there (its step resolves `false`), unless it is already finishing |
 | `save_base_env` | – | snapshot as the template, delete the previous template once saved, delete the VM |
-| `discard_base_env` | – | deletes the VM without saving |
+| `discard_base_env` | – | deletes the VM without saving, stopping a setup or sign-in first; rejects during a save |
 | `delete_template` | – | machines made from it keep running |
 | `turn_on_connect` | `{ id }` | turns on T3 Connect with T3's own `t3 connect link` on the machine, then restarts T3 there under t337's supervisor, which starts the tunnel: T3's sign-in page opens in the browser (its code in `login.code`), the user approves it, T3 restarts (no longer cancellable); resolves `true` once other devices can reach it (up to ~15 min), `false` when cancelled; not a tracked action, the machine's `login` shows it. Rejects while an agent works or waits on the user there, before the sign-in and again before the restart (the restart would stop it, or expire the approval it waits on). Details shows "other devices · T3 Connect" with Turn on, or "on" |
 | `cancel_login` | `{ id }` | ends the sign-in running there (`login`): stops it on the machine, and its keeping the machine awake |
