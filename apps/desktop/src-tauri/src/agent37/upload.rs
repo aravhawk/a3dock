@@ -8,7 +8,7 @@ use super::exec::shell_quote;
 use super::Client;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::future::try_join_all;
 use sha2::{Digest, Sha256};
 
 /// Bytes per chunk: about 700 KB of base64, leaving the 1 MB body limit a 30% margin.
@@ -48,15 +48,19 @@ impl Client {
         let parts: Vec<&[u8]> = bytes.chunks(chunk.max(1)).collect();
         let count = parts.len();
         self.exec_read(id, &format!("umask 077; mkdir -p {}", shell_quote(dir))).await.and_then(super::exec::ok_unit)?;
-        stream::iter(parts.into_iter().enumerate())
+        let writes: Vec<String> = parts
+            .into_iter()
+            .enumerate()
             .map(|(n, part)| {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(part);
-                let cmd = format!("umask 077; printf %s {b64} | base64 -d > {t}.{n}");
-                async move { self.exec_read(id, &cmd).await.and_then(super::exec::ok_unit) }
+                format!("umask 077; printf %s {b64} | base64 -d > {t}.{n}")
             })
-            .buffer_unordered(PARALLEL)
-            .try_collect::<Vec<()>>()
-            .await?;
+            .collect();
+        // In groups, not a buffered stream: a stream of borrowing futures isn't `Send` to the
+        // compiler (rust-lang/rust#102211), and callers run in spawned tasks.
+        for group in writes.chunks(PARALLEL) {
+            try_join_all(group.iter().map(|cmd| async move { self.exec_read(id, cmd).await.and_then(super::exec::ok_unit) })).await?;
+        }
         let sha = hex(&Sha256::digest(bytes));
         let finish = format!(
             "set -e; umask 077; t={t}; i=0; while [ $i -lt {count} ]; do cat \"$t.$i\"; i=$((i+1)); done > \"$t\"; \

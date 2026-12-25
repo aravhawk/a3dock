@@ -20,7 +20,7 @@
 // workspace template accept crons; the status says so, and the laptop then wakes it itself).
 
 import { createServer } from "node:http";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { availableParallelism, homedir } from "node:os";
@@ -655,6 +655,17 @@ async function tick() {
   pingIfDue();
 }
 
+// The billed disk (the home folder): the app grows it while the machine is idle once it is over
+// 80% full. Null if it can't be read.
+function disk() {
+  try {
+    const s = statfsSync(HOME);
+    return { usedBytes: (s.blocks - s.bfree) * s.bsize, availBytes: s.bavail * s.bsize, sizeBytes: s.blocks * s.bsize };
+  } catch {
+    return null;
+  }
+}
+
 function status() {
   return {
     phase,
@@ -679,6 +690,7 @@ function status() {
     resumedAt,
     keepalive,
     wakeCron: { state: wakeCron.state, at: cron?.at ?? null, error: wakeCron.error },
+    disk: disk(),
   };
 }
 

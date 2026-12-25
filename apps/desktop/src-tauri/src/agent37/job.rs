@@ -237,6 +237,11 @@ impl Job {
 
     /// Waits for it to end; fails unless it exited 0, with its last line of stderr, else of stdout.
     pub async fn wait(mut self) -> Result<()> {
+        self.finish().await
+    }
+
+    /// `wait`, keeping the job: to `kill` or `remove` it after.
+    pub async fn finish(&mut self) -> Result<()> {
         if self.exit_code().await? == 0 {
             return Ok(());
         }
