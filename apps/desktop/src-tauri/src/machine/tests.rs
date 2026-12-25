@@ -434,6 +434,82 @@ async fn upstream_sockets_close_as_the_machine_sleeps() {
     proxy.abort();
 }
 
+/// T3 Code's socket to the machine's proxy on `port`.
+async fn open_client(port: u16) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://localhost:{port}/ws")).unwrap();
+    req.headers_mut().insert("authorization", "Bearer client".parse().unwrap());
+    for _ in 0..50 {
+        if let Ok((ws, _)) = tokio_tungstenite::connect_async(req.clone()).await {
+            return ws;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the proxy didn't take the socket");
+}
+
+/// The next text frame from the proxy, as JSON.
+async fn next_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) -> Value {
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), futures_util::StreamExt::next(ws)).await.expect("a frame");
+        match msg.expect("the socket is open").expect("a frame") {
+            tokio_tungstenite::tungstenite::Message::Text(t) => return serde_json::from_str(t.as_str()).unwrap(),
+            tokio_tungstenite::tungstenite::Message::Close(c) => panic!("the proxy closed the socket: {c:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// Agent37's sleep call fails on a drained machine: it is left to Agent37's own sleep. Nothing
+/// goes through the edge until the next try, minutes later (any byte restarts Agent37's idle
+/// timer), and T3 Code's socket stays parked on the drain instead of reconnecting upstream. A
+/// request that needs the machine calls the sleep off and goes live again.
+#[tokio::test]
+async fn a_failing_sleep_call_leaves_the_edge_alone() {
+    let mut h = harness("sleep-fails", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    h.machine.update_record(|r| r.local_port = port);
+    h.machine.prime().await.unwrap();
+    let proxy = tokio::spawn(crate::proxy::serve(h.machine.clone()));
+    let mut client = open_client(port).await;
+    until("the upstream socket", 5, || h.stage.lock().unwrap().sockets == 1).await;
+
+    let refused = json!({"error": {"code": "invalid_request", "message": "fake sleep failure"}});
+    h.fake.fail(reqwest::Method::POST, "/sleep", 400, refused, 100);
+    let mut drained = status("drained", false);
+    drained["manifest"] = json!({"sequence": 7, "threads": {}});
+    h.set_status(drained);
+    let run = tokio::spawn(h.machine.clone().run());
+    until("the sleep call", 10, || h.called("sleep")).await;
+    until("up again", 10, || h.machine.power() == Power::Running && !*h.machine.sleeping.lock().unwrap()).await;
+    until("the upstream closed", 5, || h.stage.lock().unwrap().sockets == 0).await;
+    let seen = h.stage.lock().unwrap().requests.len();
+    tokio::time::sleep(WATCHDOG_POLL + Duration::from_secs(2)).await;
+    let after: Vec<String> = h.stage.lock().unwrap().requests[seen..].to_vec();
+    assert!(after.is_empty(), "nothing through the edge after the failed sleep: {after:?}");
+    assert_eq!(h.count("POST /sleep-check"), 1);
+    assert_eq!(h.stage.lock().unwrap().sockets_opened, 1, "no new upstream");
+    assert!(h.machine.is_quiet());
+
+    // Still open, answered by the proxy.
+    let text = |v: Value| tokio_tungstenite::tungstenite::Message::text(v.to_string());
+    futures_util::SinkExt::send(&mut client, text(json!({"_tag": "Ping"}))).await.unwrap();
+    assert_eq!(next_frame(&mut client).await["_tag"], "Pong");
+
+    // Someone needs it: the sleep is called off and the socket goes live again.
+    let request = json!({"_tag": "Request", "id": "1", "tag": "server.getConfig", "payload": {}, "headers": []});
+    futures_util::SinkExt::send(&mut client, text(request)).await.unwrap();
+    until("the sleep called off", 10, || h.requested("POST /activity")).await;
+    until("a new upstream", 10, || h.stage.lock().unwrap().sockets_opened == 2).await;
+    assert!(!h.machine.is_quiet());
+    assert_eq!(h.machine.power(), Power::Running);
+    assert!(!h.called("start"), "it never slept");
+    let _ = h.notifications();
+    run.abort();
+    proxy.abort();
+}
+
 /// Agent37 resizes only an awake VM: an asleep machine is woken first, then resized, and runs
 /// on its new shape once T3 answers.
 #[tokio::test]

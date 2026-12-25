@@ -54,10 +54,13 @@ const DUE_WAKE_RETRY: Duration = Duration::from_secs(5 * 60);
 /// A running machine's link is checked this often: links can be turned on, fail or near expiry
 /// while it stays up.
 const LINK_CHECK: Duration = Duration::from_secs(10 * 60);
-/// A drained machine that this app could not put to sleep is tried again this often.
-const SLEEP_RETRY: Duration = Duration::from_secs(2 * 60);
-/// Drained this long and still up: Agent37's own sleep (300-360 s after the pings stop) didn't
-/// come either, so something holds it up. The user is told once.
+/// A drained machine that this app could not put to sleep is tried again this often. Each try
+/// asks the watchdog first, through the edge, which restarts Agent37's idle timer: further apart
+/// than Agent37's own sleep of a drained VM (300-360 s after the last edge traffic), so the
+/// retries can't keep it up. That sleep is the fallback.
+const SLEEP_RETRY: Duration = Duration::from_secs(7 * 60);
+/// Drained this long, the sleep call failed, and still up: Agent37's own sleep didn't come
+/// either. The user is told once.
 const OVERDUE_SLEEP: Duration = Duration::from_secs(8 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -253,11 +256,13 @@ impl Shared {
 
 /// Since the watchdog drained the machine: this app no longer polls it, as any byte through the
 /// edge keeps the VM awake, and puts it to sleep.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Quiet {
     since: Instant,
     /// When to try the sleep call again.
     next_try: Instant,
+    /// Why the last sleep call failed, in plain words.
+    failure: Option<String>,
 }
 
 pub struct MachineRuntime {
@@ -428,6 +433,14 @@ impl MachineRuntime {
         self.quiet.lock().unwrap().is_some()
     }
 
+    /// In use again after a drain: this app polls the watchdog again, and T3 Code's sockets
+    /// parked on the drain go live (they follow the power, so they are nudged on it).
+    fn end_quiet(&self) {
+        if self.quiet.lock().unwrap().take().is_some() {
+            self.power.send_modify(|_| {});
+        }
+    }
+
     pub fn save_cache(&self) {
         // Serialized and written under the lock: one writer at a time for the file.
         let result = {
@@ -573,8 +586,9 @@ impl MachineRuntime {
             if self.is_quiet()
                 || self.watchdog_status().is_some_and(|w| matches!(w.phase, WatchdogPhase::Draining | WatchdogPhase::Drained))
             {
-                // Someone needs it after all: call the sleep off.
+                // Someone needs it after all: call the sleep off, even if the watchdog missed it.
                 self.send_activity(false).await;
+                self.end_quiet();
             }
             // A message accepted while another caller's wake was finishing.
             self.flush_deferred_commands().await;
@@ -648,7 +662,7 @@ impl MachineRuntime {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        *self.quiet.lock().unwrap() = None;
+        self.end_quiet();
         // From here on the machine runs: whatever it slept with is history. A sleep the proxy
         // did not see may have outdated the recorded reads too.
         if !fresh {
@@ -941,7 +955,7 @@ impl MachineRuntime {
     /// Keeps a status without acting on its phase: one an action answered with.
     fn note_status(&self, s: WatchdogStatus) {
         if s.phase == WatchdogPhase::Active {
-            *self.quiet.lock().unwrap() = None;
+            self.end_quiet();
         }
         *self.watchdog.lock().unwrap() = Some(s);
         self.shared.changed();
@@ -1042,7 +1056,7 @@ impl MachineRuntime {
         if s.phase == WatchdogPhase::Active {
             // Back in use after a drain: an earlier capture no longer describes the machine.
             self.drop_capture();
-            *self.quiet.lock().unwrap() = None;
+            self.end_quiet();
         }
         if self.record.read().unwrap().next_due_at != s.next_due_at {
             self.update_record(|r| r.next_due_at = s.next_due_at);
@@ -1108,7 +1122,7 @@ impl MachineRuntime {
     /// loop put it to sleep now.
     fn begin_quiet(&self) {
         let now = Instant::now();
-        self.quiet.lock().unwrap().get_or_insert(Quiet { since: now, next_try: now });
+        self.quiet.lock().unwrap().get_or_insert(Quiet { since: now, next_try: now, failure: None });
         self.shared.power_poll.notify_one();
     }
 
@@ -1125,7 +1139,7 @@ impl MachineRuntime {
             Ok(s) => *self.watchdog.lock().unwrap() = Some(s),
             Err(e) if e.is::<Refused>() => {
                 tracing::info!("{} is in use again: no sleep ({e})", self.id());
-                *self.quiet.lock().unwrap() = None;
+                self.end_quiet();
                 return Ok(false);
             }
             Err(e) => return Err(e.context("checking with the watchdog before sleeping")),
@@ -1209,7 +1223,9 @@ impl MachineRuntime {
             let came_up = running && !was_running;
             was_running = running;
             if running {
-                if came_up || last_link_check.is_none_or(|t| t.elapsed() >= LINK_CHECK) {
+                // Not while drained: any byte through the edge would keep it up. Back from a
+                // sleep call that failed, it didn't come up either.
+                if !self.is_quiet() && (came_up || last_link_check.is_none_or(|t| t.elapsed() >= LINK_CHECK)) {
                     last_link_check = Some(Instant::now());
                     let this = self.clone();
                     tokio::spawn(async move {
@@ -1243,9 +1259,19 @@ impl MachineRuntime {
                     }
                 }
                 // Drained, by this poll or before: asleep within seconds, not Agent37's minutes.
-                let quiet = *self.quiet.lock().unwrap();
-                if let Some(q) = quiet.filter(|q| Instant::now() >= q.next_try) {
-                    self.try_sleep(q, &mut overdue_told).await;
+                let quiet = self.quiet.lock().unwrap().clone();
+                if quiet.as_ref().is_some_and(|q| Instant::now() >= q.next_try) {
+                    self.try_sleep().await;
+                }
+                if let Some(q) = self.quiet.lock().unwrap().clone()
+                    && let Some(why) = q.failure
+                    && q.since.elapsed() >= OVERDUE_SLEEP
+                    && !std::mem::replace(&mut overdue_told, true)
+                {
+                    self.shared.notify(
+                        format!("{} won't go to sleep", self.record().name),
+                        format!("{why} t337 tries again every few minutes; until it sleeps it bills as if awake."),
+                    );
                 }
             }
             tokio::time::sleep(WATCHDOG_POLL).await;
@@ -1305,22 +1331,14 @@ impl MachineRuntime {
         self.provision(None).await.map(drop)
     }
 
-    /// Puts the drained machine to sleep; on failure tries again later, and tells the user once
-    /// when it stays up past `OVERDUE_SLEEP`.
-    async fn try_sleep(&self, q: Quiet, overdue_told: &mut bool) {
-        match self.sleep_drained().await {
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!("{e:#}");
-                if let Some(quiet) = self.quiet.lock().unwrap().as_mut() {
-                    quiet.next_try = Instant::now() + SLEEP_RETRY;
-                }
-                if q.since.elapsed() >= OVERDUE_SLEEP && !std::mem::replace(overdue_told, true) {
-                    self.shared.notify(
-                        format!("{} won't go to sleep", self.record().name),
-                        format!("{} t337 keeps trying; until then it bills as if awake.", crate::agent37::plain(&e)),
-                    );
-                }
+    /// Puts the drained machine to sleep; on failure leaves it to Agent37's own sleep, touching
+    /// nothing through the edge, and tries again after `SLEEP_RETRY`.
+    async fn try_sleep(&self) {
+        if let Err(e) = self.sleep_drained().await {
+            tracing::warn!("{e:#}");
+            if let Some(quiet) = self.quiet.lock().unwrap().as_mut() {
+                quiet.next_try = Instant::now() + SLEEP_RETRY;
+                quiet.failure = Some(crate::agent37::plain(&e));
             }
         }
     }

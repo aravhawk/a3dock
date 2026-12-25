@@ -429,6 +429,10 @@ impl Session {
         if power != Power::Running || self.phase != Phase::Asleep {
             return Ok(None);
         }
+        // Up because a sleep call failed: still drained, so it stays parked.
+        if self.m.is_quiet() {
+            return Ok(None);
+        }
         if self.held.is_empty() && !self.cached.is_empty() {
             return Ok(Some("machine woke".into()));
         }
@@ -438,6 +442,9 @@ impl Session {
 
     async fn on_internal(&mut self, ev: Internal) -> Step {
         match ev {
+            // Drained, about to sleep: no new upstream, whose pings would keep the VM up. Parked
+            // as if asleep; what needs the machine calls the sleep off and wakes it.
+            Internal::Settled(Power::Running) if self.m.is_quiet() => self.go_asleep().await?,
             // Agent37 may have reported it asleep during the flush.
             Internal::Settled(Power::Running) if self.m.power() == Power::Running => self.connect(),
             Internal::Settled(_) => self.go_asleep().await?,
@@ -641,6 +648,14 @@ impl Session {
     }
 
     async fn after_upstream_lost(&mut self, power: Power) -> Step {
+        // This app's sleep call failed and the machine is still drained: nothing changed since,
+        // so the client's view holds. Parked rather than reconnected, which would keep the VM up
+        // while Agent37 is about to sleep it on its own.
+        if power == Power::Running && self.m.is_quiet() {
+            tracing::info!("{} stays up after a failed sleep: its client is parked", self.m.id());
+            self.go_asleep().await?;
+            return Ok(None);
+        }
         // A network blip, or a sleep the client may have missed the end of (the laptop slept
         // too): let T3 Code reconnect and resync.
         if power != Power::Stopped || self.m.fresh_capture().is_none() {

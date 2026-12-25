@@ -115,7 +115,8 @@ fn iso_in(secs: i64) -> String {
 }
 
 async fn descriptor(State(m): M) -> Response {
-    if m.power() == Power::Running {
+    // Not while drained: its bytes would keep the VM up as Agent37 is about to sleep it.
+    if m.power() == Power::Running && !m.is_quiet() {
         let _ = tokio::time::timeout(DESCRIPTOR_REFRESH, m.fetch_descriptor()).await;
     }
     let cached = m.cache.lock().unwrap().descriptor.clone();
