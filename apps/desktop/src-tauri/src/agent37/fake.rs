@@ -45,6 +45,10 @@ struct Failure {
     status: u16,
     body: Value,
     times: u32,
+    /// The call is carried out first, and only its answer lost on the way.
+    after: bool,
+    /// No answer at all: the connection stays open, silent.
+    stall: bool,
 }
 
 struct Fake {
@@ -59,6 +63,8 @@ struct Fake {
     billing: Billing,
     usage: Usage,
     resize_moves: bool,
+    /// Seconds Agent37's clock is ahead of this computer's: in `Date` and `slept_at`.
+    skew: i64,
     calls: Vec<String>,
     failures: Vec<Failure>,
     exec_handlers: Vec<ExecHandler>,
@@ -138,6 +144,7 @@ impl FakeAgent37 {
             },
             usage: Usage::default(),
             resize_moves: false,
+            skew: 0,
             calls: Vec::new(),
             failures: Vec::new(),
             exec_handlers: Vec::new(),
@@ -198,7 +205,7 @@ impl FakeAgent37 {
     pub fn set_status(&self, id: &str, status: Status) {
         self.with(|s| {
             if let Some(i) = s.instances.get_mut(id) {
-                i.slept_at = (status == Status::Sleeping).then(now);
+                i.slept_at = (status == Status::Sleeping).then(|| now() + s.skew);
                 i.status = status;
             }
         });
@@ -214,6 +221,12 @@ impl FakeAgent37 {
 
     pub fn set_usage(&self, usage: Usage) {
         self.with(|s| s.usage = usage);
+    }
+
+    /// Agent37's clock runs `secs` ahead of this computer's (behind if negative): its `Date`
+    /// headers and sleep times say so.
+    pub fn set_clock_skew(&self, secs: i64) {
+        self.with(|s| s.skew = secs);
     }
 
     /// Resizes answer `202` with the instance still `updating`, as a move to another host does.
@@ -233,7 +246,26 @@ impl FakeAgent37 {
     /// `status` and `body`, before anything else (auth included).
     pub fn fail(&self, method: Method, path_contains: &str, status: u16, body: Value, times: u32) {
         self.with(|s| {
-            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status, body, times });
+            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status, body, times, after: false, stall: false });
+        });
+    }
+
+    /// Never answers the next `times` calls of `method` whose path contains `path_contains`, as
+    /// a control plane that takes connections and hangs.
+    pub fn stall(&self, method: Method, path_contains: &str, times: u32) {
+        self.with(|s| {
+            let path_contains = path_contains.to_owned();
+            s.failures.push(Failure { method, path_contains, status: 504, body: Value::Null, times, after: false, stall: true });
+        });
+    }
+
+    /// Carries out the next `times` calls of `method` whose path contains `path_contains`, then
+    /// loses their answers: the caller gets the edge's 504 instead, as when a gateway timed out.
+    pub fn lose_answers(&self, method: Method, path_contains: &str, times: u32) {
+        // As a gateway sends it: no error code of Agent37's own.
+        let body = json!({"message": "fake: the answer was lost"});
+        self.with(|s| {
+            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status: 504, body, times, after: true, stall: false });
         });
     }
 
@@ -302,6 +334,8 @@ fn router(state: Shared) -> Router {
 async fn gate(State(state): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     let exec_plane = path.starts_with("/exec/");
+    let mut lost = None;
+    let mut stalled = false;
     {
         let mut s = state.lock().unwrap();
         s.calls.push(format!("{} {path}", req.method()));
@@ -309,9 +343,36 @@ async fn gate(State(state): State<Shared>, req: Request, next: Next) -> Response
         if let Some(f) = s.failures.iter_mut().find(|f| f.times > 0 && f.method == method && path.contains(&f.path_contains)) {
             f.times -= 1;
             let status = StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            return (status, Json(f.body.clone())).into_response();
+            if f.stall {
+                stalled = true;
+            } else if !f.after {
+                return (status, Json(f.body.clone())).into_response();
+            }
+            lost = Some((status, f.body.clone()));
         }
     }
+    if stalled {
+        return std::future::pending().await;
+    }
+    let skew = state.lock().unwrap().skew;
+    let mut res = gate_lost_or_checked(lost, exec_plane, req, next).await;
+    let date = (chrono::Utc::now() + chrono::TimeDelta::seconds(skew)).format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&date) {
+        res.headers_mut().insert(axum::http::header::DATE, v);
+    }
+    res
+}
+
+async fn gate_lost_or_checked(lost: Option<(StatusCode, Value)>, exec_plane: bool, req: Request, next: Next) -> Response {
+    if let Some((status, body)) = lost {
+        let _ = Box::pin(gate_checked(exec_plane, req, next)).await;
+        return (status, Json(body)).into_response();
+    }
+    gate_checked(exec_plane, req, next).await
+}
+
+/// The key check of each plane, then the call.
+async fn gate_checked(exec_plane: bool, req: Request, next: Next) -> Response {
     let headers = req.headers();
     if exec_plane {
         if headers.get("x-agent37-key").and_then(|v| v.to_str().ok()) != Some(FAKE_KEY) {
@@ -441,13 +502,14 @@ async fn lifecycle(State(state): State<Shared>, Path((id, action)): Path<(String
     let body = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let mut s = state.lock().unwrap();
     let moves = s.resize_moves;
+    let skew = s.skew;
     let Some(i) = s.instances.get_mut(&id) else { return not_found("Instance") };
     let ack = |i: &Instance| json!({"id": i.id, "status": i.status, "resources": i.resources});
     match action.as_str() {
         "sleep" => {
             if i.status != Status::Sleeping {
                 i.status = Status::Sleeping;
-                i.slept_at = Some(now());
+                i.slept_at = Some(now() + skew);
             }
             ok(StatusCode::OK, json!({"id": i.id, "status": "sleeping"}))
         }

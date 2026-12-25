@@ -180,7 +180,7 @@ function Stat({ label, value }: { label: string; value: string | null }) {
 }
 
 const DISK_WARNINGS = {
-  nearlyFull: "Almost full. t337 grows it once agents finish.",
+  nearlyFull: "Almost full. t337 grows it once nobody is using it.",
   atMax: "At the 30 GB maximum. Free up space.",
   growing: "Growing disk, restarting…",
 } as const;

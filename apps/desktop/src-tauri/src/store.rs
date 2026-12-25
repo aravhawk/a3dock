@@ -117,6 +117,9 @@ pub struct State {
     /// What to delete on Agent37 until Agent37 confirms each gone.
     pub doomed: Vec<Doomed>,
     pub template: Option<TemplateRecord>,
+    /// `app::key_id` of the Agent37 key last seen to reach the instances above. None: saved
+    /// before it was kept, by the key in use since.
+    pub key_id: Option<String>,
 }
 
 /// An instance to delete: a deleted machine's, or one a create made before it failed or a quit cut

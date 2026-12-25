@@ -63,7 +63,7 @@ interface MachineView {
   disk: {              // its billed disk (the home folder); null while unknown
     usedGb: number; sizeGb: number; maxGb: number; // maxGb = 30
     warning: "nearlyFull" | "atMax" | "growing" | null;
-                       // nearlyFull: over 95% while agents work (t337 won't reboot it mid-run to grow it);
+                       // nearlyFull: over 95% while it's in use (t337 grows it, a reboot, only once nobody is using it);
                        // atMax: 30 GB and over 80% full; growing: being grown now (the VM reboots).
                        // usedGb: of /root, as the watchdog last read it (GB of 10^9 bytes); sizeGb: the
                        // billed disk. null until the machine was first read running
@@ -133,7 +133,7 @@ interface MachineDetails {
 | command | args | notes |
 |---|---|---|
 | `get_state` | – | |
-| `set_api_key` | `{ key }` | checks it with Agent37, then keeps it in the OS keychain; rejects with Agent37's reason |
+| `set_api_key` | `{ key, confirm? }` | checks it with Agent37, then keeps it in the OS keychain; rejects with Agent37's reason. With machines tracked (in the saved state), the key must reach one of them: a key for another workspace rejects with a message starting `None of your t337 machines are in this key's Agent37 workspace` (`OTHER_WORKSPACE` in types.ts), and the UI offers to use it anyway with `confirm: true`. Under such a key no machine shows as deleted and no pending delete is dropped: their rows read "Not in this key's Agent37 workspace" until a key for their workspace is set again |
 | `clear_api_key` | – | forgets the key; machines keep existing on Agent37 |
 | `create_machine` | `{ name, size, template, projects? }` | `template: true` starts it from the user's template (the default when there is one; rejects when there is none). Resolves when done (~15–30 s); a `creating` row shows progress meanwhile; at the end T3 Code shows its own "Add backend?" dialog. `projects`: `local_projects` ids, added one after another once it is up (progress in `projects`; a failure notifies) |
 | `local_projects` | – | → `{ id, title, path, repoKey, icon: string \| null }[]`: this computer's T3 Code projects that have a git remote (what T3's own "Add to another machine" accepts), pinned first then most recent, read from T3 Code's server with t337's own session. `icon`: favicon as a `data:` URL, null if none (UI shows a letter tile). A project counts as on a machine when one of its `projects` has the same `repoKey` |

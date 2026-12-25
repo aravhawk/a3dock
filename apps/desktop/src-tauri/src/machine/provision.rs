@@ -276,6 +276,43 @@ mod tests {
         assert!(new_instance(&NewMachine { size: "default", ..m }).is_err());
     }
 
+    /// `tools.sh stage-t3` downloads a version once, and another version again (T3 Code updated
+    /// twice between wakes), with a stand-in for T3's installer.
+    #[cfg(unix)]
+    #[test]
+    fn stages_each_new_version_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("t337-stage-{}", random_token()));
+        let (dir, bin) = (root.join("t337"), root.join("bin"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let tools = TOOLS_SH
+            .replace("DIR=/root/.t337\n", &format!("DIR={}\n", dir.display()))
+            .replace("export PATH=\"/root/.local/bin:", &format!("export PATH=\"{}:", bin.display()));
+        std::fs::write(root.join("tools.sh"), tools).unwrap();
+        // The installer: counts its runs, and writes the launcher where it is told.
+        let curl = format!(
+            "#!/bin/sh\necho x >> {}/downloads\nprintf 'mkdir -p \"$T3CODE_INSTALL_BIN_DIR\"; echo \"$T3CODE_VERSION\" > \"$T3CODE_INSTALL_BIN_DIR/t3\"\\n'\n",
+            root.display()
+        );
+        std::fs::write(bin.join("curl"), curl).unwrap();
+        std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stage = |v: &str| {
+            let out = std::process::Command::new("bash").arg(root.join("tools.sh")).args(["stage-t3", v]).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let downloads = || std::fs::read_to_string(root.join("downloads")).unwrap_or_default().lines().count();
+        stage("1.0");
+        stage("1.0");
+        assert_eq!(downloads(), 1);
+        stage("2.0");
+        assert_eq!(downloads(), 2, "a newer version replaces the staged one");
+        assert_eq!(std::fs::read_to_string(dir.join("staged/t3")).unwrap().trim(), "2.0");
+        stage("2.0");
+        assert_eq!(downloads(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_script_keeps_secrets_out_of_argv() {
         let s = Setup {

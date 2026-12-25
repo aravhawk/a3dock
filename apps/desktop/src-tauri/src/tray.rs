@@ -445,15 +445,20 @@ fn get_state(ui: State<'_, Ui>) -> UiState {
     ui.state()
 }
 
-/// Checks the key with Agent37, keeps it in the OS keychain, and starts the app on it.
+/// Checks the key with Agent37, keeps it in the OS keychain, and starts the app on it. A key
+/// that reaches none of the machines t337 tracks (another workspace's) is refused unless
+/// `confirm`.
 #[tauri::command]
-async fn set_api_key(handle: AppHandle, ui: State<'_, Ui>, key: String) -> Res {
+async fn set_api_key(handle: AppHandle, ui: State<'_, Ui>, key: String, confirm: Option<bool>) -> Res {
     let set_busy = |busy: bool| {
         handle.state::<Ui>().setup.lock().unwrap().busy = busy;
         emit_state(&handle);
     };
+    let data_dir = handle.path().app_data_dir().map_err(|e| e.to_string())?;
+    // As last saved: the app runs on no key while one is being set.
+    let tracked = crate::store::Store::new(&data_dir).load().map(|s| app::tracked_instances(&s)).unwrap_or_default();
     set_busy(true);
-    let saved = app::set_api_key(&keys(&handle), &key).await;
+    let saved = app::set_api_key(&keys(&handle), &key, &tracked, confirm.unwrap_or(false)).await;
     set_busy(false);
     saved.map_err(err)?;
     stop(&ui);

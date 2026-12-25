@@ -19,6 +19,8 @@ pub(crate) struct Stand {
     pub status: Value,
     /// T3 doesn't answer: booted without its supervisor.
     pub t3_down: bool,
+    /// The watchdog doesn't answer: dead, or crash-looping.
+    pub watchdog_down: bool,
     /// The shell's sequence: captures check it against the manifest.
     pub sequence: u64,
     /// Upstream WebSockets open now, and ever.
@@ -35,7 +37,7 @@ pub(crate) fn status(phase: &str, busy: bool) -> Value {
     json!({
         "phase": phase, "busy": busy, "workingThreads": u32::from(busy), "workingSubagents": 0, "waitingThreads": 0,
         "cpuBusy": false, "agentsUnknown": false, "keepAwakeSecs": 0, "keepAwakeForever": false, "idleSecs": 0,
-        "sleepAfterSecs": 180, "manifest": null, "wakeCron": {"state": "unsupported"},
+        "sleepAfterSecs": 180, "manifest": null, "wakeCron": {"state": "unsupported"}, "sshSessions": 0,
     })
 }
 
@@ -52,6 +54,7 @@ pub(crate) async fn serve_stand() -> (String, Stage) {
         keyless: 0,
         status: status("active", false),
         t3_down: false,
+        watchdog_down: false,
         sequence: 7,
         sockets: 0,
         sockets_opened: 0,
@@ -96,6 +99,10 @@ async fn answer(stage: Stage, req: Request) -> Response {
     }
     s.requests.push(line);
     let json = |v: Value| axum::Json(v).into_response();
+    const WATCHDOG: [&str; 6] = ["/status", "/activity", "/keep-awake", "/drain", "/sleep-ack", "/sleep-check"];
+    if s.watchdog_down && WATCHDOG.contains(&req.uri().path()) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     match req.uri().path() {
         "/.well-known/t3/environment" | "/api/auth/session" if s.t3_down => StatusCode::BAD_GATEWAY.into_response(),
         "/.well-known/t3/environment" => json(json!({ "environmentId": "env" })),
@@ -235,6 +242,7 @@ pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str,
         http: Shared::edge_http().unwrap(),
         costs_stale: Notify::new(),
         power_poll: Notify::new(),
+        key_vouched: true.into(),
     });
     let record = Machine {
         id: instance.id.clone(),
@@ -274,6 +282,27 @@ fn tunnel_traffic_counts_only_while_someone_is_around() {
     assert!(!attended(None));
     assert!(attended(minutes(119)));
     assert!(!attended(minutes(121)));
+}
+
+#[test]
+fn tells_a_computer_sleep_from_a_slow_turn() {
+    let t = SystemTime::now();
+    assert_eq!(resumed(t, t + Duration::from_secs(6)), None);
+    assert_eq!(resumed(t, t + Duration::from_secs(30)), None);
+    assert_eq!(resumed(t, t + Duration::from_secs(600)), Some(Duration::from_secs(600)));
+    assert_eq!(resumed(t + Duration::from_secs(5), t), None, "a clock set back");
+}
+
+/// After this computer slept, a machine Agent37 put to sleep meanwhile is seen asleep before
+/// anything goes through the edge, which would wake it.
+#[tokio::test]
+async fn after_this_computer_slept_the_power_is_read_before_the_edge() {
+    let h = harness("resume", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.fake.set_status(&h.machine.id(), Status::Sleeping);
+    assert_eq!(h.machine.power(), Power::Running, "stale");
+    h.machine.after_resume(Duration::from_secs(3600)).await;
+    assert_eq!(h.machine.power(), Power::Stopped);
+    assert!(h.stage.lock().unwrap().requests.is_empty(), "nothing went through the edge");
 }
 
 #[test]
@@ -379,6 +408,43 @@ async fn a_drained_machine_sleeps_and_polling_stops() {
     run.abort();
 }
 
+/// Agent37's own sleep of a drained VM, its sleep call failing, came 411 s after the capture
+/// once: the capture still holds then; 9 minutes on, another drain could have come between.
+#[tokio::test]
+async fn the_capture_holds_through_agent37s_own_sleep() {
+    let h = harness("capture-window", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let mut drained = status("drained", false);
+    drained["manifest"] = json!({"sequence": 7, "threads": {}});
+    h.set_status(drained);
+    let run = tokio::spawn(h.machine.clone().run());
+    until("asleep", 10, || h.machine.power() == Power::Stopped).await;
+    run.abort();
+    let confirmed_ago = |secs: i64| {
+        let slept = h.machine.slept_at().unwrap().timestamp_millis();
+        h.machine.cache.lock().unwrap().capture.as_mut().unwrap().at = slept - secs * 1000;
+        h.machine.fresh_capture().is_some()
+    };
+    assert!(confirmed_ago(411));
+    assert!(!confirmed_ago(9 * 60));
+}
+
+/// This computer's clock runs 2 minutes fast: the capture (dated here) and the sleep (dated by
+/// Agent37) are compared on one clock, so the capture still holds.
+#[tokio::test]
+async fn a_fast_laptop_clock_keeps_the_capture() {
+    let h = harness("clock-skew", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.fake.set_clock_skew(-120);
+    let mut drained = status("drained", false);
+    drained["manifest"] = json!({"sequence": 7, "threads": {}});
+    h.set_status(drained);
+    let run = tokio::spawn(h.machine.clone().run());
+    until("asleep", 10, || h.machine.power() == Power::Stopped).await;
+    let offset = h.machine.shared.a37.clock_offset().num_seconds();
+    assert!((-122..=-118).contains(&offset), "{offset}");
+    assert!(h.machine.fresh_capture().is_some(), "the capture holds");
+    run.abort();
+}
+
 /// The watchdog calls the sleep off on its last check (someone used it): no sleep, and polling
 /// goes on.
 #[tokio::test]
@@ -434,6 +500,82 @@ async fn upstream_sockets_close_as_the_machine_sleeps() {
     proxy.abort();
 }
 
+/// T3 Code's socket to the machine's proxy on `port`.
+async fn open_client(port: u16) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://localhost:{port}/ws")).unwrap();
+    req.headers_mut().insert("authorization", "Bearer client".parse().unwrap());
+    for _ in 0..50 {
+        if let Ok((ws, _)) = tokio_tungstenite::connect_async(req.clone()).await {
+            return ws;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the proxy didn't take the socket");
+}
+
+/// The next text frame from the proxy, as JSON.
+async fn next_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) -> Value {
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), futures_util::StreamExt::next(ws)).await.expect("a frame");
+        match msg.expect("the socket is open").expect("a frame") {
+            tokio_tungstenite::tungstenite::Message::Text(t) => return serde_json::from_str(t.as_str()).unwrap(),
+            tokio_tungstenite::tungstenite::Message::Close(c) => panic!("the proxy closed the socket: {c:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// Agent37's sleep call fails on a drained machine: it is left to Agent37's own sleep. Nothing
+/// goes through the edge until the next try, minutes later (any byte restarts Agent37's idle
+/// timer), and T3 Code's socket stays parked on the drain instead of reconnecting upstream. A
+/// request that needs the machine calls the sleep off and goes live again.
+#[tokio::test]
+async fn a_failing_sleep_call_leaves_the_edge_alone() {
+    let mut h = harness("sleep-fails", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    h.machine.update_record(|r| r.local_port = port);
+    h.machine.prime().await.unwrap();
+    let proxy = tokio::spawn(crate::proxy::serve(h.machine.clone()));
+    let mut client = open_client(port).await;
+    until("the upstream socket", 5, || h.stage.lock().unwrap().sockets == 1).await;
+
+    let refused = json!({"error": {"code": "invalid_request", "message": "fake sleep failure"}});
+    h.fake.fail(reqwest::Method::POST, "/sleep", 400, refused, 100);
+    let mut drained = status("drained", false);
+    drained["manifest"] = json!({"sequence": 7, "threads": {}});
+    h.set_status(drained);
+    let run = tokio::spawn(h.machine.clone().run());
+    until("the sleep call", 10, || h.called("sleep")).await;
+    until("up again", 10, || h.machine.power() == Power::Running && !*h.machine.sleeping.lock().unwrap()).await;
+    until("the upstream closed", 5, || h.stage.lock().unwrap().sockets == 0).await;
+    let seen = h.stage.lock().unwrap().requests.len();
+    tokio::time::sleep(WATCHDOG_POLL + Duration::from_secs(2)).await;
+    let after: Vec<String> = h.stage.lock().unwrap().requests[seen..].to_vec();
+    assert!(after.is_empty(), "nothing through the edge after the failed sleep: {after:?}");
+    assert_eq!(h.count("POST /sleep-check"), 1);
+    assert_eq!(h.stage.lock().unwrap().sockets_opened, 1, "no new upstream");
+    assert!(h.machine.is_quiet());
+
+    // Still open, answered by the proxy.
+    let text = |v: Value| tokio_tungstenite::tungstenite::Message::text(v.to_string());
+    futures_util::SinkExt::send(&mut client, text(json!({"_tag": "Ping"}))).await.unwrap();
+    assert_eq!(next_frame(&mut client).await["_tag"], "Pong");
+
+    // Someone needs it: the sleep is called off and the socket goes live again.
+    let request = json!({"_tag": "Request", "id": "1", "tag": "server.getConfig", "payload": {}, "headers": []});
+    futures_util::SinkExt::send(&mut client, text(request)).await.unwrap();
+    until("the sleep called off", 10, || h.requested("POST /activity")).await;
+    until("a new upstream", 10, || h.stage.lock().unwrap().sockets_opened == 2).await;
+    assert!(!h.machine.is_quiet());
+    assert_eq!(h.machine.power(), Power::Running);
+    assert!(!h.called("start"), "it never slept");
+    let _ = h.notifications();
+    run.abort();
+    proxy.abort();
+}
+
 /// Agent37 resizes only an awake VM: an asleep machine is woken first, then resized, and runs
 /// on its new shape once T3 answers.
 #[tokio::test]
@@ -469,8 +611,43 @@ async fn a_resize_waits_for_an_idle_machine() {
     assert_eq!(h.fake.instance(&h.machine.id()).unwrap().resources.cpu, 4);
 }
 
-/// Over 80% full: grown by 5 GB while idle, never while agents work. Over 95% while they work,
-/// and full at 30 GB, the user is told once each.
+/// Agent37 refuses the resize (the workspace's memory limit): the machine stays as it is, the
+/// user is told once, and the polls that follow don't ask again for a while. Picking the size
+/// again does.
+#[tokio::test]
+async fn a_refused_resize_is_told_once_and_backs_off() {
+    let mut h = harness("resize-refused", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let refused = json!({"error": {"code": "instance_limit_reached", "message": "The workspace is at its memory limit."}});
+    h.fake.fail(reqwest::Method::POST, "/resize", 409, refused, 100);
+    let mut power = h.machine.subscribe_power();
+    power.mark_unchanged();
+    h.machine.resize("large").await.unwrap();
+    let idle = || -> WatchdogStatus { serde_json::from_value(status("active", false)).unwrap() };
+    for _ in 0..5 {
+        h.machine.maintain(&idle()).await;
+    }
+    let resizes = |h: &Harness| h.fake.calls().iter().filter(|c| c.ends_with("/resize")).count();
+    assert_eq!(resizes(&h), 1, "asked once");
+    assert_eq!(h.notifications(), ["dev could not be resized"]);
+    assert!(!power.has_changed().unwrap(), "never shown waking");
+    assert_eq!(h.machine.power(), Power::Running);
+    assert!(h.machine.resizing().is_none());
+    // Picked again: asked again, but the same refusal isn't news.
+    h.machine.resize("large").await.unwrap();
+    assert_eq!(resizes(&h), 2);
+    assert!(h.notifications().is_empty());
+}
+
+/// A status of a machine nobody has used for `secs`.
+fn idle_for(secs: u64) -> Value {
+    let mut s = status("active", false);
+    s["idleSecs"] = secs.into();
+    s
+}
+
+/// Over 80% full: grown by 5 GB once nobody is around, right before it would sleep; never while
+/// agents work or a person uses it. Over 95% while it's in use, and full at 30 GB, the user is
+/// told once each.
 #[tokio::test]
 async fn the_disk_grows_while_idle_and_warns_once() {
     let mut h = harness("disk", Status::Running, "1.0", &provision::revision(), "1.0").await;
@@ -482,7 +659,19 @@ async fn the_disk_grows_while_idle_and_warns_once() {
     h.machine.maintain(&st(with_disk(status("active", true), 10, 10))).await;
     assert_eq!(h.notifications(), ["dev's disk is nearly full"], "told once");
 
+    // Nobody works there, but someone was just around: a cold boot would cut what they run.
     h.machine.maintain(&st(with_disk(status("active", false), 9, 10))).await;
+    assert!(!h.called("resize"), "not right after someone used it");
+    let mut in_ssh = idle_for(150);
+    in_ssh["sshSessions"] = 1.into();
+    h.machine.maintain(&st(with_disk(in_ssh, 9, 10))).await;
+    assert!(!h.called("resize"), "not with a shell open there");
+    h.machine.note_user_action();
+    h.machine.maintain(&st(with_disk(idle_for(150), 9, 10))).await;
+    assert!(!h.called("resize"), "not right after an action through t337");
+    *h.machine.last_user_action.lock().unwrap() = None;
+
+    h.machine.maintain(&st(with_disk(idle_for(150), 9, 10))).await;
     assert_eq!(h.fake.instance(&id).unwrap().resources.disk, 15);
     assert_eq!(h.machine.power(), Power::Running);
 
@@ -492,8 +681,8 @@ async fn the_disk_grows_while_idle_and_warns_once() {
     h.machine.refresh_power().await.unwrap();
     h.machine.refresh_power().await.unwrap();
     let calls = h.fake.calls().len();
-    h.machine.maintain(&st(with_disk(status("active", false), 26, 30))).await;
-    h.machine.maintain(&st(with_disk(status("active", false), 27, 30))).await;
+    h.machine.maintain(&st(with_disk(idle_for(150), 26, 30))).await;
+    h.machine.maintain(&st(with_disk(idle_for(150), 27, 30))).await;
     assert_eq!(h.fake.calls().len(), calls, "nothing to grow");
     assert_eq!(h.notifications(), ["dev's disk is full"]);
     h.machine.disk.lock().unwrap().usage = st(with_disk(status("active", false), 27, 30)).disk;
@@ -515,6 +704,85 @@ async fn a_lost_keepalive_port_is_made_again() {
     let runs = h.ran.lock().unwrap().len();
     h.machine.repair_keepalive().await.unwrap();
     assert_eq!(h.ran.lock().unwrap().len(), runs);
+}
+
+/// The first repair's provisioning fails (a 503, a timeout): the watchdog still has the old URL,
+/// so the next repair provisions again, and only then is the new URL recorded.
+#[tokio::test]
+async fn a_keepalive_repair_that_failed_is_made_again() {
+    let h = harness("keepalive-retry", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = fail_once.clone();
+    h.fake.on_exec(move |_, cmd, _| {
+        (cmd.starts_with("bash /tmp/t337-provision-") && flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .then(|| ExecReply::Refused(503, json!({"error": "exec_unavailable", "message": "fake: try again"})))
+    });
+    let old = h.machine.record().keepalive_url;
+    assert!(h.machine.repair_keepalive().await.is_err());
+    assert_eq!(h.machine.record().keepalive_url, old, "the watchdog still pings the old URL");
+    assert!(!h.ran("bash /tmp/t337-provision-"));
+    h.machine.repair_keepalive().await.unwrap();
+    assert!(h.ran("bash /tmp/t337-provision-"), "provisioned on the second try");
+    let ports = h.fake.instance(&h.machine.id()).unwrap().public_ports;
+    let url = ports.iter().find(|p| p.port == provision::KEEPALIVE_PORT).map(|p| p.url.clone());
+    assert_eq!(Some(h.machine.record().keepalive_url), url);
+}
+
+/// The watchdog dies (a crash loop after an upgrade): after a few minutes of failed polls it is
+/// provisioned again, once. Still dead, the user is told once, its stale countdown is no longer
+/// shown, and the machine is put to sleep through Agent37 once nothing runs in T3 and nobody
+/// used it. T3 Code's socket stays open on what it was shown, rather than reconnecting (and
+/// waking the machine again).
+#[tokio::test]
+async fn a_dead_watchdog_is_reinstalled_then_the_app_sleeps_the_machine() {
+    let mut h = harness("dead-watchdog", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    h.machine.update_record(|r| r.local_port = port);
+    h.machine.prime().await.unwrap();
+    let proxy = tokio::spawn(crate::proxy::serve(h.machine.clone()));
+    let mut client = open_client(port).await;
+    until("the upstream socket", 5, || h.stage.lock().unwrap().sockets == 1).await;
+    h.machine.on_watchdog_status(serde_json::from_value(status("active", false)).unwrap()).await;
+    h.stage.lock().unwrap().watchdog_down = true;
+    let run = tokio::spawn(h.machine.clone().run());
+    until("its status called stale", 10, || h.machine.watchdog_unanswered()).await;
+    until("provisioned again", 20, || h.ran("bash /tmp/t337-provision-")).await;
+    assert!(!h.machine.unwatched(), "it gets its chance first");
+    until("given up on", 20, || h.machine.unwatched()).await;
+    assert_eq!(h.notifications(), ["dev's watchdog isn't answering"]);
+    until("asleep", 20, || h.machine.power() == Power::Stopped).await;
+    assert!(h.called("sleep"));
+    assert!(h.requested("GET /api/orchestration/shell"), "T3 was asked what runs first");
+    assert_eq!(h.ran.lock().unwrap().iter().filter(|c| c.starts_with("bash /tmp/t337-provision-")).count(), 1);
+    assert!(h.notifications().is_empty(), "told once");
+    until("the upstream closed", 5, || h.stage.lock().unwrap().sockets == 0).await;
+    let ping = tokio_tungstenite::tungstenite::Message::text(json!({"_tag": "Ping"}).to_string());
+    futures_util::SinkExt::send(&mut client, ping).await.unwrap();
+    assert_eq!(next_frame(&mut client).await["_tag"], "Pong", "still open");
+    assert!(!h.called("start"), "nothing woke it");
+    run.abort();
+    proxy.abort();
+}
+
+/// A watchdog that comes back once provisioned again: nobody is told, and polling goes on.
+#[tokio::test]
+async fn a_watchdog_provisioning_brings_back_is_followed_again() {
+    let mut h = harness("watchdog-back", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.stage.lock().unwrap().watchdog_down = true;
+    let stage = h.stage.clone();
+    h.fake.on_exec(move |_, cmd, _| {
+        if cmd.starts_with("bash /tmp/t337-provision-") {
+            stage.lock().unwrap().watchdog_down = false;
+        }
+        None
+    });
+    let run = tokio::spawn(h.machine.clone().run());
+    until("provisioned again", 20, || h.ran("bash /tmp/t337-provision-")).await;
+    until("answering again", 15, || !h.machine.watchdog_unanswered() && h.machine.watchdog_status().is_some()).await;
+    assert!(!h.machine.unwatched());
+    assert!(h.notifications().is_empty());
+    assert_eq!(h.machine.power(), Power::Running);
+    run.abort();
 }
 
 /// A `tools.sh` whose `login` prints what the real one does for `what`.
@@ -585,6 +853,22 @@ async fn relays_a_browser_sign_ins_callback() {
     assert!(h.requested("GET /callback?code=x"));
 }
 
+/// The callback relay takes only requests addressed to this computer by name: a web page
+/// reaching it through DNS rebinding names its own host.
+#[tokio::test]
+async fn the_callback_relay_refuses_other_hosts() {
+    let h = harness("relay-host", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let _relay = relay::CallbackRelay::start(&h.machine, port, provision::RELAY_PORT).await.unwrap();
+    let http = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/callback?code=planted");
+    let refused = http.get(&url).header("host", format!("evil.example:{port}")).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!h.requested("GET /callback?code=planted"), "never relayed");
+    let relayed = http.get(&url).header("host", format!("localhost:{port}")).send().await.unwrap();
+    assert_eq!(relayed.text().await.unwrap(), "signed in");
+}
+
 /// Cancelled, the sign-in's job on the machine is stopped, and its files removed.
 #[tokio::test]
 async fn a_cancelled_sign_in_stops_its_job() {
@@ -598,5 +882,7 @@ async fn a_cancelled_sign_in_stops_its_job() {
     let e = signing_in.await.unwrap().unwrap_err();
     assert!(e.is::<login::Cancelled>());
     assert!(h.ran("ps -o pid= --ppid"), "its tree was stopped");
+    assert!(h.ran("/proc/sys/kernel/random/boot_id"), "only in the boot it started in");
     assert!(h.ran("rm -f $HOME/.t337/jobs/"), "its files went");
+    assert!(h.ran("jobs/gh.raw"), "the CLI's output too");
 }

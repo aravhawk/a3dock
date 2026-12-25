@@ -62,25 +62,36 @@ impl Client {
     }
 }
 
+/// The kernel's id of the running boot: after a cold boot a job's pid may be any process's.
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
 /// Runs `script` with its output in the job's files, then writes its exit code; the code file
-/// appears whole, by rename.
+/// appears whole, by rename. First it notes the boot it runs in.
 fn job_command(id: &str, script: &str) -> String {
     format!(
-        "d={JOBS_DIR}; mkdir -p \"$d\" && cd \"$HOME\" && {{ bash -c {script} > \"$d/{id}.log\" 2> \"$d/{id}.err\" < /dev/null; \
+        "d={JOBS_DIR}; mkdir -p \"$d\" && cd \"$HOME\" && cat {BOOT_ID} > \"$d/{id}.boot\" 2>/dev/null; \
+         {{ bash -c {script} > \"$d/{id}.log\" 2> \"$d/{id}.err\" < /dev/null; \
          echo $? > \"$d/{id}.exit.tmp\"; mv \"$d/{id}.exit.tmp\" \"$d/{id}.exit\"; }}",
         script = shell_quote(script),
     )
+}
+
+/// A shell test, true while the instance runs the boot job `id` started in (or that can't be
+/// told): only then is its pid its own.
+fn same_boot(id: &str) -> String {
+    format!("{{ b=$(cat {JOBS_DIR}/{id}.boot 2>/dev/null); [ -z \"$b\" ] || [ \"$b\" = \"$(cat {BOOT_ID} 2>/dev/null)\" ]; }}")
 }
 
 /// One poll: whether the job runs, then its exit code, then its output from the offsets. In that
 /// order: an exit code read means the output read after it is complete.
 fn poll_command(id: &str, pid: u32, out: u64, err: u64) -> String {
     format!(
-        "d={JOBS_DIR}/{id}; a=0; kill -0 {pid} 2>/dev/null && a=1; x=$(cat \"$d.exit\" 2>/dev/null); \
+        "d={JOBS_DIR}/{id}; a=0; {same} && kill -0 {pid} 2>/dev/null && a=1; x=$(cat \"$d.exit\" 2>/dev/null); \
          printf 'a=%s\\nx=%s\\no=' \"$a\" \"$x\"; tail -c +{o} \"$d.log\" 2>/dev/null | head -c {OUT_PER_POLL} | base64 | tr -d '\\n'; \
          printf '\\ne='; tail -c +{e} \"$d.err\" 2>/dev/null | head -c {ERR_PER_POLL} | base64 | tr -d '\\n'; echo",
         o = out + 1,
         e = err + 1,
+        same = same_boot(id),
     )
 }
 
@@ -137,9 +148,16 @@ impl Job {
         &self.id
     }
 
-    /// The detached session leader's pid on the instance.
+    /// The detached session leader's pid on the instance. Only its own in the boot it started
+    /// in: signal it behind `on_its_boot`.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// A shell test, true while the instance still runs the boot this job started in (after a
+    /// cold boot its pid may be any process's, `boot.sh run` itself among them).
+    pub fn on_its_boot(&self) -> String {
+        same_boot(&self.id)
     }
 
     /// Ended, and all of its output read.
@@ -256,16 +274,20 @@ impl Job {
     /// Done already counts as stopped.
     pub async fn kill(&self) -> Result<()> {
         let cmd = format!(
-            "kill -- -{p} 2>/dev/null || exit 0; i=0; while kill -0 -- -{p} 2>/dev/null && [ $i -lt 10 ]; do sleep 0.2; i=$((i+1)); done; \
+            "{same} || exit 0; kill -- -{p} 2>/dev/null || exit 0; i=0; while kill -0 -- -{p} 2>/dev/null && [ $i -lt 10 ]; do sleep 0.2; i=$((i+1)); done; \
              kill -9 -- -{p} 2>/dev/null; exit 0",
-            p = self.pid
+            p = self.pid,
+            same = self.on_its_boot(),
         );
         self.client.exec_read(&self.instance, &cmd).await.and_then(super::exec::ok_unit).context("stopping the job on the machine")
     }
 
     /// Deletes its files on the instance. Its output can hold sign-in addresses.
     pub async fn remove(&self) -> Result<()> {
-        let cmd = format!("rm -f {JOBS_DIR}/{id}.log {JOBS_DIR}/{id}.err {JOBS_DIR}/{id}.exit {JOBS_DIR}/{id}.exit.tmp", id = self.id);
+        let cmd = format!(
+            "rm -f {JOBS_DIR}/{id}.log {JOBS_DIR}/{id}.err {JOBS_DIR}/{id}.exit {JOBS_DIR}/{id}.exit.tmp {JOBS_DIR}/{id}.boot",
+            id = self.id
+        );
         self.client.exec_read(&self.instance, &cmd).await.and_then(super::exec::ok_unit)
     }
 }
@@ -315,6 +337,36 @@ mod tests {
         assert_eq!(polled, Polled { alive: false, exit: Some(4), out: b"it's\n".to_vec(), err: b"err\n".to_vec() });
         let polled = parse_poll(&sh(&poll_command("j1", 999_999, 3, 4))).unwrap();
         assert_eq!((polled.out, polled.err), (b"s\n".to_vec(), vec![]));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// After a cold boot a job's pid may be another process's: polled, it isn't taken for the
+    /// job, and killed, nothing is signalled.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pid_from_another_boot_is_not_the_jobs() {
+        let home = std::env::temp_dir().join(format!("t337-job-boot-{}", random_id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let sh = |cmd: &str| {
+            let out = std::process::Command::new("sh").arg("-c").arg(cmd).env("HOME", &home).output().unwrap();
+            ExecResult { exit_code: out.status.code(), stdout: String::from_utf8_lossy(&out.stdout).into(), ..Default::default() }
+        };
+        sh(&job_command("j2", "true"));
+        let boot = home.join(".t337/jobs/j2.boot");
+        assert_eq!(std::fs::read_to_string(&boot).unwrap(), std::fs::read_to_string(BOOT_ID).unwrap());
+        // A live process with the job's pid, in this boot: alive.
+        let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = other.id();
+        assert!(parse_poll(&sh(&poll_command("j2", pid, 0, 0))).unwrap().alive);
+        // The job ran in another boot.
+        std::fs::write(&boot, "00000000-another-boot\n").unwrap();
+        assert!(!parse_poll(&sh(&poll_command("j2", pid, 0, 0))).unwrap().alive);
+        let fake = super::super::fake::FakeAgent37::start().await;
+        let job = Job::resume(&fake.client(), "x", "j2", pid);
+        let kill = sh(&format!("{} || exit 0; kill {pid}", job.on_its_boot()));
+        assert_eq!(kill.exit_code, Some(0));
+        assert!(other.try_wait().unwrap().is_none(), "not signalled");
+        let _ = other.kill();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

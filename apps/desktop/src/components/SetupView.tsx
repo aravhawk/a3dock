@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { call, errorText } from "../api";
-import type { Setup, SetupAction } from "../types";
+import { OTHER_WORKSPACE, type Setup, type SetupAction } from "../types";
 import { DASHBOARD_URL } from "../machine";
 import { ExternalLink, Spinner } from "./common";
 
@@ -55,18 +55,24 @@ function ApiKeyStep({ busy }: { busy: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const waiting = checking || busy;
 
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    if (!key.trim() || waiting) return;
+  const otherWorkspace = !!error?.startsWith(OTHER_WORKSPACE);
+
+  const send = (confirm: boolean) => {
     setChecking(true);
     setError(null);
-    call("set_api_key", { key: key.trim() }).then(
+    call("set_api_key", { key: key.trim(), confirm }).then(
       () => setChecking(false),
       (err) => {
         setChecking(false);
         setError(errorText(err));
       },
     );
+  };
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!key.trim() || waiting) return;
+    send(false);
   };
 
   return (
@@ -112,6 +118,11 @@ function ApiKeyStep({ busy }: { busy: boolean }) {
             "Continue"
           )}
         </button>
+        {otherWorkspace && (
+          <button type="button" className="btn btn-link self-center" disabled={waiting} onClick={() => send(true)}>
+            Use this key anyway
+          </button>
+        )}
       </div>
     </form>
   );

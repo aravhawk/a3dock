@@ -195,6 +195,11 @@ cmd_ssh_key() {
 cmd_login() {
   local what="${1:-}"
   mkdir -p "$JOBS"
+  valid_name "$what"
+  # The vendor's output holds its sign-in address: gone when the login ends, or is stopped.
+  # shellcheck disable=SC2064
+  trap "rm -f '$JOBS/$what.raw' '$JOBS/$what.url' '$JOBS/$what.browser' '$JOBS/$what.in'" EXIT
+  trap 'exit 143' TERM INT HUP
   case "$what" in
     gh) login_gh ;;
     claude) login_browser claude "claude auth login" ;;
@@ -409,10 +414,13 @@ valid_name() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad job name: $1"; }
 cmd_stage_t3() {
   local version="$1"
   [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || die "bad version: $version"
-  [ ! -e "$DIR/staged/t3" ] || return 0
+  # One staged version: another one (T3 Code updated twice between wakes) replaces it.
+  [ ! -e "$DIR/staged/t3" ] || [ "$(cat "$DIR/staged/version" 2>/dev/null)" != "$version" ] || return 0
+  rm -rf "$DIR/staged"
   set -o pipefail
   curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION="$version" T3CODE_INSTALL_BIN_DIR="$DIR/staged" sh >"$DIR/stage.log" 2>&1 ||
     { tail -n 20 "$DIR/stage.log" >&2; die "downloading T3 $version failed"; }
+  echo "$version" >"$DIR/staged/version"
 }
 
 case "${1:-}" in

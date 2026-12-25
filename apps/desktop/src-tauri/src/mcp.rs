@@ -190,7 +190,8 @@ fn tool_list() -> Value {
              (needsSignIn), a sign-in running there (login), its T3 version (t3Version), its T3 projects (with progress while one \
              is being added), whether T3 Connect is on (connect), its disk (usedGb, sizeGb, maxGb, warning), whether GitHub is \
              signed in there (github), whether it was made from the user's base env template (fromTemplate), plus Agent37 costs \
-             today and this month (UTC days).",
+             today and this month (UTC days). `untracked` lists VMs that carry t337's tag on Agent37 but aren't machines \
+             here (id, name, status, created): they bill for their disk until deleted; t337 never deletes them on its own.",
             json!({}),
             &[],
         ),
@@ -387,7 +388,7 @@ impl Tools for App {
 
 async fn run(app: &Arc<App>, call: Call) -> Result<String> {
     Ok(match call {
-        Call::ListMachines {} => json!({ "machines": app.views(), "costs": app.costs() }).to_string(),
+        Call::ListMachines {} => json!({ "machines": app.views(), "costs": app.costs(), "untracked": app.untracked() }).to_string(),
         Call::CreateMachine { name, size, template, projects } => {
             let template = template.unwrap_or(app.template().is_some());
             let m = app.create_machine(&name, size.as_deref().unwrap_or("small"), template, projects).await?;

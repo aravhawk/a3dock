@@ -16,6 +16,75 @@ fn new_vm(name: &str) -> NewInstance {
     new
 }
 
+/// A create whose answer is lost (a gateway timeout) is sent again with the same
+/// `Idempotency-Key`, and Agent37 answers with the instance the first one made: one VM, not two.
+#[tokio::test]
+async fn a_create_whose_answer_was_lost_makes_one_instance() {
+    let fake = FakeAgent37::start().await;
+    let a37 = fake.client();
+    fake.lose_answers(Method::POST, "/v1/instances", 1);
+    let made = a37.create_instance(&new_vm("a"), "key-lost").await.unwrap();
+    let creates = fake.calls().iter().filter(|c| *c == "POST /v1/instances").count();
+    assert_eq!(creates, 2, "sent again after the lost answer");
+    assert_eq!(fake.instances().iter().map(|i| i.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&made.id));
+    // Another key is another instance.
+    let other = a37.create_instance(&new_vm("b"), "key-other").await.unwrap();
+    assert_ne!(other.id, made.id);
+    assert_eq!(fake.instances().len(), 2);
+}
+
+/// A redirect from an instance (or anything posing as Agent37) is not followed: reqwest would
+/// carry `X-Agent37-Key` to wherever it points.
+#[tokio::test]
+async fn the_key_never_follows_a_redirect() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let elsewhere = {
+        let seen = seen.clone();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(format!("{:?}", req.headers().get(KEY_HEADER)));
+                "taken"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    };
+    let redirecting = {
+        let to = format!("{elsewhere}/steal");
+        let app = axum::Router::new().fallback(move || {
+            let to = to.clone();
+            async move { (axum::http::StatusCode::FOUND, [(axum::http::header::LOCATION, to)]) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    };
+    let endpoints = Endpoints { api: format!("{redirecting}/v1"), exec: format!("{redirecting}/exec"), edge: redirecting.clone() };
+    let a37 = Client::with_endpoints("sk_live_secret", endpoints).unwrap();
+    let res = a37.edge_request(Method::GET, "ab12cd34ef", 3773, "/x").send().await.unwrap();
+    assert_eq!(res.status(), 302);
+    assert!(a37.billing().await.is_err());
+    assert!(seen.lock().unwrap().is_empty(), "the key went to {:?}", seen.lock().unwrap());
+}
+
+/// A control plane that takes connections and never answers: a start, retried as it is
+/// idempotent, still gives up at its overall deadline rather than after every try's timeout.
+#[tokio::test]
+async fn a_hung_start_gives_up_at_its_deadline() {
+    let fake = FakeAgent37::start().await;
+    let a37 = fake.client();
+    let a = a37.create_instance(&new_vm("a"), "key-hung").await.unwrap();
+    fake.stall(Method::POST, "/start", 100);
+    let started = std::time::Instant::now();
+    let e = a37.start(&a.id).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(e.to_string().contains("didn't answer"), "{e}");
+}
+
 #[tokio::test]
 async fn instances_go_through_their_lifecycle() {
     let fake = FakeAgent37::start().await;

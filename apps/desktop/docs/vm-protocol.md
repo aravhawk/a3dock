@@ -22,7 +22,7 @@ until we write one, and exec runs `sh` (dash) with no TTY, stdin, cwd or env, ki
 | `agent37.env` (600) | the `AGENT37_*` variables boot.sh was started with (the watchdog's cron token) |
 | `keep-awake-until`, `cron.json` | watchdog state |
 | `jobs/` | `tools.sh job` output |
-| `staged/t3` | a T3 version downloaded ahead (`tools.sh stage-t3`) |
+| `staged/t3`, `staged/version` | a T3 version downloaded ahead (`tools.sh stage-t3`), and which; staging another version replaces it |
 | `/root/.local/bin/t3` | T3's launcher (T3's installer) |
 | `/usr/local/bin/agent37-entrypoint.sh` | the image's entrypoint, patched to start `boot.sh` at every boot |
 | `/etc/machine-info` | `PRETTY_HOSTNAME=<name>`: T3's environment label |
@@ -152,7 +152,7 @@ published, pings go on) → (the laptop's `/sleep-ack` at the manifest's sequenc
 `drained` (pings stopped; the manifest still published). From `draining` or `drained`, anything
 that holds the machine up (an agent working, a person's event, a keep-awake, CPU, work due soon,
 `/activity`, any new orchestration event since the manifest) returns it to `active` and pings
-at once. A `drained` VM sleeps on its own 300–360 s later unless the laptop sleeps it first.
+at once. A `drained` VM sleeps on its own 300–420 s later (367 s and 411 s seen) unless the laptop sleeps it first.
 
 **Wake.** Memory survives a sleep: T3 and the watchdog keep their pids, and the VM clock is right
 after a wake (verified). A tick more than 30 s after the last one means the VM slept: a
@@ -202,7 +202,7 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
  "manifest":{"sequence":42,"threads":{"<threadId>":41}},"drainedAt":1798177746310,"resumedAt":null,
  "keepalive":{"lastPingAt":1798177696068,"lastOkAt":1798177696208,"failures":0,"lastError":null},
  "wakeCron":{"state":"scheduled","at":1798178580000,"error":null},
- "disk":{"usedBytes":2371457024,"availBytes":7613071360,"sizeBytes":10464022528}}
+ "disk":{"usedBytes":2371457024,"availBytes":7613071360,"sizeBytes":10464022528},"sshSessions":0}
 ```
 
 | Field | Meaning (as before the port to Agent37 unless marked) |
@@ -218,7 +218,8 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
 | `idleTimeoutSecs` | **new**: the instance's `idle_timeout_seconds` |
 | `keepalive` | **new**: `lastPingAt`, `lastOkAt` (ms), `failures` in a row, `lastError`. `failures` > 2 while active: the VM may be slept under a running agent (keepalive URL wrong or port deleted: re-create it and re-provision) |
 | `wakeCron` | **new**: `state` `none` \| `scheduled` \| `unsupported` \| `failed`, `at` (ms the cron fires) or null, `error` |
-| `disk` | **new**: `/root` (the billed disk) from `statfs`: `usedBytes`, `availBytes` (to a non-root user, as `df` counts), `sizeBytes`; null if unreadable. The app grows the disk while idle once `used / (used + avail)` is over 80% |
+| `disk` | **new**: `/root` (the billed disk) from `statfs`: `usedBytes`, `availBytes` (to a non-root user, as `df` counts), `sizeBytes`; null if unreadable. The app grows the disk once `used / (used + avail)` is over 80%, only on an unattended machine (see architecture.md, Disk) |
+| `sshSessions` | **new**: SSH sessions open on the VM (processes named `sshd: user@tty` or `sshd-session: ...`), null if `/proc` is unreadable. The app grows the disk only at 0 |
 | `sleepBroken`, `saving` | **removed** (serde defaults keep old Rust parsing working) |
 
 ### What the laptop does
@@ -231,7 +232,7 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
   edge (a poll, the proxy's 10 s WS pings) keeps the VM awake, and with the laptop closed
   nothing else would ever sleep it. Follow the VM with the control plane
   (`GET /v1/instances`, not edge traffic) instead. A drained VM the laptop doesn't sleep sleeps
-  by itself 300–360 s later. One still `running` ~400 s after `drainedAt` is held up by
+  by itself 300–420 s later. One still `running` ~450 s after `drainedAt` is held up by
   something: outside traffic, or the watchdog went `active` again (an automation, a phone through
   T3 Connect): look at the watchdog once, and resume polling if it is active.
 - **Never send anything through the edge to a sleeping VM** (watchdog, T3, exec, SSH) unless you
@@ -317,7 +318,8 @@ No streaming exec exists, so anything long runs as a job:
 ### Sign-ins: `tools.sh job <name> login <what>`
 
 The job's output is only these lines (the vendor's own output is in
-`/root/.t337/jobs/<what>.raw`):
+`/root/.t337/jobs/<what>.raw`, removed with the browser hook and fifos as the login ends, is
+stopped, or is cancelled from the app):
 
 | Line | Meaning |
 | - | - |

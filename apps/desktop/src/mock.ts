@@ -6,8 +6,9 @@
 //   ?baseEnv=creating|ready|saving|failed|login   a base env already exists (login: a sign-in with a device code)
 //   ?mcp=mixed                        Claude Code added, Codex not installed
 //   ?projects=0|error                 T3 Code has no projects with a remote / listing them fails
-// A key starting with "sk_live_" is accepted.
+// A key starting with "sk_live_" is accepted; "sk_live_other…" is another workspace's (needs confirm).
 import type { Backend } from "./api";
+import { OTHER_WORKSPACE } from "./types";
 import type {
   BaseEnvStep,
   BaseEnvStepId,
@@ -324,9 +325,12 @@ export function mockBackend(): Backend {
   const handlers: { [C in CommandName]: (a: CommandArgs<C>) => Promise<unknown> } = {
     get_state: async () => structuredClone(state),
 
-    async set_api_key({ key }) {
+    async set_api_key({ key, confirm }) {
       await wait(900);
       if (!key.startsWith("sk_live_")) throw "Agent37 doesn't accept this key. Copy it again from the dashboard.";
+      if (key.startsWith("sk_live_other") && !confirm) {
+        throw `${OTHER_WORKSPACE}. Keep your current key to go on using them, or use this one anyway: they stay listed, and come back with a key for their workspace.`;
+      }
       state.account = { ...ACCOUNT };
       nextSetup();
       emit();

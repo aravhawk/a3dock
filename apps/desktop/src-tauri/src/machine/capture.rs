@@ -14,10 +14,10 @@ use std::time::Duration;
 
 /// Second check on a confirmed capture: Agent37's sleep time must follow the latest confirmation
 /// closely (allowing for clock skew between this computer and Agent37). This app sleeps a
-/// drained machine within seconds; left alone, Agent37 does 300-360 s after the pings stop. For
-/// a later sleep the machine would have had to go active and drain again: 180 s idle, 45 s
-/// grace and 300 s more, past this.
-const CAPTURE_TO_STOP_MAX: chrono::TimeDelta = chrono::TimeDelta::minutes(7);
+/// drained machine within seconds; left alone (its sleep call failing, the laptop closed),
+/// Agent37 does 300-420 s after the pings stop (411 s seen). For a later sleep the machine would
+/// have had to go active and drain again: 180 s idle, 45 s grace and 300 s more, past this.
+const CAPTURE_TO_STOP_MAX: chrono::TimeDelta = chrono::TimeDelta::minutes(8);
 /// Time for a capture, shell and chats. The watchdog waits 45 s into a drain for the ack before
 /// draining anyway, and this app may learn of the drain 5 s late.
 const CAPTURE_BUDGET: Duration = Duration::from_secs(12);
@@ -26,14 +26,16 @@ const CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
 impl MachineRuntime {
     /// The capture stands in for the server only if it was confirmed, by an accepted ack or by
-    /// seeing the watchdog drained at its sequence, and the sleep followed closely.
+    /// seeing the watchdog drained at its sequence, and the sleep followed closely. The capture
+    /// is dated by this computer's clock and the sleep by Agent37's: compared on Agent37's,
+    /// through the offset its answers' `Date` gives.
     pub fn fresh_capture(&self) -> Option<Capture> {
         if self.power() != Power::Stopped {
             return None;
         }
         let slept_at = self.slept_at()?;
         let capture = self.cache.lock().unwrap().capture.clone().filter(|c| c.confirmed)?;
-        let gap = slept_at - chrono::DateTime::from_timestamp_millis(capture.at)?;
+        let gap = slept_at - (chrono::DateTime::from_timestamp_millis(capture.at)? + self.shared.a37.clock_offset());
         (gap >= -CLOCK_SKEW && gap <= CAPTURE_TO_STOP_MAX).then_some(capture)
     }
 

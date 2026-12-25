@@ -116,13 +116,9 @@ async fn reaper_deletes_until_agent37_confirms() {
     assert_eq!(Store::new(&l.dir).load().unwrap().doomed, [instance(&stuck)], "saved for the next launch");
 }
 
-/// A machine missing from the list is gone only once Agent37 says so of it.
-#[tokio::test]
-async fn a_machine_is_missing_only_on_agent37s_word() {
-    let fake = FakeAgent37::start().await;
-    let listed = vm(&fake, json!({"app": "t337-test"}));
-    let untagged = vm(&fake, json!({"app": "someone-else"}));
-    let record = |id: &str, port: u16| crate::store::Machine {
+/// A machine's saved record, on local `port`.
+fn record(id: &str, port: u16) -> crate::store::Machine {
+    crate::store::Machine {
         id: id.into(),
         name: format!("m{port}"),
         size: "small".into(),
@@ -140,8 +136,138 @@ async fn a_machine_is_missing_only_on_agent37s_word() {
         connect: false,
         from_template: false,
         github: None,
+    }
+}
+
+fn free() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn notifications(l: &mut Launched) -> Vec<String> {
+    let mut titles = Vec::new();
+    while let Ok(ev) = l._events.try_recv() {
+        if let Event::Notify { title, .. } = ev {
+            titles.push(title);
+        }
+    }
+    titles
+}
+
+/// A VM with this app's tag that it doesn't track (a lost create, another computer's t337) is
+/// listed, at launch and on later polls, and the user told once; never deleted. Machines, what
+/// the reaper deletes, creates under way and the base env don't count.
+#[tokio::test]
+async fn untracked_instances_are_reported_never_deleted() {
+    let fake = FakeAgent37::start().await;
+    let mine = vm(&fake, json!({"app": "t337-test"}));
+    let doomed = vm(&fake, json!({"app": "t337-test"}));
+    let _base = vm(&fake, json!({"app": "t337-test", "role": "baseenv"}));
+    let _others = vm(&fake, json!({"app": "someone-else"}));
+    let lost = vm(&fake, json!({"app": "t337-test", "machine": "tag-lost"}));
+    // The reaper leaves this one alone: its delete is refused.
+    fake.fail(Method::DELETE, &format!("/instances/{doomed}"), 500, json!({"error": {"code": "internal_error", "message": "down"}}), 1000);
+    let state = State { machines: vec![record(&mine, free())], doomed: vec![instance(&doomed)], ..State::default() };
+    let mut l = launch("untracked", fake, Some(state)).await;
+    l.app.creating.lock().unwrap().push(Creating {
+        name: "new".into(),
+        step: String::new(),
+        port: free(),
+        tag: "tag-creating".into(),
+        instance: None,
+    });
+    // Made by that create, its answer not back yet.
+    vm(&l.fake, json!({"app": "t337-test", "machine": "tag-creating"}));
+    l.app.poll_power().await.unwrap();
+    let ids = |l: &Launched| l.app.untracked().iter().map(|u| u.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&l), std::slice::from_ref(&lost));
+    assert_eq!(notifications(&mut l), ["A VM t337 isn't tracking"]);
+    l.app.poll_power().await.unwrap();
+    assert!(notifications(&mut l).is_empty(), "told once");
+    assert!(l.fake.instance(&lost).is_some(), "never deleted");
+    // Deleted meanwhile in the dashboard: no longer listed.
+    l.app.a37().delete_instance(&lost).await.unwrap();
+    l.app.poll_power().await.unwrap();
+    assert!(ids(&l).is_empty());
+}
+
+/// With no machine at all, the poll still lists the workspace: a lost create is found.
+#[tokio::test]
+async fn untracked_instances_are_found_with_no_machines() {
+    let fake = FakeAgent37::start().await;
+    let lost = vm(&fake, json!({"app": "t337-test", "machine": "tag-lost"}));
+    let l = launch("untracked-none", fake, None).await;
+    until("found by the launch's poll", || l.app.untracked().iter().any(|u| u.id == lost)).await;
+}
+
+/// A pasted key that reaches none of the tracked machines (another workspace's) is refused,
+/// unless the user confirms; one that reaches any of them, or with nothing tracked, is taken.
+#[tokio::test]
+async fn a_key_for_another_workspace_is_refused_unless_confirmed() {
+    let workspace_a = FakeAgent37::start().await;
+    let workspace_b = FakeAgent37::start().await;
+    let a_machine = vm(&workspace_a, json!({"app": "t337"}));
+    let tracked = vec!["deleted000".to_owned(), a_machine.clone()];
+    let e = check_new_key(&workspace_b.client(), &tracked, false).await.unwrap_err();
+    assert!(e.to_string().starts_with(OTHER_WORKSPACE), "{e}");
+    check_new_key(&workspace_b.client(), &tracked, true).await.unwrap();
+    check_new_key(&workspace_a.client(), &tracked, false).await.unwrap();
+    check_new_key(&workspace_b.client(), &[], false).await.unwrap();
+    assert_ne!(key_id("sk_live_a"), key_id("sk_live_b"));
+    assert!(!key_id("sk_live_a").contains("sk_live"));
+}
+
+/// Running on a key for another workspace than the one its state was made with: no machine is
+/// taken for deleted and no pending delete for done, on 404s alone. Switching back finds them.
+#[tokio::test]
+async fn another_workspaces_key_deletes_nothing_from_the_state() {
+    let fake = FakeAgent37::start().await;
+    let state = State {
+        machines: vec![record("inworkspa0", free())],
+        doomed: vec![instance("doomedina0")],
+        key_id: Some(key_id("sk_live_workspace_a")),
+        ..State::default()
     };
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let l = launch("other-workspace", fake, Some(state)).await;
+    for _ in 0..3 {
+        l.app.poll_power().await.unwrap();
+        l.app.reaper.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let m = l.app.machine("inworkspa0").unwrap();
+    assert_ne!(m.power(), Power::Missing);
+    assert!(m.not_in_workspace());
+    assert_eq!(l.app.views()[0].detail, "Not in this key's Agent37 workspace");
+    assert_eq!(l.app.doomed.lock().unwrap().clone(), [instance("doomedina0")], "still to delete");
+    l.app.save();
+    let saved = Store::new(&l.dir).load().unwrap();
+    assert_eq!(saved.key_id, Some(key_id("sk_live_workspace_a")), "still the state's own key");
+    assert_eq!(saved.machines.len(), 1);
+}
+
+/// A new key that lists one of the machines reaches them all: from then on Agent37 not having
+/// one means it is gone, and the state remembers the key.
+#[tokio::test]
+async fn a_key_that_lists_a_machine_is_trusted_from_then_on() {
+    let fake = FakeAgent37::start().await;
+    let listed = vm(&fake, json!({"app": "t337-test"}));
+    let state = State {
+        machines: vec![record(&listed, free()), record("deleted000", free())],
+        key_id: Some(key_id("sk_live_rotated_away")),
+        ..State::default()
+    };
+    let l = launch("key-vouched", fake, Some(state)).await;
+    l.app.poll_power().await.unwrap();
+    assert_eq!(l.app.machine("deleted000").unwrap().power(), Power::Missing);
+    l.app.save();
+    assert_eq!(Store::new(&l.dir).load().unwrap().key_id, Some(key_id(crate::agent37::fake::FAKE_KEY)));
+}
+
+/// A machine missing from the list is gone only once Agent37 says so of it.
+#[tokio::test]
+async fn a_machine_is_missing_only_on_agent37s_word() {
+    let fake = FakeAgent37::start().await;
+    let listed = vm(&fake, json!({"app": "t337-test"}));
+    let untagged = vm(&fake, json!({"app": "someone-else"}));
     let machines = vec![record(&listed, free()), record(&untagged, free()), record("deleted000", free())];
     let l = launch("poll", fake, Some(State { machines, ..State::default() })).await;
     l.app.poll_power().await.unwrap();
@@ -167,6 +293,25 @@ async fn costs_count_this_apps_rows_only() {
     let costs = l.app.costs();
     assert!((costs.today - 0.51).abs() < 1e-9, "{costs:?}");
     assert!((costs.month - 0.51).abs() < 1e-9, "{costs:?}");
+}
+
+/// A gone instance's row goes once it bills nothing this month: the state doesn't keep every
+/// instance ever made. A machine's stays, at zero.
+#[tokio::test]
+async fn spend_of_gone_instances_is_dropped_once_it_bills_nothing() {
+    let fake = FakeAgent37::start().await;
+    let machine = vm(&fake, json!({"app": "t337-test"}));
+    let old = Spend { machine: "gone000000".into(), at: 0, day: 0, today: 0.0, awake_secs_today: 0, month: 0.0 };
+    let state = State {
+        machines: vec![record(&machine, free())],
+        spend: [("gone000000".to_owned(), old.clone()), (machine.clone(), Spend { machine: machine.clone(), ..old })].into(),
+        ..State::default()
+    };
+    let l = launch("spend-retain", fake, Some(state)).await;
+    l.app.refresh_costs().await;
+    let spend = l.app.spend.lock().unwrap().clone();
+    assert!(!spend.contains_key("gone000000"), "{spend:?}");
+    assert!(spend.contains_key(&machine));
 }
 
 /// From the template: its name and disk floor, auto sleep, the keepalive port, then T3; the

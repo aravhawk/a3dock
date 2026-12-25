@@ -58,6 +58,9 @@ const SLEEP_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const EXEC_TIMEOUT: Duration = Duration::from_secs(900 + 240);
 /// Tries per call, the first included.
 const ATTEMPTS: u32 = 4;
+/// A start or sleep, retries included, gives up after this: callers hold a machine's wake lock
+/// meanwhile, so every request to it waits too.
+const LIFECYCLE_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 * 60 });
 
 /// Agent37's two API hosts, with the workspace key. Cheap to clone; one per key.
 #[derive(Clone)]
@@ -65,6 +68,9 @@ pub struct Client {
     http: reqwest::Client,
     key: Arc<str>,
     endpoints: Arc<Endpoints>,
+    /// Agent37's clock minus this computer's, in ms, from its last `Date` header; `i64::MIN`
+    /// until one came.
+    clock_offset_ms: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl std::fmt::Debug for Client {
@@ -94,6 +100,8 @@ pub(crate) struct Call {
     /// exec with a `name`, create with an `Idempotency-Key`).
     idempotent: bool,
     idempotency_key: Option<String>,
+    /// For all its tries together.
+    deadline: Option<Duration>,
 }
 
 impl Call {
@@ -107,6 +115,7 @@ impl Call {
             timeout: API_TIMEOUT,
             idempotent,
             idempotency_key: None,
+            deadline: None,
         }
     }
 
@@ -147,10 +156,40 @@ impl Client {
             // A long exec sends nothing until it ends: without keepalive a quiet connection is
             // reset after about 108 s.
             .tcp_keepalive(Duration::from_secs(15))
+            // A redirect keeps custom headers, the key among them, even to another host: none
+            // is followed. Agent37's APIs answer in place; an instance's own redirect is its own.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("t337/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("setting up the Agent37 client")?;
-        Ok(Self { http, key: key.trim().into(), endpoints: Arc::new(endpoints) })
+        Ok(Self {
+            http,
+            key: key.trim().into(),
+            endpoints: Arc::new(endpoints),
+            clock_offset_ms: Arc::new(i64::MIN.into()),
+        })
+    }
+
+    /// How far Agent37's clock runs ahead of this computer's (behind if negative), as its last
+    /// answer's `Date` said; zero until one came. To the second: what `Date` carries.
+    pub fn clock_offset(&self) -> chrono::TimeDelta {
+        match self.clock_offset_ms.load(std::sync::atomic::Ordering::Relaxed) {
+            i64::MIN => chrono::TimeDelta::zero(),
+            ms => chrono::TimeDelta::milliseconds(ms),
+        }
+    }
+
+    /// Now, by Agent37's clock.
+    pub fn agent37_now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + self.clock_offset()
+    }
+
+    fn note_date(&self, headers: &reqwest::header::HeaderMap) {
+        let Some(date) = headers.get(reqwest::header::DATE).and_then(|v| v.to_str().ok()) else { return };
+        let Ok(at) = chrono::DateTime::parse_from_rfc2822(date) else { return };
+        // `Date` is truncated to the second: its middle is the better guess.
+        let offset = at.timestamp_millis() + 500 - chrono::Utc::now().timestamp_millis();
+        self.clock_offset_ms.store(offset, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The workspace key, for what must carry it elsewhere (the SSH tunnel). Never log it.
@@ -165,6 +204,15 @@ impl Client {
     /// Sends `call`, retrying what Agent37 refused as transient, and lost answers when the call
     /// may run twice. Fails with `Agent37Error` on any other status. Cancellation-safe.
     pub(crate) async fn send(&self, call: &Call) -> Result<(StatusCode, bytes::Bytes)> {
+        match call.deadline {
+            Some(limit) => tokio::time::timeout(limit, self.send_tries(call))
+                .await
+                .map_err(|_| anyhow::anyhow!("Agent37 didn't answer {} within {} s", call.op(), limit.as_secs()))?,
+            None => self.send_tries(call).await,
+        }
+    }
+
+    async fn send_tries(&self, call: &Call) -> Result<(StatusCode, bytes::Bytes)> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -204,6 +252,7 @@ impl Client {
             req = req.json(body);
         }
         let resp = req.send().await.map_err(Failure::Transport)?;
+        self.note_date(resp.headers());
         let status = resp.status();
         let retry_after = resp
             .headers()
@@ -291,7 +340,8 @@ impl Client {
     }
 
     async fn lifecycle(&self, id: &str, action: &str, timeout: Duration) -> Result<Ack> {
-        let call = Call::new(Method::POST, format!("/instances/{}/{action}", seg(id))).timeout(timeout).idempotent();
+        let mut call = Call::new(Method::POST, format!("/instances/{}/{action}", seg(id))).timeout(timeout).idempotent();
+        call.deadline = Some(LIFECYCLE_DEADLINE);
         self.json(call).await
     }
 
