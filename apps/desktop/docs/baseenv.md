@@ -1,0 +1,219 @@
+# The base env manager (`src-tauri/src/baseenv/`)
+
+The base env is a setup VM with no T3 on it. The user signs in to GitHub, Claude Code and Codex on
+it (and changes whatever else they like over "Open terminal"), then saves it as the one template
+their machines are made from. `BaseEnv` runs that flow behind the commands in
+[ui-contract.md](ui-contract.md). It depends on `agent37`, `ssh`, `store` and `machine/tools.sh`,
+not on Tauri or `app.rs`.
+
+## API
+
+`BaseEnv` is a cheap-to-clone handle. All methods return `anyhow::Result`; show errors with
+`agent37::plain`.
+
+| Method | Command | Does |
+| - | - | - |
+| `new(client, ssh, persist, on_change, open_url)` | | Loads the persisted state. `with_options` takes a `Forwarder` and `Options` instead of `ssh` (tests, live smoke) |
+| `view() -> (Option<BaseEnvView>, Option<TemplateView>)` | `get_state` | Sync. `UiState.baseEnv` and `UiState.template` |
+| `start(edit)` | `start_base_env` | Creates the VM and installs the tools. Resolves once ready, or if discarded meanwhile |
+| `step(StepId) -> bool` | `base_env_step` | Runs a checklist step. `false`: cancelled |
+| `cancel_login()` | `cancel_base_env_login` | Stops the sign-in, unless it is already finishing |
+| `save()` | `save_base_env` | Saves the template, deletes the old one and the VM |
+| `discard()` | `discard_base_env` | Stops a running setup or sign-in and deletes the VM |
+| `delete_template()` | `delete_template` | Deletes the template. Machines made from it keep running |
+| `instance_id() -> Option<String>` | `open_terminal` | The VM's id |
+| `template_record() -> Option<TemplateRecord>` | `create_machine` | The template's name and minimum disk |
+| `resume_on_launch()` | | Once at launch |
+| `refresh()` | | Re-checks `tools.sh status`; the caller decides when |
+
+One operation runs at a time (start, step, save, delete, resume); another is refused with a plain
+message. `discard` cancels a running start or step and waits for it, but is refused during a save.
+`delete_template` also runs beside a sign-in. Operations run in tasks of their own, so dropping the
+returned future (a closed window) doesn't abandon them half way.
+
+## The VM
+
+| | |
+| - | - |
+| Image | `agent37-ubuntu`; when editing, the current template (`type` left out) |
+| Shape | small 2 vCPU / 4 GB, disk 10 GB or the template's if larger, region `us`, `auto_sleep: false` |
+| Name | `t337-baseenv-<12 random>` |
+| Metadata | `app: "t337"`, `role: "baseenv"`, `key` (the create's idempotency key), `from` (template name or null) |
+
+**Anything that lists t337's machines must leave out `role == "baseenv"`.** The VM carries
+`app: "t337"` like a machine.
+
+`Ssh::ensure_key` runs before the create, so the VM has this computer's key at boot.
+
+## States
+
+```
+          start                    tools installed           save
+(none) ──────────► creating ─────────────────────► ready ───────────► saving ──► (none)
+                      │ create or install fails      ▲  step fails:      │ snapshot fails
+                      ▼                              └─ stays ready      └──► ready (old template kept)
+                    failed ── discard ──► (none)
+```
+
+`failed` also covers a saved base env whose VM couldn't be deleted (Discard or Save deletes it)
+and a launch that couldn't reach Agent37 (the next `refresh` tries again).
+
+## Steps
+
+`tools.sh` is uploaded to `/root/.t337/tools.sh` and put back whenever it is missing.
+
+| Step | Runs | `done` / `detail` |
+| - | - | - |
+| `github` | job `tools.sh login gh` (ends with `gh auth setup-git`) | `gh.signedIn` / account |
+| `ssh` | `tools.sh ssh-key 't337 base env'`; refused with "Sign in to GitHub first" | key exists and is on GitHub / fingerprint |
+| `claude` | job `tools.sh login claude` | `claude.signedIn` / account, else method |
+| `codex` | job `tools.sh login codex` | `codex.signedIn` / method |
+
+For `claude` and `codex` the page redirects to `localhost:<port>` on this computer. The port from
+the page's `redirect_uri` (or `T337_CALLBACK`) is forwarded with `Ssh::forward_port` before the
+page opens (the relay on port 3776 isn't used). Codex's port is always 1455, so it must be free
+here. GitHub's page opens once its code is known.
+
+A sign-in waits 60 s for its page and 15 min for approval. Ending any other way than done kills the
+job's whole process tree (the CLIs run under `script`, outside the job's process group) and removes
+its files, which hold sign-in addresses.
+
+## Saving
+
+1. Clean the VM (below). The save fails if any T3 file is left.
+2. Snapshot to a new name, `t337-base-<6 random>`, persisted first.
+3. Wait up to 10 min for `ready`. On failure, delete only the new name.
+4. Record the new template, then delete the old one, then the VM.
+
+A failed delete of an old template is kept in `staleTemplates` and retried by `refresh`,
+`resume_on_launch` and the next save. A snapshot under a new name is used because Agent37 can't
+delete a single revision (spike §8).
+
+**Cleanup removes** `~/.t337` (tools.sh, job and install logs), `~/.t3`, `t3` launchers in
+`~/.local/bin` and `/usr/local/bin`, `/tmp/t337-*`, shell, REPL, pager and editor history files, any
+`# t337-boot` line in the entrypoint, and an `/etc/machine-info` that only sets `PRETTY_HOSTNAME`.
+Sign-ins, `~/.ssh`, the `~/.profile` PATH line and the user's own files stay.
+
+**No entrypoint patch in the template.** `vm-protocol.md` has `provision.sh` apply it on every
+provision, so each machine gets it when it is provisioned, together with the `boot.sh` it starts.
+A template `entrypoint` would be reset by every snapshot.
+
+## Persistence
+
+`Persist` loads and saves `Persisted`: `template` (`TemplateRecord {name, snapshotId, diskGb,
+savedAtMs, sizeBytes}`), `baseEnv` (instance id, create key, progress of a setup or save, running
+sign-in job) and `staleTemplates`. `JsonFile(path)` keeps it in a file of its own.
+
+`resume_on_launch` looks for an instance with `app: t337`, `role: baseenv`:
+
+- Found: adopts it, stops a leftover sign-in, finishes an unfinished install, starts it if stopped.
+- Recorded but gone: forgets it. A failed list call keeps the record.
+- A save was interrupted: finishes it if the snapshot exists, otherwise goes back to ready.
+
+The base env and template belong to the workspace key. Keep one `BaseEnv` per key.
+
+## Wiring (tray.rs)
+
+```rust
+use crate::agent37::{self, Client};
+use crate::baseenv::{BaseEnv, BaseEnvView, JsonFile, StepId, TemplateView};
+use crate::ssh::Ssh;
+
+// In `Ui`:      base_env: Mutex<Option<BaseEnv>>,
+// In `UiState`: template: Option<TemplateView>, base_env: Option<BaseEnvView>,
+// In `Ui::state()`:
+let (base_env, template) = self.base_env.lock().unwrap().as_ref().map(|b| b.view()).unwrap_or_default();
+
+impl Ui {
+    fn base_env(&self) -> Res<BaseEnv> {
+        self.base_env.lock().unwrap().clone().ok_or_else(|| "t337 is still starting".to_owned())
+    }
+}
+
+/// Call from `init`, once the key is known.
+fn start_base_env_manager(handle: &AppHandle, client: Client) -> anyhow::Result<()> {
+    let data_dir = handle.path().app_data_dir()?;
+    let changed = handle.clone();
+    let env = BaseEnv::new(
+        client.clone(),
+        Ssh::new(client, &data_dir)?,
+        std::sync::Arc::new(JsonFile(data_dir.join("baseenv.json"))),
+        move || emit_state(&changed),
+        crate::app::open_url,
+    )?;
+    *handle.state::<Ui>().base_env.lock().unwrap() = Some(env.clone());
+    let resume = env.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = resume.resume_on_launch().await {
+            tracing::warn!("resuming the base env: {e:#}");
+        }
+    });
+    let handle = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
+        loop {
+            tick.tick().await;
+            let shown = handle.get_webview_window(PANEL).is_some_and(|p| p.is_visible().unwrap_or(false));
+            if shown && let Err(e) = env.refresh().await {
+                tracing::debug!("checking the base env: {e:#}");
+            }
+        }
+    });
+    Ok(())
+}
+
+fn plain(e: anyhow::Error) -> String {
+    tracing::info!("command failed: {e:#}");
+    agent37::plain(&e)
+}
+
+#[tauri::command]
+async fn start_base_env(ui: State<'_, Ui>, edit: bool) -> Res {
+    ui.base_env()?.start(edit).await.map_err(plain)
+}
+
+#[tauri::command]
+async fn base_env_step(ui: State<'_, Ui>, step: StepId) -> Res<bool> {
+    ui.base_env()?.step(step).await.map_err(plain)
+}
+
+#[tauri::command]
+fn cancel_base_env_login(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.cancel_login();
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_base_env(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.save().await.map_err(plain)
+}
+
+#[tauri::command]
+async fn discard_base_env(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.discard().await.map_err(plain)
+}
+
+#[tauri::command]
+async fn delete_template(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.delete_template().await.map_err(plain)
+}
+
+/// A machine's or the base env's id.
+#[tauri::command]
+fn open_terminal(ui: State<'_, Ui>, id: String) -> Res {
+    let title = if ui.base_env()?.instance_id().as_deref() == Some(id.as_str()) {
+        "t337 · base env".to_owned()
+    } else {
+        format!("t337 · {}", ui.app()?.machine(&id).map_err(plain)?.name())
+    };
+    ssh.open_terminal(&id, &title).map_err(plain) // `ssh`: the app's `Ssh`
+}
+
+// Add all seven commands to `generate_handler!`.
+```
+
+`machine.name()` and `ssh` stand for whatever the ported `app.rs` offers.
+
+**Creating a machine from the template:** take `template_record()`, use
+`NewInstance::vm(&t.name, size.resources(disk.max(t.disk_gb)))` with `kind = None`, then provision
+as usual.
