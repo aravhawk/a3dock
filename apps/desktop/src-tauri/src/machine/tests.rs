@@ -862,5 +862,7 @@ async fn a_cancelled_sign_in_stops_its_job() {
     let e = signing_in.await.unwrap().unwrap_err();
     assert!(e.is::<login::Cancelled>());
     assert!(h.ran("ps -o pid= --ppid"), "its tree was stopped");
+    assert!(h.ran("/proc/sys/kernel/random/boot_id"), "only in the boot it started in");
     assert!(h.ran("rm -f $HOME/.t337/jobs/"), "its files went");
+    assert!(h.ran("jobs/gh.raw"), "the CLI's output too");
 }

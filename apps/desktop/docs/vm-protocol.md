@@ -318,7 +318,8 @@ No streaming exec exists, so anything long runs as a job:
 ### Sign-ins: `tools.sh job <name> login <what>`
 
 The job's output is only these lines (the vendor's own output is in
-`/root/.t337/jobs/<what>.raw`):
+`/root/.t337/jobs/<what>.raw`, removed with the browser hook and fifos as the login ends, is
+stopped, or is cancelled from the app):
 
 | Line | Meaning |
 | - | - |

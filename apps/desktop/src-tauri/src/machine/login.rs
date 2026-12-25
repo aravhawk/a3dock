@@ -145,13 +145,22 @@ impl MachineRuntime {
         let (a37, id) = (&self.shared.a37, self.id());
         let mut job = a37.start_job(&id, &format!("exec /root/.t337/tools.sh login {what}")).await?;
         let followed = self.cancellable(self.follow_login(&mut job, name, &timeouts)).await;
+        // Not after a cold boot meanwhile: its pid may be any process's by then.
         if followed.is_err()
-            && let Err(e) = a37.exec(&id, &bash(&stop_tree(job.pid()))).await
+            && let Err(e) = a37.exec(&id, &bash(&format!("{} || exit 0; {}", job.on_its_boot(), stop_tree(job.pid())))).await
         {
             tracing::warn!("stopping the sign-in on {id}: {e:#}");
         }
         if let Err(e) = job.remove().await {
             tracing::debug!("removing the sign-in's files on {id}: {e:#}");
+        }
+        // What the vendor's CLI printed (its sign-in address among it), and the browser hook:
+        // `tools.sh` removes them as it ends, not when stopped.
+        let leftovers = format!("rm -f $HOME/.t337/jobs/{what}.raw $HOME/.t337/jobs/{what}.url $HOME/.t337/jobs/{what}.browser $HOME/.t337/jobs/{what}.in");
+        if crate::agent37::shell_quote(what) == what
+            && let Err(e) = a37.exec(&id, &leftovers).await
+        {
+            tracing::debug!("removing the sign-in's output on {id}: {e:#}");
         }
         followed
     }

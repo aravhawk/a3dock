@@ -157,8 +157,10 @@ job.kill().await?;                                        // SIGTERM to the grou
 job.remove().await?;                                      // delete its files (they can hold sign-in URLs)
 ```
 
-**Files on the VM.** `$HOME/.t337/jobs/<job-id>.log` (stdout), `.err` (stderr) and `.exit` (the
-exit code, written by rename as the job ends).
+**Files on the VM.** `$HOME/.t337/jobs/<job-id>.log` (stdout), `.err` (stderr), `.exit` (the
+exit code, written by rename as the job ends) and `.boot` (the kernel's boot id as it started).
+After a cold boot the job's pid may be any process's: a poll counts it alive, and `kill` (or
+`Job::on_its_boot` before any other signal) touches it, only in the boot it started in.
 
 **Polling.**
 - `Job` polls with one sync exec: liveness, then the exit code, then output from its byte offsets,

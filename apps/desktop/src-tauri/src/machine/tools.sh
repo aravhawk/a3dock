@@ -195,6 +195,11 @@ cmd_ssh_key() {
 cmd_login() {
   local what="${1:-}"
   mkdir -p "$JOBS"
+  valid_name "$what"
+  # The vendor's output holds its sign-in address: gone when the login ends, or is stopped.
+  # shellcheck disable=SC2064
+  trap "rm -f '$JOBS/$what.raw' '$JOBS/$what.url' '$JOBS/$what.browser' '$JOBS/$what.in'" EXIT
+  trap 'exit 143' TERM INT HUP
   case "$what" in
     gh) login_gh ;;
     claude) login_browser claude "claude auth login" ;;
