@@ -1,99 +1,118 @@
+import { useState, type FormEvent } from "react";
+import { call, errorText } from "../api";
 import type { Setup, SetupAction } from "../types";
-import { Icon } from "./Icons";
-import { Dots } from "./common";
-
-const STEPS: { id: Exclude<Setup, "starting" | "ready">; title: string; body: string; button: string; busy: string }[] = [
-  {
-    id: "installBoat",
-    title: "Install the Boat CLI",
-    body: "t337 uses it to run machines on your Boat account.",
-    button: "Install Boat CLI",
-    busy: "Installing",
-  },
-  {
-    id: "signInBoat",
-    title: "Sign in to Boat",
-    body: "Opens your browser. Machines bill to your own Boat plan.",
-    button: "Sign in to Boat",
-    busy: "Waiting for sign-in",
-  },
-  {
-    id: "installT3",
-    title: "Install T3 Code",
-    body: "Your agents' chats live there. t337 adds machines to it.",
-    button: "Install T3 Code",
-    busy: "Installing",
-  },
-];
+import { DASHBOARD_URL } from "../machine";
+import { ExternalLink, Spinner } from "./common";
 
 export function SetupView({
   setup,
   busy,
-  signInCode,
   onAction,
 }: {
   setup: Setup;
   busy: boolean;
-  signInCode: string | null;
   onAction: (a: SetupAction) => void;
 }) {
-  if (setup === "starting" || setup === "ready") {
+  if (setup === "apiKey") return <ApiKeyStep busy={busy} />;
+  if (setup !== "installT3") {
     return (
-      <div className="view center">
-        <p className="caption">
-          <Dots /> checking your setup
-        </p>
+      <div className="view">
+        <div className="view-body center">
+          <p className="busy">
+            <Spinner /> Checking your setup…
+          </p>
+        </div>
       </div>
     );
   }
-  const current = STEPS.findIndex((s) => s.id === setup);
-
   return (
     <div className="view">
-      <div className="view-body">
-        <h1 className="display">Set sail in three steps</h1>
-        <p className="lede">Then launch machines for T3 Code that sleep for free when no agent is working.</p>
-        <ol className="steps">
-          {STEPS.map((s, i) => {
-            const status = i < current ? "done" : i === current ? "current" : "todo";
-            return (
-              <li key={s.id} className={`step is-${status}`} aria-current={status === "current" ? "step" : undefined}>
-                <span className="step-num">{status === "done" ? <Icon name="check" size={12} /> : `0${i + 1}`}</span>
-                <div className="step-text">
-                  <span className="step-title">{s.title}</span>
-                  {status === "current" ? <span className="step-body">{s.body}</span> : null}
-                  {status === "current" ? (
-                    <button
-                      className="btn btn-solid btn-lg"
-                      disabled={busy}
-                      aria-busy={busy}
-                      onClick={() => onAction(s.id)}
-                    >
-                      {busy ? (
-                        <>
-                          <Dots /> {s.busy}
-                        </>
-                      ) : (
-                        s.button
-                      )}
-                    </button>
-                  ) : null}
-                  {status === "current" && busy && signInCode ? (
-                    <span className="step-body">
-                      If Boat asks for a code, enter <code className="step-code">{signInCode}</code>
-                    </span>
-                  ) : null}
-                </div>
-              </li>
-            );
-          })}
-        </ol>
-      </div>
-      <div className="view-foot">
-        <button className="btn btn-link" disabled={busy} onClick={() => onAction("recheck")}>
-          Done it already? Check again
+      <div className="view-body setup">
+        <p className="setup-step">Step 2 of 2</p>
+        <h1 className="title">Install T3 Code</h1>
+        <p className="lede">Your agents' chats live there. t337 adds machines to it.</p>
+        <button className="btn btn-primary btn-lg" disabled={busy} aria-busy={busy} onClick={() => onAction("installT3")}>
+          {busy ? (
+            <>
+              <Spinner /> Installing…
+            </>
+          ) : (
+            "Install T3 Code"
+          )}
+        </button>
+        <button className="btn btn-link self-center" disabled={busy} onClick={() => onAction("recheck")}>
+          Installed already? Check again
         </button>
       </div>
     </div>
+  );
+}
+
+/** The one thing t337 needs from Agent37: a key. */
+function ApiKeyStep({ busy }: { busy: boolean }) {
+  const [key, setKey] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const waiting = checking || busy;
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!key.trim() || waiting) return;
+    setChecking(true);
+    setError(null);
+    call("set_api_key", { key: key.trim() }).then(
+      () => setChecking(false),
+      (err) => {
+        setChecking(false);
+        setError(errorText(err));
+      },
+    );
+  };
+
+  return (
+    <form className="view" onSubmit={submit}>
+      <div className="view-body setup">
+        <p className="setup-step">Step 1 of 2</p>
+        <h1 className="title">Connect Agent37</h1>
+        <p className="lede">Machines run on Agent37 and bill to your own wallet there.</p>
+        <p>
+          <ExternalLink href={DASHBOARD_URL}>Get an API key</ExternalLink>
+        </p>
+        <div className="field">
+          <label className="section-title" htmlFor="api-key">
+            API key
+          </label>
+          <input
+            id="api-key"
+            className="input mono"
+            type="password"
+            autoFocus
+            placeholder="sk_live_…"
+            autoComplete="off"
+            spellCheck={false}
+            value={key}
+            disabled={waiting}
+            aria-invalid={!!error}
+            aria-describedby="api-key-hint"
+            onChange={(e) => {
+              setKey(e.target.value);
+              setError(null);
+            }}
+          />
+          <span id="api-key-hint" className={`hint${error ? " is-error" : ""}`} role={error ? "alert" : undefined}>
+            {error ?? "Kept in your system keychain."}
+          </span>
+        </div>
+        <button type="submit" className="btn btn-primary btn-lg" disabled={!key.trim() || waiting} aria-busy={waiting}>
+          {waiting ? (
+            <>
+              <Spinner /> Checking…
+            </>
+          ) : (
+            "Continue"
+          )}
+        </button>
+      </div>
+    </form>
   );
 }

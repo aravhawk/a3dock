@@ -25,7 +25,7 @@ export function ProjectPicker({
   return (
     <>
       <button ref={button} type="button" className="line-add" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-        <Icon name="plus" size={10} />
+        <Icon name="plus" size={14} />
         {PICK_PROJECT.label}
       </button>
       {open ? (
@@ -73,9 +73,7 @@ function Picker({ m, onClose, onPick }: { m: MachineView; onClose: () => void; o
   return (
     <div ref={box} className="pick">
       <label className="pick-filter">
-        <span className="pick-sign" aria-hidden>
-          $
-        </span>
+        <Icon name="search" size={13} />
         <input
           autoFocus
           role="combobox"
@@ -83,7 +81,7 @@ function Picker({ m, onClose, onPick }: { m: MachineView; onClose: () => void; o
           aria-expanded
           aria-controls={id}
           aria-activedescendant={shown.length ? `${id}-${current}` : undefined}
-          placeholder="filter projects"
+          placeholder="Filter projects"
           spellCheck={false}
           value={query}
           onChange={(e) => {
@@ -119,7 +117,7 @@ function Picker({ m, onClose, onPick }: { m: MachineView; onClose: () => void; o
                 onClick: () => choose(i),
                 badge: there ? (
                   <span className="line-ok">
-                    <Icon name="check" size={10} /> on {m.name}
+                    <Icon name="check" size={12} /> Added
                   </span>
                 ) : null,
               };
@@ -178,7 +176,7 @@ export function ProjectList({
 }) {
   if (projects.error) {
     return (
-      <p className="pick-note caption is-error">
+      <p className="pick-note is-error">
         Couldn't list T3 Code's projects: {projects.error}
         <button type="button" className="btn btn-link" onClick={projects.retry}>
           Try again
@@ -203,7 +201,7 @@ export function ProjectList({
   }
   if (!shown.length) {
     return (
-      <p className="pick-note caption">
+      <p className="pick-note">
         {query.trim() ? `No project matches “${query.trim()}”` : "No project in T3 Code has a git remote yet"}
       </p>
     );
@@ -216,14 +214,12 @@ export function ProjectList({
           <div key={p.id} {...props}>
             <ProjectIcon project={p} />
             <span className="pick-text">
-              <span className="pick-title">
-                <span className="pick-name">{p.title}</span>
-                {badge}
-              </span>
+              <span className="pick-name">{p.title}</span>
               <span className="pick-path" title={p.path}>
                 <bdi>{homePath(p.path)}</bdi>
               </span>
             </span>
+            {badge}
           </div>
         );
       })}

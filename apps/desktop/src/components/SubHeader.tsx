@@ -1,8 +1,21 @@
-import { useEffect } from "react";
-import { Icon } from "./Icons";
+import { useEffect, type ReactNode } from "react";
+import { Icon, Mark } from "./Icons";
+
+/** The list's and setup's header: the brand, and what's passed as `children` on the right. */
+export function Header({ children }: { children?: ReactNode }) {
+  return (
+    <header className="topbar">
+      <div className="brand">
+        <Mark />
+        <span>t337</span>
+      </div>
+      {children}
+    </header>
+  );
+}
 
 /** Back button + title for sub-views. Escape also goes back. */
-export function SubHeader({ title, onBack }: { title: string; onBack: () => void }) {
+export function SubHeader({ title, onBack, children }: { title: string; onBack: () => void; children?: ReactNode }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && onBack();
     window.addEventListener("keydown", onKey);
@@ -10,11 +23,12 @@ export function SubHeader({ title, onBack }: { title: string; onBack: () => void
   }, [onBack]);
 
   return (
-    <div className="subheader">
-      <button type="button" className="btn btn-icon" onClick={onBack} aria-label="Back">
+    <header className="topbar is-sub">
+      <button type="button" className="btn btn-icon btn-ghost" onClick={onBack} aria-label="Back">
         <Icon name="back" />
       </button>
-      <h2>{title}</h2>
-    </div>
+      <h1>{title}</h1>
+      {children}
+    </header>
   );
 }
