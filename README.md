@@ -1,71 +1,85 @@
-<a href="https://t3boat.paukraft.com">
-  <img src="apps/web/public/og.png" alt="t3boat: Run your T3 Code agents in the cloud, on Boat">
-</a>
+# t337
 
-<p align="center">
-  <a href="https://t3boat.paukraft.com">Website</a> ·
-  <a href="#install">Install</a> ·
-  <a href="apps/desktop/docs/architecture.md">How it works</a>
-</p>
+t337 creates cloud machines on your [Agent37](https://www.agent37.com) account and adds them to [T3 Code](https://t3.codes). They sleep when idle, so you pay for compute only while your agents run. A sleeping machine bills its disk alone.
 
-t3boat creates cloud machines on your [Boat](https://boat.dev) account and adds them to [T3 Code](https://t3.codes). They sleep when idle, so you only pay for the minutes your agents run.
+Chat in T3 Code as usual. A message to a sleeping machine wakes it in about a second, with everything it was running still there. Work keeps going with your laptop closed.
 
-Chat in T3 Code as usual. A message to a sleeping machine wakes it; running work finishes with your laptop closed.
+t337 is a fork of [t3boat](https://github.com/paukraft/t3boat) by Pau Kraft, moved from Boat to Agent37.
 
 ## What you get
 
-- Create, resize and delete machines from the menu bar
+- Create, resize and delete machines from the menu bar: small (2 vCPU / 4 GB) or large (4 vCPU / 8 GB) VMs
+- A base env: sign in to GitHub, Claude Code and Codex once, add your SSH key and tools, and every new machine starts that way
 - Add projects the way T3 Code's "Add to another machine" does, `.env` files included
-- Sign Claude Code or Codex in on a machine with their own login
+- Disks that start at 10 GB and grow on their own while idle, up to 30 GB
+- A terminal on any machine, one click away
 - T3 Connect, to reach a machine from your phone or browser
-- Cost per machine, today and this month
+- Cost per machine, today and this month, and your wallet balance
 - An MCP server, so agents on your computer can manage machines
+
+## What it costs
+
+You pay Agent37 directly, from a prepaid wallet. There is no plan or minimum.
+
+| | While awake | While asleep |
+|---|---|---|
+| Small VM (2 vCPU / 4 GB) | $0.015 per hour | – |
+| Large VM (4 vCPU / 8 GB) | $0.030 per hour | – |
+| Disk | $0.08 per GB a month | $0.08 per GB a month |
+| Base env template | $0.08 per GB a month of what it holds | |
+
+Machines sleep 3 minutes after their agents finish. One small machine awake 3 hours a day with a 10 GB disk comes to about $2.15 a month.
 
 ## What you need
 
+- A Mac with Apple Silicon (Linux works for development)
 - [T3 Code](https://t3.codes) desktop app
-- A [Boat](https://boat.dev) account (t3boat walks you through the CLI sign-in)
-- macOS, Windows or Linux
+- An [Agent37](https://www.agent37.com) account and an API key from its dashboard
 
 ## Install
 
-No prebuilt download yet. Build from source with [Rust](https://rustup.rs) and [Bun](https://bun.sh). Windows also needs the [Microsoft C++ Build Tools](https://v2.tauri.app/start/prerequisites/#windows), Linux [Tauri's system packages](https://v2.tauri.app/start/prerequisites/#linux) (Debian/Ubuntu: `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev build-essential file`).
+### From CI
+
+Every push builds an unsigned macOS app. Download the `t337-macos-arm64` artifact from the latest Actions run and unzip it. Open the `.dmg`, or unzip `t337.app.zip`, and move `t337.app` to `/Applications`.
+
+The build isn't notarized by Apple, so macOS blocks it the first time. Either run:
 
 ```sh
-git clone https://github.com/paukraft/t3boat && cd t3boat
+xattr -dr com.apple.quarantine /Applications/t337.app
+```
+
+or open the app once, dismiss the warning, and click **Open Anyway** in **System Settings → Privacy & Security**. The app lives in the menu bar.
+
+### From source
+
+You need [Rust](https://rustup.rs) and [Bun](https://bun.sh). Linux also needs [Tauri's system packages](https://v2.tauri.app/start/prerequisites/#linux) (Debian/Ubuntu: `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev build-essential file`).
+
+```sh
+git clone https://github.com/aravhawk/t337 && cd t337
 bun install
 bun run build:desktop
 ```
 
-The app lands in `apps/desktop/src-tauri/target/release/bundle/`:
-
-- **macOS**: copy `macos/t3boat.app` to `/Applications` and open it. It lives in the menu bar.
-- **Windows**: run `nsis/t3boat_*-setup.exe`. It lives in the system tray, maybe behind the overflow arrow.
-- **Linux**: install `deb/t3boat_*.deb` or run the AppImage in `appimage/`. It lives in the system tray; without one (GNOME without AppIndicator) it opens as a window.
-
-Or let your agent do it:
-
-```
-Please build and install t3boat (https://github.com/paukraft/t3boat) on my computer: clone it, follow the Install section of its README, and open the app when it's done.
-```
+The app lands in `apps/desktop/src-tauri/target/release/bundle/`: `macos/t337.app` on macOS, `deb/` and `appimage/` on Linux.
 
 ## Usage
 
-1. Click the boat in the menu bar and create a machine.
-2. Accept the new backend in T3 Code.
-3. Work in T3 Code as usual. Push or open a PR from the machine.
+1. Click t337 in the menu bar and paste your Agent37 API key. It's kept in the macOS Keychain.
+2. Set up your base env: sign in to GitHub, Claude Code and Codex on it, then save it as your template.
+3. Create a machine and accept the new backend in T3 Code.
+4. Work in T3 Code as usual. Push or open a PR from the machine.
 
-To let Claude Code or Codex on your computer manage machines, click "Add" next to them in t3boat's settings.
+To let Claude Code or Codex on your computer manage machines, click "Add" next to them in t337's settings.
 
 ## Development
 
 ```sh
-bun run dev           # website (apps/web)
-bun run dev:desktop   # menu bar app (apps/desktop, Tauri)
+bun run dev           # menu bar app (Tauri)
+bun --filter @t337/desktop dev   # the panel alone in a browser, on mock data
 ```
 
 Architecture: [apps/desktop/docs/architecture.md](apps/desktop/docs/architecture.md).
 
 ## License
 
-[MIT](LICENSE). Made by [Pau Kraft](https://x.com/paukraft). Not affiliated with or endorsed by T3 Code or Boat.
+[MIT](LICENSE). Based on t3boat by Pau Kraft. Not affiliated with or endorsed by T3 Code or Agent37.
