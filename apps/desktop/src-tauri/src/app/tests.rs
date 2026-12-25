@@ -179,7 +179,7 @@ async fn untracked_instances_are_reported_never_deleted() {
     vm(&l.fake, json!({"app": "t337-test", "machine": "tag-creating"}));
     l.app.poll_power().await.unwrap();
     let ids = |l: &Launched| l.app.untracked().iter().map(|u| u.id.clone()).collect::<Vec<_>>();
-    assert_eq!(ids(&l), [lost.clone()]);
+    assert_eq!(ids(&l), std::slice::from_ref(&lost));
     assert_eq!(notifications(&mut l), ["A VM t337 isn't tracking"]);
     l.app.poll_power().await.unwrap();
     assert!(notifications(&mut l).is_empty(), "told once");

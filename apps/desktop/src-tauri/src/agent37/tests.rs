@@ -26,7 +26,7 @@ async fn a_create_whose_answer_was_lost_makes_one_instance() {
     let made = a37.create_instance(&new_vm("a"), "key-lost").await.unwrap();
     let creates = fake.calls().iter().filter(|c| *c == "POST /v1/instances").count();
     assert_eq!(creates, 2, "sent again after the lost answer");
-    assert_eq!(fake.instances().iter().map(|i| i.id.clone()).collect::<Vec<_>>(), [made.id.clone()]);
+    assert_eq!(fake.instances().iter().map(|i| i.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&made.id));
     // Another key is another instance.
     let other = a37.create_instance(&new_vm("b"), "key-other").await.unwrap();
     assert_ne!(other.id, made.id);
