@@ -51,7 +51,7 @@ export interface DiskView {
   sizeGb: number;
   maxGb: number; // 30
   /**
-   * nearlyFull: over 95% while agents work: t337 won't reboot it mid-run to grow it.
+   * nearlyFull: over 95% while it's in use: t337 grows it (a reboot) only once nobody is using it.
    * atMax: at maxGb and over 80% full: it can't grow any further.
    * growing: being grown right now (the VM reboots).
    * null: fine, or a grow is queued for the next idle moment.

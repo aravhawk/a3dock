@@ -35,7 +35,7 @@ pub(crate) fn status(phase: &str, busy: bool) -> Value {
     json!({
         "phase": phase, "busy": busy, "workingThreads": u32::from(busy), "workingSubagents": 0, "waitingThreads": 0,
         "cpuBusy": false, "agentsUnknown": false, "keepAwakeSecs": 0, "keepAwakeForever": false, "idleSecs": 0,
-        "sleepAfterSecs": 180, "manifest": null, "wakeCron": {"state": "unsupported"},
+        "sleepAfterSecs": 180, "manifest": null, "wakeCron": {"state": "unsupported"}, "sshSessions": 0,
     })
 }
 
@@ -572,8 +572,16 @@ async fn a_refused_resize_is_told_once_and_backs_off() {
     assert!(h.notifications().is_empty());
 }
 
-/// Over 80% full: grown by 5 GB while idle, never while agents work. Over 95% while they work,
-/// and full at 30 GB, the user is told once each.
+/// A status of a machine nobody has used for `secs`.
+fn idle_for(secs: u64) -> Value {
+    let mut s = status("active", false);
+    s["idleSecs"] = secs.into();
+    s
+}
+
+/// Over 80% full: grown by 5 GB once nobody is around, right before it would sleep; never while
+/// agents work or a person uses it. Over 95% while it's in use, and full at 30 GB, the user is
+/// told once each.
 #[tokio::test]
 async fn the_disk_grows_while_idle_and_warns_once() {
     let mut h = harness("disk", Status::Running, "1.0", &provision::revision(), "1.0").await;
@@ -585,7 +593,19 @@ async fn the_disk_grows_while_idle_and_warns_once() {
     h.machine.maintain(&st(with_disk(status("active", true), 10, 10))).await;
     assert_eq!(h.notifications(), ["dev's disk is nearly full"], "told once");
 
+    // Nobody works there, but someone was just around: a cold boot would cut what they run.
     h.machine.maintain(&st(with_disk(status("active", false), 9, 10))).await;
+    assert!(!h.called("resize"), "not right after someone used it");
+    let mut in_ssh = idle_for(150);
+    in_ssh["sshSessions"] = 1.into();
+    h.machine.maintain(&st(with_disk(in_ssh, 9, 10))).await;
+    assert!(!h.called("resize"), "not with a shell open there");
+    h.machine.note_user_action();
+    h.machine.maintain(&st(with_disk(idle_for(150), 9, 10))).await;
+    assert!(!h.called("resize"), "not right after an action through t337");
+    *h.machine.last_user_action.lock().unwrap() = None;
+
+    h.machine.maintain(&st(with_disk(idle_for(150), 9, 10))).await;
     assert_eq!(h.fake.instance(&id).unwrap().resources.disk, 15);
     assert_eq!(h.machine.power(), Power::Running);
 
@@ -595,8 +615,8 @@ async fn the_disk_grows_while_idle_and_warns_once() {
     h.machine.refresh_power().await.unwrap();
     h.machine.refresh_power().await.unwrap();
     let calls = h.fake.calls().len();
-    h.machine.maintain(&st(with_disk(status("active", false), 26, 30))).await;
-    h.machine.maintain(&st(with_disk(status("active", false), 27, 30))).await;
+    h.machine.maintain(&st(with_disk(idle_for(150), 26, 30))).await;
+    h.machine.maintain(&st(with_disk(idle_for(150), 27, 30))).await;
     assert_eq!(h.fake.calls().len(), calls, "nothing to grow");
     assert_eq!(h.notifications(), ["dev's disk is full"]);
     h.machine.disk.lock().unwrap().usage = st(with_disk(status("active", false), 27, 30)).disk;

@@ -20,7 +20,7 @@
 // workspace template accept crons; the status says so, and the laptop then wakes it itself).
 
 import { createServer } from "node:http";
-import { readFileSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { availableParallelism, homedir } from "node:os";
@@ -666,6 +666,21 @@ function disk() {
   }
 }
 
+// SSH sessions open on the VM (a shell from t337's "Open terminal", scp, a port forward): sshd
+// names each session's process `sshd: user@tty` (`sshd-session: ...` from OpenSSH 9.8). A person
+// may be in one, so t337 doesn't grow the disk (a cold boot) under it. Null if /proc can't be read.
+function sshSessions() {
+  try {
+    let n = 0;
+    for (const pid of readdirSync("/proc")) {
+      if (/^\d+$/.test(pid) && /^sshd(-session)?: \S+@/.test(readFileSafe(`/proc/${pid}/cmdline`).split("\0")[0])) n++;
+    }
+    return n;
+  } catch {
+    return null;
+  }
+}
+
 function status() {
   return {
     phase,
@@ -691,6 +706,7 @@ function status() {
     keepalive,
     wakeCron: { state: wakeCron.state, at: cron?.at ?? null, error: wakeCron.error },
     disk: disk(),
+    sshSessions: sshSessions(),
   };
 }
 

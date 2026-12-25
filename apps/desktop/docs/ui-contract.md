@@ -63,7 +63,7 @@ interface MachineView {
   disk: {              // its billed disk (the home folder); null while unknown
     usedGb: number; sizeGb: number; maxGb: number; // maxGb = 30
     warning: "nearlyFull" | "atMax" | "growing" | null;
-                       // nearlyFull: over 95% while agents work (t337 won't reboot it mid-run to grow it);
+                       // nearlyFull: over 95% while it's in use (t337 grows it, a reboot, only once nobody is using it);
                        // atMax: 30 GB and over 80% full; growing: being grown now (the VM reboots).
                        // usedGb: of /root, as the watchdog last read it (GB of 10^9 bytes); sizeGb: the
                        // billed disk. null until the machine was first read running

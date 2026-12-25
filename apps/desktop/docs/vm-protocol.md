@@ -202,7 +202,7 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
  "manifest":{"sequence":42,"threads":{"<threadId>":41}},"drainedAt":1798177746310,"resumedAt":null,
  "keepalive":{"lastPingAt":1798177696068,"lastOkAt":1798177696208,"failures":0,"lastError":null},
  "wakeCron":{"state":"scheduled","at":1798178580000,"error":null},
- "disk":{"usedBytes":2371457024,"availBytes":7613071360,"sizeBytes":10464022528}}
+ "disk":{"usedBytes":2371457024,"availBytes":7613071360,"sizeBytes":10464022528},"sshSessions":0}
 ```
 
 | Field | Meaning (as before the port to Agent37 unless marked) |
@@ -218,7 +218,8 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
 | `idleTimeoutSecs` | **new**: the instance's `idle_timeout_seconds` |
 | `keepalive` | **new**: `lastPingAt`, `lastOkAt` (ms), `failures` in a row, `lastError`. `failures` > 2 while active: the VM may be slept under a running agent (keepalive URL wrong or port deleted: re-create it and re-provision) |
 | `wakeCron` | **new**: `state` `none` \| `scheduled` \| `unsupported` \| `failed`, `at` (ms the cron fires) or null, `error` |
-| `disk` | **new**: `/root` (the billed disk) from `statfs`: `usedBytes`, `availBytes` (to a non-root user, as `df` counts), `sizeBytes`; null if unreadable. The app grows the disk while idle once `used / (used + avail)` is over 80% |
+| `disk` | **new**: `/root` (the billed disk) from `statfs`: `usedBytes`, `availBytes` (to a non-root user, as `df` counts), `sizeBytes`; null if unreadable. The app grows the disk once `used / (used + avail)` is over 80%, only on an unattended machine (see architecture.md, Disk) |
+| `sshSessions` | **new**: SSH sessions open on the VM (processes named `sshd: user@tty` or `sshd-session: ...`), null if `/proc` is unreadable. The app grows the disk only at 0 |
 | `sleepBroken`, `saving` | **removed** (serde defaults keep old Rust parsing working) |
 
 ### What the laptop does

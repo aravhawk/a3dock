@@ -188,6 +188,9 @@ pub struct WatchdogStatus {
     /// Older watchdogs don't say.
     #[serde(default)]
     pub disk: Option<DiskUsage>,
+    /// SSH sessions open on the VM; older watchdogs don't say.
+    #[serde(default)]
+    pub ssh_sessions: Option<u32>,
     /// When this app got the status: what its second counts are relative to.
     #[serde(skip, default = "SystemTime::now")]
     pub received: SystemTime,
@@ -906,6 +909,11 @@ impl MachineRuntime {
     pub fn user_action(self: &Arc<Self>) {
         self.note_user_action();
         self.used();
+    }
+
+    /// Since a person's last use through t337, preview tunnel traffic aside.
+    pub(crate) fn since_user_action(&self) -> Option<Duration> {
+        self.last_user_action.lock().unwrap().map(|t| t.elapsed())
     }
 
     /// Someone is around, for the preview tunnel's traffic. Alone for use a sleeping machine takes
