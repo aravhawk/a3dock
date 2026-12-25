@@ -756,6 +756,154 @@ async fn resume_after_a_save_that_never_started_keeps_the_base_env() {
     assert!(s.persisted().base_env.unwrap().saving.is_none());
 }
 
+/// Makes the next `reads` reads of a template answer that it is still being saved.
+fn keep_saving(s: &Setup, reads: u32) {
+    let saving = json!({"name": "x", "scope": "workspace", "status": "saving"});
+    s.fake.fail(Method::GET, "/templates/", 200, saving, reads);
+}
+
+#[tokio::test]
+async fn deletes_the_template_beside_a_sign_in() {
+    let s = with_template().await;
+    let name = s.template_name();
+    s.env.start(true).await.unwrap();
+    let running = s.step_in_background(StepId::Github);
+    s.until(|s| s.view().login.is_some_and(|l| l.phase == LoginPhase::Browser)).await;
+    s.env.delete_template().await.unwrap();
+    assert!(s.env.view().1.is_none() && s.fake.template(&name).is_none());
+    assert!(s.view().login.is_some(), "the sign-in goes on");
+    s.touch("approve");
+    assert!(running.await.unwrap().unwrap());
+}
+
+#[tokio::test]
+async fn delete_template_spares_one_saved_while_it_swept() {
+    let s = with_template().await;
+    let old = s.template_name();
+    s.env.note(|p| p.stale_templates.push("t337-base-stale".into()));
+    let mut deleting = Box::pin(s.env.do_delete_template());
+    // Stops at the sweep's request; a save finishes before it is answered.
+    assert!(futures_util::poll!(deleting.as_mut()).is_pending());
+    s.env.note(|p| p.template = Some(template("t337-base-new")));
+    deleting.await.unwrap();
+    assert_eq!(s.template_name(), "t337-base-new");
+    assert!(s.fake.template(&old).is_none());
+    assert!(!s.fake.calls().iter().any(|c| c == "DELETE /v1/templates/t337-base-new"));
+}
+
+#[tokio::test]
+async fn discard_is_refused_during_a_save() {
+    let s = setup().await;
+    s.env.start(false).await.unwrap();
+    keep_saving(&s, 100);
+    let env = s.env.clone();
+    let saving = tokio::spawn(async move { env.save().await });
+    s.until(|s| s.env.view().0.is_some_and(|v| v.state == EnvState::Saving)).await;
+    let e = s.env.discard().await.unwrap_err();
+    assert!(e.to_string().contains("being saved"), "{e}");
+    saving.await.unwrap().unwrap();
+    assert!(s.env.view().1.is_some() && s.fake.instances().is_empty());
+}
+
+#[tokio::test]
+async fn discard_is_refused_while_a_resumed_save_finishes() {
+    let s = setup().await;
+    s.env.start(false).await.unwrap();
+    s.fake.client().snapshot(&s.view().id, "t337-base-new", None).await.unwrap();
+    s.env.update_record(|r| (r.saving, r.saving_disk_gb) = (Some("t337-base-new".into()), 10));
+    keep_saving(&s, 100);
+    let env = relaunch(&s);
+    let resuming = tokio::spawn({
+        let env = env.clone();
+        async move { env.resume_on_launch().await }
+    });
+    // Also before the resume has got as far as the snapshot.
+    s.until(|_| env.inner.state.lock().unwrap().busy.is_some()).await;
+    let e = env.discard().await.unwrap_err();
+    assert!(e.to_string().contains("being saved"), "{e}");
+    resuming.await.unwrap().unwrap();
+    assert_eq!(env.template_record().unwrap().name, "t337-base-new");
+    env.discard().await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_shows_a_failed_vm_which_can_be_discarded() {
+    let s = setup().await;
+    s.env.start(false).await.unwrap();
+    let id = s.view().id;
+    s.fake.set_status(&id, VmStatus::Failed);
+    let env = relaunch(&s);
+    env.resume_on_launch().await.unwrap();
+    let view = env.view().0.unwrap();
+    assert_eq!((view.id, view.state), (id, EnvState::Failed));
+    assert!(view.detail.starts_with("Agent37 couldn't run the base env."), "{}", view.detail);
+    env.discard().await.unwrap();
+    assert!(env.view().0.is_none() && s.fake.instances().is_empty());
+}
+
+fn refuse_list(s: &Setup) {
+    let body = json!({"error": {"code": "invalid_request", "message": "nope"}});
+    s.fake.fail(Method::GET, "/instances", 400, body, 1);
+}
+
+/// A base env this computer has no record of.
+fn orphan(s: &Setup) -> String {
+    let small = Resources { cpu: 2, memory: 4, disk: 10 };
+    s.fake.add_instance("agent37-ubuntu", small, json!({"app": "t337", "role": "baseenv", "key": "k"})).id
+}
+
+#[tokio::test]
+async fn a_failed_lookup_without_a_record_is_tried_again() {
+    let s = setup().await;
+    let id = orphan(&s);
+    refuse_list(&s);
+    s.env.resume_on_launch().await.unwrap_err();
+    assert!(s.env.view().0.is_none());
+    s.env.refresh().await.unwrap();
+    assert_eq!(s.view().id, id);
+}
+
+#[tokio::test]
+async fn start_looks_again_before_making_a_second_vm() {
+    let s = setup().await;
+    let id = orphan(&s);
+    refuse_list(&s);
+    s.env.resume_on_launch().await.unwrap_err();
+    // Still unable to look: nothing is created.
+    refuse_list(&s);
+    s.env.start(false).await.unwrap_err();
+    assert!(s.env.view().0.is_none());
+    let e = s.env.start(false).await.unwrap_err();
+    assert!(e.to_string().contains("already have a base env"), "{e}");
+    assert_eq!(s.view().id, id);
+    assert_eq!(s.fake.instances().len(), 1);
+}
+
+/// A record whose create was never answered, made `age` ago.
+fn unanswered(age: Duration) -> Persisted {
+    let created_at_ms = now_ms() - age.as_millis() as u64;
+    let record = BaseEnvRecord { key: "k".into(), created_at_ms, ..Default::default() };
+    Persisted { base_env: Some(record), ..Default::default() }
+}
+
+#[tokio::test]
+async fn resume_waits_for_a_create_still_in_flight() {
+    let s = setup_with(unanswered(Duration::from_secs(1)), |_| {}).await;
+    s.env.resume_on_launch().await.unwrap();
+    assert_eq!((s.view().state, s.view().detail.as_str()), (EnvState::Creating, "Checking your base env…"));
+    assert!(s.env.start(false).await.is_err());
+    let id = orphan(&s);
+    s.env.refresh().await.unwrap();
+    assert_eq!((s.view().id, s.view().state), (id, EnvState::Ready));
+}
+
+#[tokio::test]
+async fn resume_forgets_a_create_that_never_showed_up() {
+    let s = setup_with(unanswered(Duration::from_secs(6 * 60)), |_| {}).await;
+    s.env.resume_on_launch().await.unwrap();
+    assert!(s.env.view().0.is_none() && s.persisted().base_env.is_none());
+}
+
 #[test]
 fn serializes_as_types_ts_has_it() {
     let view = BaseEnvView {

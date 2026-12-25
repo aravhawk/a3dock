@@ -79,6 +79,8 @@ pub struct Options {
     pub url_timeout: Duration,
     /// For the user to approve it.
     pub login_timeout: Duration,
+    /// For a VM whose create was never answered to show up, after which it is forgotten.
+    pub create_grace: Duration,
     /// For a save's snapshot to be ready.
     pub snapshot_timeout: Duration,
     pub snapshot_poll: Duration,
@@ -94,6 +96,7 @@ impl Default for Options {
             tools: include_str!("../machine/tools.sh").into(),
             url_timeout: Duration::from_secs(60),
             login_timeout: Duration::from_secs(15 * 60),
+            create_grace: Duration::from_secs(5 * 60),
             snapshot_timeout: Duration::from_secs(10 * 60),
             snapshot_poll: Duration::from_secs(1),
         }
@@ -317,7 +320,8 @@ impl BaseEnv {
         self.exclusive(Op::Save, |env, _| async move { env.do_save().await }).await
     }
 
-    /// Deletes the base env VM without saving, stopping whatever runs on it first.
+    /// Deletes the base env VM without saving, stopping whatever runs on it first. Refused
+    /// while a save runs, also one that `resume_on_launch` is finishing.
     pub async fn discard(&self) -> Result<()> {
         let env = self.clone();
         tokio::spawn(async move {
@@ -426,15 +430,21 @@ impl BaseEnv {
         Ok(Claim { env: self.clone(), cancel })
     }
 
-    /// Cancels what runs and claims the VM for a discard. A save can't be cancelled.
+    /// Cancels what runs and claims the VM for a discard. A save can't be cancelled, so one in
+    /// progress refuses it.
     async fn claim_over_others(&self) -> Result<Claim> {
         loop {
             let idle = self.inner.idle.notified();
             tokio::pin!(idle);
             idle.as_mut().enable();
-            let running = self.state().busy.clone();
+            let (running, resuming_save) = {
+                let s = self.state();
+                let saving = s.saved.base_env.as_ref().is_some_and(|r| r.saving.is_some());
+                (s.busy.clone(), saving && matches!(s.busy, Some((Op::Resume, _))))
+            };
             match running {
                 Some((Op::Save, _)) => bail!("{}", Op::Save.busy()),
+                Some(_) if resuming_save => bail!("{}", Op::Save.busy()),
                 Some((_, cancel)) => cancel.cancel(),
                 None => match self.claim(Op::Discard) {
                     Ok(claim) => return Ok(claim),
@@ -589,6 +599,11 @@ impl BaseEnv {
     // Start.
 
     async fn do_start(&self, edit: bool, cancel: &Cancel) -> Result<()> {
+        // A lookup at launch that failed may have missed a VM: look again before making one.
+        let unchecked = self.state().needs_resume;
+        if unchecked && self.record().is_none() {
+            self.do_resume(cancel).await?;
+        }
         if self.record().is_some() {
             bail!("you already have a base env; save or discard it first");
         }
@@ -612,7 +627,8 @@ impl BaseEnv {
             let mut s = self.state();
             (s.env, s.detail, s.status) = (EnvState::Creating, "Starting the VM…".into(), None);
         }
-        let record = BaseEnvRecord { key: key.clone(), from_template: from.clone(), ..Default::default() };
+        let record =
+            BaseEnvRecord { key: key.clone(), created_at_ms: now_ms(), from_template: from.clone(), ..Default::default() };
         if let Err(e) = self.update(|p| p.base_env = Some(record)) {
             self.note(|p| p.base_env = None);
             return Err(e);
@@ -742,8 +758,11 @@ impl BaseEnv {
     }
 
     async fn do_delete_template(&self) -> Result<()> {
+        // Read before the sweep: this runs beside sign-ins, so a save can finish during it, and
+        // the template it makes is not the one the user asked to delete.
+        let template = self.template_record();
         self.sweep_stale().await;
-        let Some(template) = self.template_record() else { return Ok(()) };
+        let Some(template) = template else { return Ok(()) };
         let deleted = self.inner.client.delete_template(&template.name).await;
         deleted.context("deleting your template")?;
         self.update(|p| p.template = p.template.take().filter(|t| t.name != template.name))
@@ -758,9 +777,17 @@ impl BaseEnv {
     }
 
     async fn do_resume(&self, cancel: &Cancel) -> Result<()> {
+        // With no record a failed lookup has to be tried again too: the VM may exist.
+        if self.record().is_none() {
+            self.state().needs_resume = true;
+        }
         let resumed = self.resume_inner(cancel).await;
         match &resumed {
-            Ok(()) => self.set(|s| s.needs_resume = false),
+            Ok(settled) => {
+                if *settled {
+                    self.set(|s| s.needs_resume = false);
+                }
+            }
             Err(e) if self.record().is_some() => {
                 let detail = format!("Couldn't check on your base env: {}", agent37::plain(e));
                 self.set(|s| {
@@ -773,16 +800,17 @@ impl BaseEnv {
             Err(_) => {}
         }
         self.sweep_stale().await;
-        resumed
+        resumed.map(drop)
     }
 
-    async fn resume_inner(&self, cancel: &Cancel) -> Result<()> {
+    /// False when it has to be asked again later.
+    async fn resume_inner(&self, cancel: &Cancel) -> Result<bool> {
         let found = self.find_instances().await.context("looking for your base env")?;
         // An interrupted save finishes whether or not the VM is still there.
         if let Some(name) = self.record().and_then(|r| r.saving)
             && self.resume_save(&name).await?
         {
-            return Ok(());
+            return Ok(true);
         }
         // Read after it: a save that didn't finish is cleared from the record.
         let record = self.record();
@@ -791,7 +819,15 @@ impl BaseEnv {
             None => true,
         });
         let Some(vm) = vm else {
-            return self.update(|p| p.base_env = None);
+            // A create still in flight when the app quit may not be listed yet.
+            let grace = u64::try_from(self.inner.options.create_grace.as_millis()).unwrap_or(u64::MAX);
+            if record.is_some_and(|r| r.instance_id.is_none() && now_ms().saturating_sub(r.created_at_ms) < grace) {
+                self.set(|s| s.needs_resume = true);
+                self.show(EnvState::Creating, "Checking your base env…");
+                return Ok(false);
+            }
+            self.update(|p| p.base_env = None)?;
+            return Ok(true);
         };
         let record = record.unwrap_or_else(|| BaseEnvRecord {
             key: vm.meta("key").unwrap_or_default().to_owned(),
@@ -801,12 +837,13 @@ impl BaseEnv {
         let id = vm.id.clone();
         self.update(|p| p.base_env = Some(BaseEnvRecord { instance_id: Some(id.clone()), ..record.clone() }))?;
         if record.saved {
-            return self.delete_saved_vm(&id).await;
+            self.delete_saved_vm(&id).await?;
+            return Ok(true);
         }
         if vm.status == agent37::Status::Failed {
             let why = vm.status_reason.as_ref().and_then(|r| r.message.clone()).unwrap_or_default();
             self.show(EnvState::Failed, format!("Agent37 couldn't run the base env. {why}").trim().to_owned());
-            return Ok(());
+            return Ok(true);
         }
         if vm.status == agent37::Status::Stopped {
             self.inner.client.start(&id).await.context("starting the base env")?;
@@ -818,11 +855,12 @@ impl BaseEnv {
         if !record.installed {
             // Its own failure says more than "couldn't check", and isn't retried by `refresh`.
             self.set(|s| s.needs_resume = false);
-            return self.set_up(&id, cancel).await;
+            self.set_up(&id, cancel).await?;
+            return Ok(true);
         }
         self.show(EnvState::Ready, "");
         self.refresh_status(&id).await;
-        Ok(())
+        Ok(true)
     }
 
     async fn do_refresh(&self) -> Result<()> {
@@ -874,6 +912,11 @@ impl BaseEnv {
         }
         Ok(())
     }
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
 }
 
 fn random(len: usize) -> String {

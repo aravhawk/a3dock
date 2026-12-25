@@ -1,7 +1,7 @@
 //! Saving the base env as the template: clean it, snapshot it under a new name, and only once
 //! that is ready delete the old template and the VM.
 
-use super::{random, BaseEnv, EnvState, TemplateRecord};
+use super::{now_ms, random, BaseEnv, EnvState, TemplateRecord};
 use crate::agent37::{self, bash, shell_quote, TemplateStatus};
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -106,7 +106,7 @@ impl BaseEnv {
             name: name.to_owned(),
             snapshot_id: template.revisions.iter().find_map(|r| r.snapshot_id.clone()).unwrap_or_default(),
             disk_gb: self.record().map_or(super::DISK_GB, |r| r.saving_disk_gb),
-            saved_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
+            saved_at_ms: now_ms(),
             size_bytes: template.snapshot_bytes(),
         };
         self.note(|p| {

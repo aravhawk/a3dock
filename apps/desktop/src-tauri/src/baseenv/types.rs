@@ -30,6 +30,8 @@ pub struct BaseEnvRecord {
     /// The create's idempotency key, also in the VM's metadata: finds a VM whose create answer
     /// was lost.
     pub key: String,
+    /// When the create was asked for.
+    pub created_at_ms: u64,
     /// The template it was made from, when editing.
     pub from_template: Option<String>,
     /// The tools are installed.
