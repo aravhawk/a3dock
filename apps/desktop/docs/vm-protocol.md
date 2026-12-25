@@ -152,7 +152,7 @@ published, pings go on) → (the laptop's `/sleep-ack` at the manifest's sequenc
 `drained` (pings stopped; the manifest still published). From `draining` or `drained`, anything
 that holds the machine up (an agent working, a person's event, a keep-awake, CPU, work due soon,
 `/activity`, any new orchestration event since the manifest) returns it to `active` and pings
-at once. A `drained` VM sleeps on its own 300–360 s later unless the laptop sleeps it first.
+at once. A `drained` VM sleeps on its own 300–420 s later (367 s and 411 s seen) unless the laptop sleeps it first.
 
 **Wake.** Memory survives a sleep: T3 and the watchdog keep their pids, and the VM clock is right
 after a wake (verified). A tick more than 30 s after the last one means the VM slept: a
@@ -232,7 +232,7 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
   edge (a poll, the proxy's 10 s WS pings) keeps the VM awake, and with the laptop closed
   nothing else would ever sleep it. Follow the VM with the control plane
   (`GET /v1/instances`, not edge traffic) instead. A drained VM the laptop doesn't sleep sleeps
-  by itself 300–360 s later. One still `running` ~400 s after `drainedAt` is held up by
+  by itself 300–420 s later. One still `running` ~450 s after `drainedAt` is held up by
   something: outside traffic, or the watchdog went `active` again (an automation, a phone through
   T3 Connect): look at the watchdog once, and resume polling if it is active.
 - **Never send anything through the edge to a sleeping VM** (watchdog, T3, exec, SSH) unless you

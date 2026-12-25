@@ -408,6 +408,26 @@ async fn a_drained_machine_sleeps_and_polling_stops() {
     run.abort();
 }
 
+/// Agent37's own sleep of a drained VM, its sleep call failing, came 411 s after the capture
+/// once: the capture still holds then; 9 minutes on, another drain could have come between.
+#[tokio::test]
+async fn the_capture_holds_through_agent37s_own_sleep() {
+    let h = harness("capture-window", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let mut drained = status("drained", false);
+    drained["manifest"] = json!({"sequence": 7, "threads": {}});
+    h.set_status(drained);
+    let run = tokio::spawn(h.machine.clone().run());
+    until("asleep", 10, || h.machine.power() == Power::Stopped).await;
+    run.abort();
+    let confirmed_ago = |secs: i64| {
+        let slept = h.machine.slept_at().unwrap().timestamp_millis();
+        h.machine.cache.lock().unwrap().capture.as_mut().unwrap().at = slept - secs * 1000;
+        h.machine.fresh_capture().is_some()
+    };
+    assert!(confirmed_ago(411));
+    assert!(!confirmed_ago(9 * 60));
+}
+
 /// This computer's clock runs 2 minutes fast: the capture (dated here) and the sleep (dated by
 /// Agent37) are compared on one clock, so the capture still holds.
 #[tokio::test]

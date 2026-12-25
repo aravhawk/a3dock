@@ -56,9 +56,9 @@ const DUE_WAKE_RETRY: Duration = Duration::from_secs(5 * 60);
 const LINK_CHECK: Duration = Duration::from_secs(10 * 60);
 /// A drained machine that this app could not put to sleep is tried again this often. Each try
 /// asks the watchdog first, through the edge, which restarts Agent37's idle timer: further apart
-/// than Agent37's own sleep of a drained VM (300-360 s after the last edge traffic), so the
-/// retries can't keep it up. That sleep is the fallback.
-const SLEEP_RETRY: Duration = Duration::from_secs(7 * 60);
+/// than Agent37's own sleep of a drained VM (300 s idle, then up to 2 minutes more: 367 s and
+/// 411 s seen), so the retries can't keep it up. That sleep is the fallback.
+const SLEEP_RETRY: Duration = Duration::from_secs(10 * 60);
 /// A run loop turn this much later than the last, by the wall clock: this computer slept.
 const RESUME_GAP: Duration = Duration::from_secs(60);
 /// The watchdog not answering this long: its last status is no longer shown.
@@ -72,7 +72,7 @@ const WATCHDOG_DEAD: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 3
 const UNWATCHED_POLL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 * 60 });
 /// Drained this long, the sleep call failed, and still up: Agent37's own sleep didn't come
 /// either. The user is told once.
-const OVERDUE_SLEEP: Duration = Duration::from_secs(8 * 60);
+const OVERDUE_SLEEP: Duration = Duration::from_secs(9 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]

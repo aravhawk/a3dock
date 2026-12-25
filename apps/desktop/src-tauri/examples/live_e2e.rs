@@ -9,6 +9,14 @@
 //! 80% so it grows 10 → 15 GB, then deletes it and checks nothing of this run is left. Deletes
 //! only what it made, even when a step fails. T3 Code's desktop app isn't needed: a stand-in
 //! `t3` says its version; pairing is simulated with the proxy's own pairing code.
+//!
+//!   T337_AGENT37_KEY=sk_live_... cargo run --example live_e2e -- --fixes
+//!
+//! Checks review fixes instead, on one small machine (`t337-dev-fix-*`): its keepalive port
+//! deleted on Agent37 is made again and the watchdog given the new URL (M3); then its sleep call
+//! fails (a local stand-in for Agent37's API refuses `POST .../sleep`, everything else goes
+//! through): nothing more goes through the edge, T3 Code's socket stays open on the proxy, and
+//! Agent37's own auto-sleep puts it to sleep (M1). About half a cent.
 
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -24,7 +32,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 const TAG: &str = "t337-dev";
-const PREFIX: &str = "t337-dev-p3-";
+const PREFIX: &str = "t337-dev-fix-";
 /// The T3 version the machine gets, as T3 Code's desktop app would say.
 const T3_VERSION: &str = "0.1.17";
 
@@ -49,12 +57,20 @@ fn main() -> Result<()> {
 async fn run_all() -> Result<()> {
     let key = std::env::var(KEY_ENV).context("set T337_AGENT37_KEY")?;
     let a37 = Client::new(&key)?;
+    let fixes = std::env::args().any(|a| a == "--fixes");
+    let idempotency = std::env::args().any(|a| a == "--idempotency");
     let before = a37.billing().await?.balance_usd;
     println!("balance before: ${before:.6}");
     let data = std::env::temp_dir().join(format!("t337-live-e2e-{}", random(6)));
     std::fs::create_dir_all(&data)?;
     let mut made: Option<String> = None;
-    let result = run(&a37, &data, &mut made).await;
+    let result = if idempotency {
+        check_idempotency(&a37, &mut made).await
+    } else if fixes {
+        run_fixes(&a37, &key, &data, &mut made).await
+    } else {
+        run(&a37, &data, &mut made).await
+    };
     if let Err(e) = &result {
         println!("FAILED: {e:#}");
     }
@@ -265,6 +281,223 @@ async fn steps(app: &Arc<App>, a37: &Client, made: &mut Option<String>) -> Resul
     step("delete: the reaper deleted it, Agent37 confirms", t);
     *made = None;
     Ok(())
+}
+
+/// `--idempotency`: the same create sent twice with one `Idempotency-Key` makes one VM, as t337
+/// relies on when it retries a create whose answer was lost.
+async fn check_idempotency(a37: &Client, made: &mut Option<String>) -> Result<()> {
+    let t = Instant::now();
+    let name = format!("{PREFIX}{}", random(6));
+    let key = format!("{PREFIX}key-{}", random(12));
+    let mut new = t337_lib::agent37::NewInstance::vm("agent37-ubuntu", t337_lib::agent37::Resources { cpu: 2, memory: 4, disk: 10 });
+    new.name = Some(name.clone());
+    new.metadata = Some(json!({"app": TAG, "machine": key}));
+    new.auto_sleep = true;
+    new.idle_timeout_seconds = Some(300);
+    let first = a37.create_instance(&new, &key).await?;
+    *made = Some(first.id.clone());
+    let second = a37.create_instance(&new, &key).await?;
+    let tagged: Vec<String> = a37.instances_of(TAG).await?.into_iter().filter(|i| i.meta("machine") == Some(key.as_str())).map(|i| i.id).collect();
+    println!("      first {}, second {}, tagged {tagged:?}", first.id, second.id);
+    if second.id != first.id {
+        let _ = a37.delete_instance(&second.id).await;
+    }
+    ensure!(second.id == first.id && tagged == [first.id.clone()], "a second VM for the same key");
+    step("the same create twice with one Idempotency-Key: one VM", t);
+    Ok(())
+}
+
+/// A stand-in for Agent37's control plane on loopback: passes every call through to the real
+/// one, but refuses `POST .../sleep` (a code-less 503, as a gateway sends) while `fail_sleep`,
+/// and `POST .../resize` as Agent37 does at the workspace's memory limit while `fail_resize`.
+struct Interposer {
+    api: String,
+    fail_sleep: Arc<std::sync::atomic::AtomicBool>,
+    refused: Arc<std::sync::atomic::AtomicU32>,
+    fail_resize: Arc<std::sync::atomic::AtomicBool>,
+    resizes_refused: Arc<std::sync::atomic::AtomicU32>,
+}
+
+async fn interpose() -> Result<Interposer> {
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::response::{IntoResponse, Response};
+    use std::sync::atomic::Ordering;
+    let fail_sleep = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refused = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let fail_resize = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let resizes_refused = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let upstream = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+    let (fail, count) = (fail_sleep.clone(), refused.clone());
+    let (fail_r, count_r) = (fail_resize.clone(), resizes_refused.clone());
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let (upstream, fail, count, fail_r, count_r) = (upstream.clone(), fail.clone(), count.clone(), fail_r.clone(), count_r.clone());
+        async move {
+            let (parts, body) = req.into_parts();
+            let target = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_owned();
+            if parts.method == reqwest::Method::POST && target.ends_with("/sleep") && fail.load(Ordering::SeqCst) {
+                count.fetch_add(1, Ordering::SeqCst);
+                return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "upstream unavailable").into_response();
+            }
+            if parts.method == reqwest::Method::POST && target.ends_with("/resize") && fail_r.load(Ordering::SeqCst) {
+                count_r.fetch_add(1, Ordering::SeqCst);
+                let body = json!({"error": {"code": "instance_limit_reached", "message": "The workspace is at its memory limit."}});
+                return (axum::http::StatusCode::CONFLICT, axum::Json(body)).into_response();
+            }
+            let Ok(body) = axum::body::to_bytes(body, 64 << 20).await else { return axum::http::StatusCode::BAD_REQUEST.into_response() };
+            let mut rb = upstream.request(parts.method.clone(), format!("https://api.agent37.com{target}")).body(body);
+            for (k, v) in &parts.headers {
+                if !matches!(k.as_str(), "host" | "content-length" | "connection") {
+                    rb = rb.header(k, v);
+                }
+            }
+            let res = match rb.send().await {
+                Ok(r) => r,
+                Err(_) => return axum::http::StatusCode::BAD_GATEWAY.into_response(),
+            };
+            let mut out = Response::builder().status(res.status());
+            for (k, v) in res.headers() {
+                if matches!(k.as_str(), "content-type" | "date" | "retry-after") {
+                    out = out.header(k, v);
+                }
+            }
+            let bytes = res.bytes().await.unwrap_or_default();
+            out.body(Body::from(bytes)).unwrap_or_else(|_| axum::http::StatusCode::BAD_GATEWAY.into_response())
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let api = format!("http://127.0.0.1:{}/v1", listener.local_addr()?.port());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok(Interposer { api, fail_sleep, refused, fail_resize, resizes_refused })
+}
+
+/// The review fixes' live checks: M3 (keepalive repair), then M1 (a failing sleep call).
+async fn run_fixes(a37: &Client, key: &str, data: &std::path::Path, made: &mut Option<String>) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let interposer = interpose().await?;
+    let endpoints = t337_lib::agent37::Endpoints { api: interposer.api.clone(), ..Default::default() };
+    let app_a37 = Client::with_endpoints(key, endpoints)?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = App::new(app_a37, stand_in_t3(data)?, data.to_owned(), tx, TAG)?;
+    let saver = app.clone();
+    let notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = notices.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Event::Persist => saver.save(),
+                Event::Notify { title, body } => {
+                    println!("      notification: {title}: {body}");
+                    seen.lock().unwrap().push(title);
+                }
+                Event::Changed => {}
+            }
+        }
+    });
+    let result = async {
+        let name = format!("{PREFIX}{}", random(6));
+        let t = Instant::now();
+        let m = app.create_machine(&name, "small", false, Vec::new()).await?;
+        let id = m.id();
+        *made = Some(id.clone());
+        a37.patch_instance(&id, &t337_lib::agent37::InstancePatch { name: Some(name.clone()), ..Default::default() }).await?;
+        step(&format!("create {id}"), t);
+
+        // M3: the keepalive port deleted on Agent37 while the machine must stay up.
+        let t = Instant::now();
+        m.keep_awake(Some(20)).await?;
+        let old_url = m.record().keepalive_url;
+        a37.delete_public_port(&id, 3775).await?;
+        println!("      keepalive port deleted; the watchdog's pings fail from the next one");
+        wait_for("the keepalive repaired", Duration::from_secs(420), async || {
+            let ports = a37.public_ports(&id).await.unwrap_or_default();
+            let url = ports.iter().find(|p| p.port == 3775).map(|p| p.url.clone());
+            url.is_some_and(|u| u == m.record().keepalive_url)
+                && m.watchdog_status().is_some_and(|w| w.keepalive.failures == 0)
+        })
+        .await?;
+        let new_url = m.record().keepalive_url;
+        println!("      URL {} (was {}): the watchdog pings it again", if new_url == old_url { "unchanged" } else { "new" }, if new_url == old_url { "the same" } else { "another" });
+        step("M3: keepalive port made again, watchdog pings OK", t);
+
+        // M4: Agent37 refuses the resize (the stand-in answers 409 instance_limit_reached).
+        let t = Instant::now();
+        interposer.fail_resize.store(true, Ordering::SeqCst);
+        let starting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = tokio::spawn({
+            let (mut power, starting) = (m.subscribe_power(), starting.clone());
+            async move {
+                while power.changed().await.is_ok() {
+                    if *power.borrow_and_update() == Power::Starting {
+                        starting.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+        m.resize("large").await?;
+        wait_for("the resize refused", Duration::from_secs(180), async || interposer.resizes_refused.load(Ordering::SeqCst) > 0).await?;
+        // Idle with T3 Code's poll every 5 s: before the fix each poll asked again.
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        let asked = interposer.resizes_refused.load(Ordering::SeqCst);
+        let told = notices.lock().unwrap().iter().filter(|n| n.contains("could not be resized")).count();
+        watcher.abort();
+        println!("      resize asked {asked} time(s) in 45 s, told {told} time(s), shown waking: {}", starting.load(Ordering::SeqCst));
+        ensure!(asked == 1 && told == 1 && !starting.load(Ordering::SeqCst), "the refused resize was retried or shown");
+        interposer.fail_resize.store(false, Ordering::SeqCst);
+        m.resize("small").await?;
+        step("M4: refused resize asked once, told once, never shown waking", t);
+        m.keep_awake(Some(0)).await?;
+
+        // M1: the sleep call fails.
+        let t = Instant::now();
+        let port = m.record().local_port;
+        let code = m.auth.new_pairing_code();
+        let http = reqwest::Client::new();
+        let paired: Value = http
+            .post(format!("http://localhost:{port}/oauth/token"))
+            .form(&[("subject_token", code.as_str())])
+            .send()
+            .await?
+            .json()
+            .await?;
+        let token = paired["access_token"].as_str().context("no access token")?.to_owned();
+        let mut ws = open_socket(port, &token).await?;
+        let config = rpc(&mut ws, "1", "server.getConfig").await?;
+        ensure!(config["exit"]["_tag"] == "Success", "getConfig {config}");
+        interposer.fail_sleep.store(true, Ordering::SeqCst);
+        m.sleep_now().await?;
+        wait_for("the sleep call refused", Duration::from_secs(180), async || interposer.refused.load(Ordering::SeqCst) > 0).await?;
+        wait_for("up again, drained", Duration::from_secs(120), async || m.power() == Power::Running && m.is_quiet()).await?;
+        let drained_at = Instant::now();
+        println!("      sleep call refused {} times; the machine is up and drained", interposer.refused.load(Ordering::SeqCst));
+        step("M1: drain, sleep call refused", t);
+        let t = Instant::now();
+        wait_for("Agent37's own sleep", Duration::from_secs(540), async || {
+            a37.instance(&id).await.ok().flatten().is_some_and(|i| i.status == t337_lib::agent37::Status::Sleeping)
+        })
+        .await?;
+        println!("      Agent37 put it to sleep {:.0} s after the failed call", drained_at.elapsed().as_secs_f64());
+        wait_for("the app sees it asleep", Duration::from_secs(60), async || m.power() == Power::Stopped).await?;
+        ensure!(m.fresh_capture().is_some(), "the capture should stand in for the machine Agent37 put to sleep");
+        ws.send(Message::text(json!({"_tag": "Ping"}).to_string())).await?;
+        let pong = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.context("no pong")?.context("socket closed")??;
+        ensure!(pong.to_text().unwrap_or_default().contains("Pong"), "the socket answered {pong:?}");
+        println!("      T3 Code's socket stayed open; sleep calls refused in all: {}", interposer.refused.load(Ordering::SeqCst));
+        ensure!(!notices.lock().unwrap().iter().any(|n| n.contains("won't go to sleep")), "told it won't sleep");
+        step("M1: Agent37's auto-sleep took it, socket parked", t);
+        interposer.fail_sleep.store(false, Ordering::SeqCst);
+        drop(ws);
+
+        let t = Instant::now();
+        app.delete_machine(&m, true).await?;
+        wait_for("the VM deleted", Duration::from_secs(120), async || matches!(a37.instance(&id).await, Ok(None))).await?;
+        step("delete: confirmed", t);
+        *made = None;
+        anyhow::Ok(())
+    }
+    .await;
+    app.shutdown();
+    result
 }
 
 async fn open_socket(port: u16, token: &str) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
