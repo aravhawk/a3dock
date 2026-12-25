@@ -116,13 +116,9 @@ async fn reaper_deletes_until_agent37_confirms() {
     assert_eq!(Store::new(&l.dir).load().unwrap().doomed, [instance(&stuck)], "saved for the next launch");
 }
 
-/// A machine missing from the list is gone only once Agent37 says so of it.
-#[tokio::test]
-async fn a_machine_is_missing_only_on_agent37s_word() {
-    let fake = FakeAgent37::start().await;
-    let listed = vm(&fake, json!({"app": "t337-test"}));
-    let untagged = vm(&fake, json!({"app": "someone-else"}));
-    let record = |id: &str, port: u16| crate::store::Machine {
+/// A machine's saved record, on local `port`.
+fn record(id: &str, port: u16) -> crate::store::Machine {
+    crate::store::Machine {
         id: id.into(),
         name: format!("m{port}"),
         size: "small".into(),
@@ -140,8 +136,75 @@ async fn a_machine_is_missing_only_on_agent37s_word() {
         connect: false,
         from_template: false,
         github: None,
-    };
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    }
+}
+
+fn free() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn notifications(l: &mut Launched) -> Vec<String> {
+    let mut titles = Vec::new();
+    while let Ok(ev) = l._events.try_recv() {
+        if let Event::Notify { title, .. } = ev {
+            titles.push(title);
+        }
+    }
+    titles
+}
+
+/// A VM with this app's tag that it doesn't track (a lost create, another computer's t337) is
+/// listed, at launch and on later polls, and the user told once; never deleted. Machines, what
+/// the reaper deletes, creates under way and the base env don't count.
+#[tokio::test]
+async fn untracked_instances_are_reported_never_deleted() {
+    let fake = FakeAgent37::start().await;
+    let mine = vm(&fake, json!({"app": "t337-test"}));
+    let doomed = vm(&fake, json!({"app": "t337-test"}));
+    let _base = vm(&fake, json!({"app": "t337-test", "role": "baseenv"}));
+    let _others = vm(&fake, json!({"app": "someone-else"}));
+    let lost = vm(&fake, json!({"app": "t337-test", "machine": "tag-lost"}));
+    // The reaper leaves this one alone: its delete is refused.
+    fake.fail(Method::DELETE, &format!("/instances/{doomed}"), 500, json!({"error": {"code": "internal_error", "message": "down"}}), 1000);
+    let state = State { machines: vec![record(&mine, free())], doomed: vec![instance(&doomed)], ..State::default() };
+    let mut l = launch("untracked", fake, Some(state)).await;
+    l.app.creating.lock().unwrap().push(Creating {
+        name: "new".into(),
+        step: String::new(),
+        port: free(),
+        tag: "tag-creating".into(),
+        instance: None,
+    });
+    // Made by that create, its answer not back yet.
+    vm(&l.fake, json!({"app": "t337-test", "machine": "tag-creating"}));
+    l.app.poll_power().await.unwrap();
+    let ids = |l: &Launched| l.app.untracked().iter().map(|u| u.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&l), [lost.clone()]);
+    assert_eq!(notifications(&mut l), ["A VM t337 isn't tracking"]);
+    l.app.poll_power().await.unwrap();
+    assert!(notifications(&mut l).is_empty(), "told once");
+    assert!(l.fake.instance(&lost).is_some(), "never deleted");
+    // Deleted meanwhile in the dashboard: no longer listed.
+    l.app.a37().delete_instance(&lost).await.unwrap();
+    l.app.poll_power().await.unwrap();
+    assert!(ids(&l).is_empty());
+}
+
+/// With no machine at all, the poll still lists the workspace: a lost create is found.
+#[tokio::test]
+async fn untracked_instances_are_found_with_no_machines() {
+    let fake = FakeAgent37::start().await;
+    let lost = vm(&fake, json!({"app": "t337-test", "machine": "tag-lost"}));
+    let l = launch("untracked-none", fake, None).await;
+    until("found by the launch's poll", || l.app.untracked().iter().any(|u| u.id == lost)).await;
+}
+
+/// A machine missing from the list is gone only once Agent37 says so of it.
+#[tokio::test]
+async fn a_machine_is_missing_only_on_agent37s_word() {
+    let fake = FakeAgent37::start().await;
+    let listed = vm(&fake, json!({"app": "t337-test"}));
+    let untagged = vm(&fake, json!({"app": "someone-else"}));
     let machines = vec![record(&listed, free()), record(&untagged, free()), record("deleted000", free())];
     let l = launch("poll", fake, Some(State { machines, ..State::default() })).await;
     l.app.poll_power().await.unwrap();

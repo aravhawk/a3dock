@@ -45,6 +45,8 @@ struct Failure {
     status: u16,
     body: Value,
     times: u32,
+    /// The call is carried out first, and only its answer lost on the way.
+    after: bool,
 }
 
 struct Fake {
@@ -233,7 +235,17 @@ impl FakeAgent37 {
     /// `status` and `body`, before anything else (auth included).
     pub fn fail(&self, method: Method, path_contains: &str, status: u16, body: Value, times: u32) {
         self.with(|s| {
-            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status, body, times });
+            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status, body, times, after: false });
+        });
+    }
+
+    /// Carries out the next `times` calls of `method` whose path contains `path_contains`, then
+    /// loses their answers: the caller gets the edge's 504 instead, as when a gateway timed out.
+    pub fn lose_answers(&self, method: Method, path_contains: &str, times: u32) {
+        // As a gateway sends it: no error code of Agent37's own.
+        let body = json!({"message": "fake: the answer was lost"});
+        self.with(|s| {
+            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status: 504, body, times, after: true });
         });
     }
 
@@ -302,6 +314,7 @@ fn router(state: Shared) -> Router {
 async fn gate(State(state): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     let exec_plane = path.starts_with("/exec/");
+    let mut lost = None;
     {
         let mut s = state.lock().unwrap();
         s.calls.push(format!("{} {path}", req.method()));
@@ -309,9 +322,21 @@ async fn gate(State(state): State<Shared>, req: Request, next: Next) -> Response
         if let Some(f) = s.failures.iter_mut().find(|f| f.times > 0 && f.method == method && path.contains(&f.path_contains)) {
             f.times -= 1;
             let status = StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            return (status, Json(f.body.clone())).into_response();
+            if !f.after {
+                return (status, Json(f.body.clone())).into_response();
+            }
+            lost = Some((status, f.body.clone()));
         }
     }
+    if let Some((status, body)) = lost {
+        let _ = Box::pin(gate_checked(exec_plane, req, next)).await;
+        return (status, Json(body)).into_response();
+    }
+    gate_checked(exec_plane, req, next).await
+}
+
+/// The key check of each plane, then the call.
+async fn gate_checked(exec_plane: bool, req: Request, next: Next) -> Response {
     let headers = req.headers();
     if exec_plane {
         if headers.get("x-agent37-key").and_then(|v| v.to_str().ok()) != Some(FAKE_KEY) {

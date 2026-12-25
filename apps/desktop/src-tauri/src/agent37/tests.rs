@@ -16,6 +16,23 @@ fn new_vm(name: &str) -> NewInstance {
     new
 }
 
+/// A create whose answer is lost (a gateway timeout) is sent again with the same
+/// `Idempotency-Key`, and Agent37 answers with the instance the first one made: one VM, not two.
+#[tokio::test]
+async fn a_create_whose_answer_was_lost_makes_one_instance() {
+    let fake = FakeAgent37::start().await;
+    let a37 = fake.client();
+    fake.lose_answers(Method::POST, "/v1/instances", 1);
+    let made = a37.create_instance(&new_vm("a"), "key-lost").await.unwrap();
+    let creates = fake.calls().iter().filter(|c| *c == "POST /v1/instances").count();
+    assert_eq!(creates, 2, "sent again after the lost answer");
+    assert_eq!(fake.instances().iter().map(|i| i.id.clone()).collect::<Vec<_>>(), [made.id.clone()]);
+    // Another key is another instance.
+    let other = a37.create_instance(&new_vm("b"), "key-other").await.unwrap();
+    assert_ne!(other.id, made.id);
+    assert_eq!(fake.instances().len(), 2);
+}
+
 #[tokio::test]
 async fn instances_go_through_their_lifecycle() {
     let fake = FakeAgent37::start().await;

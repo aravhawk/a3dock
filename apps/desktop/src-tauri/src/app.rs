@@ -11,7 +11,7 @@ use crate::store::{Doomed, Settings, Spend, State, Store, TemplateRecord};
 use crate::t3desktop::T3Desktop;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -207,6 +207,20 @@ impl Creating {
     }
 }
 
+/// An instance with this app's tag that it doesn't track: not a machine, not being made or
+/// deleted, not the base env. A create whose answer was lost and whose key Agent37 didn't honour,
+/// a create that finished after the reaper gave up looking, or another computer's t337 on the
+/// same workspace. It bills its disk until someone deletes it; t337 never does on its own.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Untracked {
+    pub id: String,
+    pub name: Option<String>,
+    pub status: String,
+    /// Unix seconds.
+    pub created: i64,
+}
+
 /// What the reaper knows this launch of one it deletes.
 struct Reaping {
     since: Instant,
@@ -241,6 +255,9 @@ pub struct App {
     terminals: RwLock<HashMap<String, String>>,
     /// Wakes the reaper for something just given up.
     reaper: Notify,
+    /// This app's instances it doesn't track, as last listed, and those the user was told of.
+    untracked: Mutex<Vec<Untracked>>,
+    untracked_told: Mutex<HashSet<String>>,
     /// The background loops: stopped when the key is forgotten.
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -287,6 +304,8 @@ impl App {
             template: Mutex::new(state.template),
             terminals: RwLock::new(HashMap::new()),
             reaper: Notify::new(),
+            untracked: Mutex::new(Vec::new()),
+            untracked_told: Mutex::new(HashSet::new()),
             tasks: Mutex::new(Vec::new()),
         });
         for record in state.machines {
@@ -343,11 +362,10 @@ impl App {
     async fn poll_power(&self) -> Result<()> {
         // Missing is final: nothing left to ask about it.
         let machines: Vec<_> = self.machines().into_iter().filter(|m| m.power() != Power::Missing).collect();
-        if machines.is_empty() {
-            return Ok(());
-        }
         let a37 = &self.shared.a37;
+        // Listed with no machines too: it also finds what this app doesn't track.
         let listed = a37.instances_of(&self.shared.app_tag).await?;
+        self.note_untracked(&listed);
         for m in machines {
             match listed.iter().find(|i| i.id == m.id()) {
                 Some(instance) => {
@@ -363,6 +381,76 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// This app's instances it doesn't track, as last listed.
+    pub fn untracked(&self) -> Vec<Untracked> {
+        self.untracked.lock().unwrap().clone()
+    }
+
+    /// Finds what carries this app's tag on Agent37 but is none of its own: not a machine, not
+    /// being made (by its instance or its create's tag), not on the reaper's list, not the base
+    /// env. Logged and kept for `untracked`; the user is told once of each. Never deleted here:
+    /// it may be another computer's.
+    fn note_untracked(&self, listed: &[agent37::Instance]) {
+        // Read in the order an instance moves between them (see `save`), each after the list:
+        // one that moved meanwhile is in a later one.
+        let (creating_ids, creating_tags): (HashSet<String>, HashSet<String>) = {
+            let creating = self.creating.lock().unwrap();
+            (creating.iter().filter_map(|c| c.instance.clone()).collect(), creating.iter().map(|c| c.tag.clone()).collect())
+        };
+        let machines: HashSet<String> = self.machines().iter().map(|m| m.id()).collect();
+        let (doomed_ids, doomed_tags): (HashSet<String>, HashSet<String>) = {
+            let doomed = self.doomed.lock().unwrap();
+            (doomed.iter().filter_map(|d| d.instance.clone()).collect(), doomed.iter().filter_map(|d| d.tag.clone()).collect())
+        };
+        let terminals = self.terminals.read().unwrap();
+        let untracked: Vec<Untracked> = listed
+            .iter()
+            .filter(|i| {
+                let tag = i.meta("machine").unwrap_or_default();
+                !machines.contains(&i.id)
+                    && !creating_ids.contains(&i.id)
+                    && !doomed_ids.contains(&i.id)
+                    && !creating_tags.contains(tag)
+                    && !doomed_tags.contains(tag)
+                    && !terminals.contains_key(&i.id)
+                    && i.meta("role") != Some("baseenv")
+                    && !matches!(i.status, agent37::Status::Deleting | agent37::Status::Deleted)
+            })
+            .map(|i| Untracked {
+                id: i.id.clone(),
+                name: i.name.clone(),
+                status: i.status.to_string(),
+                created: i.created,
+            })
+            .collect();
+        drop(terminals);
+        let new: Vec<Untracked> = {
+            let mut told = self.untracked_told.lock().unwrap();
+            untracked.iter().filter(|u| told.insert(u.id.clone())).cloned().collect()
+        };
+        for u in &new {
+            let name = u.name.as_deref().unwrap_or(&u.id);
+            tracing::warn!("{name} ({}, {}) carries t337's tag on Agent37 but isn't tracked here", u.id, u.status);
+            self.shared.notify(
+                "A VM t337 isn't tracking",
+                format!(
+                    "{name} ({}) carries t337's tag on Agent37 but isn't one of your machines here. It bills for its disk \
+                     until it is deleted. If no other computer's t337 uses it, delete it in Agent37's dashboard.",
+                    u.id
+                ),
+            );
+        }
+        let changed = {
+            let mut kept = self.untracked.lock().unwrap();
+            let changed = *kept != untracked;
+            *kept = untracked;
+            changed
+        };
+        if changed {
+            self.shared.changed();
+        }
     }
 
     /// Looks costs up on a timer and whenever a machine starts or stops.
