@@ -1,11 +1,12 @@
 {
-  "name": "t3boat",
+  "name": "t337",
   "private": true,
-  "workspaces": ["apps/*"],
+  "workspaces": [
+    "apps/*"
+  ],
   "scripts": {
-    "dev": "bun --filter @t3boat/web dev",
-    "dev:desktop": "bun --filter @t3boat/desktop tauri dev",
-    "build": "bun --filter '*' build",
-    "build:desktop": "bun --filter @t3boat/desktop tauri build"
+    "dev": "bun --filter @t337/desktop tauri dev",
+    "build": "bun --filter @t337/desktop build",
+    "build:desktop": "bun --filter @t337/desktop tauri build"
   }
 }

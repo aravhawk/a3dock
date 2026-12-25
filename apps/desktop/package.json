@@ -1,5 +1,5 @@
 {
-  "name": "@t3boat/desktop",
+  "name": "@t337/desktop",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -24,15 +24,5 @@
     "@vitejs/plugin-react": "^6.0.2",
     "typescript": "~6.0.3",
     "vite": "^8.0.16"
-  },
-  "exports": {
-    "./ui": "./src/main.tsx",
-    "./brand.css": "./src/brand.css",
-    "./types": "./src/types.ts",
-    "./machine": "./src/machine.ts",
-    "./mock": "./src/mock.ts",
-    "./pixel/*": "./src/pixel/*.ts",
-    "./components/*": "./src/components/*.tsx",
-    "./icon.png": "./src-tauri/icons/128x128@2x.png"
   }
 }

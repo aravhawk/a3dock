@@ -41,7 +41,7 @@ struct Ui {
     sent: Mutex<Option<UiState>>,
 }
 
-/// Whether each coding agent CLI has t3boat's MCP server; `None`: that CLI is not installed.
+/// Whether each coding agent CLI has t337's MCP server; `None`: that CLI is not installed.
 #[derive(Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct McpStatus {
@@ -95,7 +95,7 @@ struct UiState {
 
 impl Ui {
     fn app(&self) -> Result<Arc<App>, String> {
-        self.app.lock().unwrap().clone().ok_or_else(|| "t3boat is not set up yet".to_owned())
+        self.app.lock().unwrap().clone().ok_or_else(|| "t337 is not set up yet".to_owned())
     }
 
     fn state(&self) -> UiState {
@@ -145,9 +145,9 @@ fn update_tray(handle: &AppHandle, state: &UiState) {
         .filter(|m| matches!(m.state, MachineState::Idle | MachineState::Working | MachineState::Waking))
         .count();
     let tip = match (working, awake) {
-        (0, 0) => "t3boat · all machines asleep".to_owned(),
-        (0, n) => format!("t3boat · {n} awake"),
-        (w, _) => format!("t3boat · {w} working"),
+        (0, 0) => "t337 · all machines asleep".to_owned(),
+        (0, n) => format!("t337 · {n} awake"),
+        (w, _) => format!("t337 · {w} working"),
     };
     let _ = tray.set_tooltip(Some(tip));
 }
@@ -178,7 +178,7 @@ async fn init(handle: AppHandle) {
                 let mcp_handle = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = mcp::serve(app).await {
-                        notify(&mcp_handle, "t3boat", &format!("Coding agents cannot reach t3boat: {e:#}"));
+                        notify(&mcp_handle, "t337", &format!("Coding agents cannot reach t337: {e:#}"));
                     }
                 });
                 tauri::async_runtime::spawn({
@@ -186,7 +186,7 @@ async fn init(handle: AppHandle) {
                     async move { refresh_mcp(&handle).await }
                 });
             }
-            Err(e) => notify(&handle, "t3boat could not start", &format!("{e:#}")),
+            Err(e) => notify(&handle, "t337 could not start", &format!("{e:#}")),
         }
     }
     emit_state(&handle);
@@ -266,7 +266,7 @@ fn place_under_tray(handle: &AppHandle, panel: &tauri::WebviewWindow, anchor: Op
     let anchor = anchor.or_else(|| {
         let cursor = handle.cursor_position().ok()?;
         // Linux trays don't say where their icon is; there the panel opens from the tray
-        // menu, so the cursor that just picked "Open t3boat" stands in for the icon.
+        // menu, so the cursor that just picked "Open t337" stands in for the icon.
         let icon = handle.tray_by_id("main")?.rect().ok().flatten().unwrap_or(tauri::Rect {
             position: cursor.into(),
             size: tauri::PhysicalSize::new(0, 0).into(),
@@ -278,11 +278,11 @@ fn place_under_tray(handle: &AppHandle, panel: &tauri::WebviewWindow, anchor: Op
     }
 }
 
-/// Follows whether a tray can show t3boat's icon. Linux desktops may have none (GNOME without
+/// Follows whether a tray can show t337's icon. Linux desktops may have none (GNOME without
 /// the AppIndicator extension): there the panel becomes an ordinary window, shown at once and
-/// reopened by launching t3boat again. Trays find icons through the StatusNotifierWatcher on
+/// reopened by launching t337 again. Trays find icons through the StatusNotifierWatcher on
 /// the session bus, so its owner coming and going switches modes, also when the tray starts
-/// after t3boat at login.
+/// after t337 at login.
 #[cfg(target_os = "linux")]
 fn follow_tray_host(handle: &AppHandle) {
     use gtk::gio;
@@ -588,7 +588,7 @@ async fn install_boat() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lets a coding agent CLI control t3boat (registers the MCP server in its user config).
+/// Lets a coding agent CLI control t337 (registers the MCP server in its user config).
 #[tauri::command]
 async fn add_mcp(handle: AppHandle, client: mcp::Client) -> Res {
     let result = mcp::register(client).await.map_err(err);
@@ -606,7 +606,7 @@ pub fn run() {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
     tauri::Builder::default()
-        // Launching t3boat again, from an app launcher say, shows it.
+        // Launching t337 again, from an app launcher say, shows it.
         .plugin(tauri_plugin_single_instance::init(|handle, _, _| open_panel(handle, None)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_notification::init())
@@ -637,13 +637,13 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let open = MenuItem::with_id(app, "open", "Open t3boat", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit t3boat", true, None::<&str>)?;
+            let open = MenuItem::with_id(app, "open", "Open t337", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit t337", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
             TrayIconBuilder::with_id("main")
                 .icon(tauri::image::Image::from_bytes(TRAY_ICON)?)
                 .icon_as_template(true)
-                .tooltip("t3boat")
+                .tooltip("t337")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -669,7 +669,7 @@ pub fn run() {
                 let hide = panel.clone();
                 let handle = app.handle().clone();
                 // For screen recordings: keep the card up while clicking around other apps.
-                let keep_open = std::env::var_os("T3BOAT_KEEP_PANEL_OPEN").is_some();
+                let keep_open = std::env::var_os("T337_KEEP_PANEL_OPEN").is_some();
                 panel.on_window_event(move |e| match e {
                     WindowEvent::Focused(false) if !keep_open && !windowed(&handle) => {
                         let _ = hide.hide();
@@ -688,7 +688,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building t3boat")
+        .expect("error while building t337")
         .run(|_, event| {
             // A tray app keeps running with its window closed.
             if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event {

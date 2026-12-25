@@ -1,13 +1,13 @@
 [package]
-name = "t3boat"
+name = "t337"
 version = "0.1.0"
-description = "Auto-sleeping T3 Code remote machines on your Boat subscription"
+description = "Auto-sleeping T3 Code remote machines on Agent37"
 license = "MIT"
 edition = "2024"
-default-run = "t3boat"
+default-run = "t337"
 
 [lib]
-name = "t3boat_lib"
+name = "t337_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
