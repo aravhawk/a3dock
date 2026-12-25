@@ -58,6 +58,9 @@ const SLEEP_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const EXEC_TIMEOUT: Duration = Duration::from_secs(900 + 240);
 /// Tries per call, the first included.
 const ATTEMPTS: u32 = 4;
+/// A start or sleep, retries included, gives up after this: callers hold a machine's wake lock
+/// meanwhile, so every request to it waits too.
+const LIFECYCLE_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 * 60 });
 
 /// Agent37's two API hosts, with the workspace key. Cheap to clone; one per key.
 #[derive(Clone)]
@@ -94,6 +97,8 @@ pub(crate) struct Call {
     /// exec with a `name`, create with an `Idempotency-Key`).
     idempotent: bool,
     idempotency_key: Option<String>,
+    /// For all its tries together.
+    deadline: Option<Duration>,
 }
 
 impl Call {
@@ -107,6 +112,7 @@ impl Call {
             timeout: API_TIMEOUT,
             idempotent,
             idempotency_key: None,
+            deadline: None,
         }
     }
 
@@ -168,6 +174,15 @@ impl Client {
     /// Sends `call`, retrying what Agent37 refused as transient, and lost answers when the call
     /// may run twice. Fails with `Agent37Error` on any other status. Cancellation-safe.
     pub(crate) async fn send(&self, call: &Call) -> Result<(StatusCode, bytes::Bytes)> {
+        match call.deadline {
+            Some(limit) => tokio::time::timeout(limit, self.send_tries(call))
+                .await
+                .map_err(|_| anyhow::anyhow!("Agent37 didn't answer {} within {} s", call.op(), limit.as_secs()))?,
+            None => self.send_tries(call).await,
+        }
+    }
+
+    async fn send_tries(&self, call: &Call) -> Result<(StatusCode, bytes::Bytes)> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -294,7 +309,8 @@ impl Client {
     }
 
     async fn lifecycle(&self, id: &str, action: &str, timeout: Duration) -> Result<Ack> {
-        let call = Call::new(Method::POST, format!("/instances/{}/{action}", seg(id))).timeout(timeout).idempotent();
+        let mut call = Call::new(Method::POST, format!("/instances/{}/{action}", seg(id))).timeout(timeout).idempotent();
+        call.deadline = Some(LIFECYCLE_DEADLINE);
         self.json(call).await
     }
 

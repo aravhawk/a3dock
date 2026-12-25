@@ -71,6 +71,20 @@ async fn the_key_never_follows_a_redirect() {
     assert!(seen.lock().unwrap().is_empty(), "the key went to {:?}", seen.lock().unwrap());
 }
 
+/// A control plane that takes connections and never answers: a start, retried as it is
+/// idempotent, still gives up at its overall deadline rather than after every try's timeout.
+#[tokio::test]
+async fn a_hung_start_gives_up_at_its_deadline() {
+    let fake = FakeAgent37::start().await;
+    let a37 = fake.client();
+    let a = a37.create_instance(&new_vm("a"), "key-hung").await.unwrap();
+    fake.stall(Method::POST, "/start", 100);
+    let started = std::time::Instant::now();
+    let e = a37.start(&a.id).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(e.to_string().contains("didn't answer"), "{e}");
+}
+
 #[tokio::test]
 async fn instances_go_through_their_lifecycle() {
     let fake = FakeAgent37::start().await;

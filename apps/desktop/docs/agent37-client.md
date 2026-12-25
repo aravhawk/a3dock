@@ -65,6 +65,10 @@ server's `Retry-After` (capped at 30 s). What gets retried:
 - Never: a plain `exec` whose answer was lost, because it may have run. Use `exec_named` (a repeat
   returns the first run's result) when a command must be retried.
 
+Lifecycle actions (`start`, `sleep`, ...) give up after 5 minutes over all their tries: a caller
+holds the machine's wake lock meanwhile. The client follows no redirects: reqwest would carry
+`X-Agent37-Key` along to another host.
+
 All calls are cancellation-safe: dropping one mid-flight changes nothing on this side.
 
 ### API by area

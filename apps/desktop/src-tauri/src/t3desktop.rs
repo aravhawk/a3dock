@@ -12,6 +12,8 @@ use std::time::Duration;
 use crate::process::command;
 
 const BUNDLE_ID: &str = "com.t3tools.t3code";
+/// The CLI answers in about a second; a hung one must not hold up every wake behind it.
+const CLI_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 /// An environment linked into the desktop app's T3 server.
 #[derive(serde::Deserialize)]
@@ -66,13 +68,20 @@ impl T3Desktop {
         self
     }
 
+    /// Runs the CLI with `args`, killed after `CLI_TIMEOUT`.
+    async fn run_cli(&self, args: &[&str]) -> Result<std::process::Output> {
+        let what = format!("t3 {}", args.first().copied().unwrap_or_default());
+        let mut cmd = command(&self.cli);
+        cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        tokio::time::timeout(CLI_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| anyhow!("{what} didn't answer within {}s", CLI_TIMEOUT.as_secs()))?
+            .with_context(|| format!("running {what}"))
+    }
+
     /// e.g. `0.1.10-nightly.20261114.4669`.
     pub async fn version(&self) -> Result<String> {
-        let out = command(&self.cli)
-            .arg("--version")
-            .output()
-            .await
-            .context("running t3 --version")?;
+        let out = self.run_cli(&["--version"]).await?;
         if !out.status.success() {
             bail!("t3 --version failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -86,12 +95,7 @@ impl T3Desktop {
     /// Runs the CLI's `environment` command: links live in the desktop app's database, which the
     /// CLI opens itself, so this works whether or not the app runs.
     async fn environment(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let out = command(&self.cli)
-            .arg("environment")
-            .args(args)
-            .output()
-            .await
-            .context("running t3 environment")?;
+        let out = self.run_cli(&[&["environment"], args].concat()).await?;
         if !out.status.success() {
             bail!("t3 environment {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -260,6 +264,24 @@ fn local_origin() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hung CLI (`t3 --version` stuck) fails after `CLI_TIMEOUT` instead of holding up every
+    /// wake behind it, and is killed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_cli_times_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("t337-hung-t3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("t3");
+        std::fs::write(&cli, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let e = T3Desktop::at(cli).version().await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(e.to_string().contains("didn't answer"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Against the running desktop app, with t337's own session file:
     /// `cargo test reads_the_desktop_projects -- --ignored --nocapture`.

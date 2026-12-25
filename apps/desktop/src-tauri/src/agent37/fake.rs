@@ -47,6 +47,8 @@ struct Failure {
     times: u32,
     /// The call is carried out first, and only its answer lost on the way.
     after: bool,
+    /// No answer at all: the connection stays open, silent.
+    stall: bool,
 }
 
 struct Fake {
@@ -235,7 +237,16 @@ impl FakeAgent37 {
     /// `status` and `body`, before anything else (auth included).
     pub fn fail(&self, method: Method, path_contains: &str, status: u16, body: Value, times: u32) {
         self.with(|s| {
-            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status, body, times, after: false });
+            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status, body, times, after: false, stall: false });
+        });
+    }
+
+    /// Never answers the next `times` calls of `method` whose path contains `path_contains`, as
+    /// a control plane that takes connections and hangs.
+    pub fn stall(&self, method: Method, path_contains: &str, times: u32) {
+        self.with(|s| {
+            let path_contains = path_contains.to_owned();
+            s.failures.push(Failure { method, path_contains, status: 504, body: Value::Null, times, after: false, stall: true });
         });
     }
 
@@ -245,7 +256,7 @@ impl FakeAgent37 {
         // As a gateway sends it: no error code of Agent37's own.
         let body = json!({"message": "fake: the answer was lost"});
         self.with(|s| {
-            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status: 504, body, times, after: true });
+            s.failures.push(Failure { method, path_contains: path_contains.to_owned(), status: 504, body, times, after: true, stall: false });
         });
     }
 
@@ -315,6 +326,7 @@ async fn gate(State(state): State<Shared>, req: Request, next: Next) -> Response
     let path = req.uri().path().to_owned();
     let exec_plane = path.starts_with("/exec/");
     let mut lost = None;
+    let mut stalled = false;
     {
         let mut s = state.lock().unwrap();
         s.calls.push(format!("{} {path}", req.method()));
@@ -322,11 +334,16 @@ async fn gate(State(state): State<Shared>, req: Request, next: Next) -> Response
         if let Some(f) = s.failures.iter_mut().find(|f| f.times > 0 && f.method == method && path.contains(&f.path_contains)) {
             f.times -= 1;
             let status = StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            if !f.after {
+            if f.stall {
+                stalled = true;
+            } else if !f.after {
                 return (status, Json(f.body.clone())).into_response();
             }
             lost = Some((status, f.body.clone()));
         }
+    }
+    if stalled {
+        return std::future::pending().await;
     }
     if let Some((status, body)) = lost {
         let _ = Box::pin(gate_checked(exec_plane, req, next)).await;
