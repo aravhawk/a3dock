@@ -804,13 +804,19 @@ impl MachineRuntime {
 
     /// Runs `provision.sh` there. No T3 version: live, T3 neither installed nor restarted.
     async fn provision(&self, t3_version: Option<&str>) -> Result<provision::Provisioned> {
+        let keepalive_url = self.record().keepalive_url;
+        self.provision_with(t3_version, &keepalive_url).await
+    }
+
+    /// `provision` with the watchdog given `keepalive_url`.
+    async fn provision_with(&self, t3_version: Option<&str>, keepalive_url: &str) -> Result<provision::Provisioned> {
         let r = self.record();
         let setup = provision::Setup {
             instance: &r.id,
             name: &r.name,
             t3_version,
             watchdog_secret: &r.watchdog_secret,
-            keepalive_url: &r.keepalive_url,
+            keepalive_url,
             mint_upstream_token: false,
         };
         provision::run(&self.shared.a37, &setup).await
@@ -1320,15 +1326,18 @@ impl MachineRuntime {
     }
 
     /// The watchdog's keepalive pings fail: Agent37 may sleep the VM under a running agent. A
-    /// keepalive port deleted on Agent37 is made again, and the watchdog given its new URL.
+    /// keepalive port deleted on Agent37 is made again, and the watchdog given its new URL. The
+    /// record holds the URL the watchdog has: it takes the new one only once provisioning gave
+    /// it to the watchdog, so a failed try is noticed and made again on the next.
     async fn repair_keepalive(&self) -> Result<()> {
         let url = provision::keepalive_url(&self.shared.a37, &self.id()).await?;
         if url == self.record().keepalive_url {
             return Ok(());
         }
-        tracing::warn!("{}'s keepalive port was gone: made again", self.id());
+        tracing::warn!("{}'s keepalive URL changed (its port was gone): giving the watchdog the new one", self.id());
+        self.provision_with(None, &url).await?;
         self.update_record(|r| r.keepalive_url = url);
-        self.provision(None).await.map(drop)
+        Ok(())
     }
 
     /// Puts the drained machine to sleep; on failure leaves it to Agent37's own sleep, touching

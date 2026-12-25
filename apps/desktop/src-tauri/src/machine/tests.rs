@@ -593,6 +593,28 @@ async fn a_lost_keepalive_port_is_made_again() {
     assert_eq!(h.ran.lock().unwrap().len(), runs);
 }
 
+/// The first repair's provisioning fails (a 503, a timeout): the watchdog still has the old URL,
+/// so the next repair provisions again, and only then is the new URL recorded.
+#[tokio::test]
+async fn a_keepalive_repair_that_failed_is_made_again() {
+    let h = harness("keepalive-retry", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = fail_once.clone();
+    h.fake.on_exec(move |_, cmd, _| {
+        (cmd.starts_with("bash /tmp/t337-provision-") && flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .then(|| ExecReply::Refused(503, json!({"error": "exec_unavailable", "message": "fake: try again"})))
+    });
+    let old = h.machine.record().keepalive_url;
+    assert!(h.machine.repair_keepalive().await.is_err());
+    assert_eq!(h.machine.record().keepalive_url, old, "the watchdog still pings the old URL");
+    assert!(!h.ran("bash /tmp/t337-provision-"));
+    h.machine.repair_keepalive().await.unwrap();
+    assert!(h.ran("bash /tmp/t337-provision-"), "provisioned on the second try");
+    let ports = h.fake.instance(&h.machine.id()).unwrap().public_ports;
+    let url = ports.iter().find(|p| p.port == provision::KEEPALIVE_PORT).map(|p| p.url.clone());
+    assert_eq!(Some(h.machine.record().keepalive_url), url);
+}
+
 /// A `tools.sh` whose `login` prints what the real one does for `what`.
 fn fake_tools(dir: &Path, login: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
