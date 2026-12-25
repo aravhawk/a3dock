@@ -150,7 +150,7 @@ impl Ssh {
         let mut args = Vec::new();
         for opt in [
             format!("ProxyCommand={}", self.proxy_command()),
-            format!("IdentityFile={}", self.key_path().to_string_lossy()),
+            format!("IdentityFile={}", ssh_config_path(&self.key_path().to_string_lossy())),
             "IdentitiesOnly=yes".into(),
             "User=root".into(),
             // The host key changes on every boot and move; the tunnel is TLS with the key.
@@ -274,6 +274,27 @@ impl Ssh {
         }
         Ok(path)
     }
+}
+
+/// A path as one ssh option value (`-o Key=value`): ssh splits values on whitespace, so it goes in
+/// double quotes, with a backslash before `\` and `"` as OpenSSH's own parser takes them, and `%` doubled
+/// (IdentityFile expands `%` tokens). macOS's app data dir is `~/Library/Application Support/...`.
+/// A `${` stays as it is: OpenSSH has no escape for it, and an app data dir never holds one.
+fn ssh_config_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('"');
+    for c in path.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '%' => out.push_str("%%"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {

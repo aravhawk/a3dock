@@ -91,7 +91,7 @@ fn command_lines_survive_spaces_and_quotes() {
     let args = ssh.args("ab12cd34ef");
     assert_eq!(args[1], "ProxyCommand='/Applications/t337 beta.app/Contents/MacOS/t337' tunnel %h");
     assert_eq!(args.last().unwrap(), "ab12cd34ef.agent37.app");
-    assert!(args.contains(&"IdentityFile=/data/t337/ssh/id_ed25519".to_owned()));
+    assert!(args.contains(&"IdentityFile=\"/data/t337/ssh/id_ed25519\"".to_owned()));
     // What a person pastes into sh comes back as the same words.
     let line = ssh.command_line("ab12cd34ef");
     let out = std::process::Command::new("sh").arg("-c").arg(format!("printf '%s\\n' {}", &line["ssh ".len()..])).output().unwrap();
@@ -99,6 +99,65 @@ fn command_lines_survive_spaces_and_quotes() {
     assert_eq!(words, args);
     assert!(!line.contains("sk_live"), "the key never goes into a command line");
     assert_eq!(ssh_with_exe("/odd/100%/t337").proxy_command(), "/odd/100%%/t337 tunnel %h");
+}
+
+#[test]
+fn paths_are_quoted_as_ssh_parses_option_values() {
+    assert_eq!(ssh_config_path("/a b/id"), r#""/a b/id""#);
+    assert_eq!(ssh_config_path(r#"/a"b\c/100%/id"#), r#""/a\"b\\c/100%%/id""#);
+}
+
+/// `ssh -G` prints the options ssh ends up with: the key path with a space in it (macOS's
+/// "Application Support") is one value, not "extra arguments at end of line".
+#[cfg(unix)]
+#[test]
+fn ssh_takes_a_key_path_with_spaces() {
+    if which::which("ssh").is_err() {
+        eprintln!("no ssh here; skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("t337-ssh-G-{}/Application Support/dev.t337's app", std::process::id()));
+    let client = Client::new("sk_live_test").unwrap();
+    let ssh = Ssh::new(client, &dir).unwrap().with_tunnel_exe(PathBuf::from("/Applications/t337 beta.app/Contents/MacOS/t337"));
+    let out = std::process::Command::new("ssh").args(["-F", "none", "-G"]).args(ssh.args("ab12cd34ef")).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "ssh -G failed: {}", String::from_utf8_lossy(&out.stderr));
+    let option = |name: &str| said.lines().find_map(|l| l.strip_prefix(&format!("{name} "))).map(str::to_owned);
+    assert_eq!(option("identityfile"), Some(ssh.key_path().to_string_lossy().into_owned()));
+    assert_eq!(option("proxycommand").as_deref(), Some("'/Applications/t337 beta.app/Contents/MacOS/t337' tunnel %h"));
+    assert_eq!(option("user").as_deref(), Some("root"));
+    assert_eq!(option("hostname").as_deref(), Some("ab12cd34ef.agent37.app"));
+}
+
+/// The script Terminal runs hands ssh the same options, spaces and quotes in its paths included.
+#[cfg(unix)]
+#[test]
+fn the_terminal_script_survives_spaces_and_quotes_in_paths() {
+    use std::os::unix::fs::PermissionsExt;
+    if which::which("ssh").is_err() {
+        eprintln!("no ssh here; skipped");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("t337-term-sp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data = root.join("Application Support").join("it's \"t337\"");
+    let client = Client::new("sk_live_test").unwrap();
+    let ssh = Ssh::new(client, &data).unwrap().with_tunnel_exe(PathBuf::from("/Applications/t337 beta.app/t337"));
+    let script = ssh.terminal_script("ab12cd34ef", "t337 · dev").unwrap();
+    // An `ssh` first on PATH that only prints what it was given.
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real = which::which("ssh").unwrap();
+    std::fs::write(bin.join("ssh"), format!("#!/bin/sh\nexec '{}' -F none -G \"$@\"\n", real.display())).unwrap();
+    std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let out = std::process::Command::new(&script).env("PATH", path).output().unwrap();
+    assert!(out.status.success(), "the script failed: {}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8_lossy(&out.stdout);
+    let key = ssh.key_path().to_string_lossy().into_owned();
+    assert!(said.lines().any(|l| l == format!("identityfile {key}")), "{said}");
+    assert!(said.lines().any(|l| l == "proxycommand '/Applications/t337 beta.app/t337' tunnel %h"), "{said}");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
