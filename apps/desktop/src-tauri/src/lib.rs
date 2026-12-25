@@ -1,6 +1,5 @@
 pub mod agent37;
 pub mod app;
-pub mod boat;
 pub mod keychain;
 pub mod machine;
 pub mod mcp;

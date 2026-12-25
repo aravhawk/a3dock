@@ -1,5 +1,5 @@
-//! Persistent app state: machines, settings and this month's spend, one JSON file in the app
-//! data dir.
+//! Persistent app state: machines, settings, this month's spend and the base env template, one
+//! JSON file in the app data dir.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -9,19 +9,16 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Machine {
-    /// Never changes: the id of the sandbox the machine was created on.
+    /// Never changes: its Agent37 instance id.
     pub id: String,
-    /// Boat sandbox it runs on now, e.g. `bx_sad32u26`: another one after a restore.
-    pub sandbox_id: String,
     pub name: String,
+    /// The size the user picked; the VM is moved onto it once idle (`resize.rs`).
     pub size: String,
-    /// Public HTTPS URL of the T3 server on the sandbox.
-    pub upstream_url: String,
     /// Bearer token the proxy uses upstream. Never leaves this computer except to that server.
     pub upstream_token: String,
-    /// Public HTTPS URL of the watchdog on the sandbox.
-    pub watchdog_url: String,
     pub watchdog_secret: String,
+    /// The watchdog's keepalive port's public URL: re-provisioning needs it.
+    pub keepalive_url: String,
     /// Loopback port the proxy serves this machine on. Stable, T3 Code stores it.
     pub local_port: u16,
     /// T3 server version installed on the machine.
@@ -42,9 +39,12 @@ pub struct Machine {
     /// T3 Connect is on there: other devices reach it with the user's T3 account.
     #[serde(default)]
     pub connect: bool,
-    /// The stop its saved snapshot holds, as this app saved it from the stopped sandbox.
+    /// Made from the user's base env template.
     #[serde(default)]
-    pub saved_stop: Option<chrono::DateTime<chrono::Utc>>,
+    pub from_template: bool,
+    /// `gh` is signed in there, as last read while it ran.
+    #[serde(default)]
+    pub github: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -67,17 +67,18 @@ impl Default for Settings {
     }
 }
 
-/// One sandbox's spend as last looked up. Kept after the sandbox is gone (its machine deleted, or
-/// a restore replaced it) so the totals still count it until its month is over.
+/// One usage row's spend as last looked up: an instance's, or the template snapshot's. Kept
+/// after the instance is gone (its machine deleted) so the totals still count it until its month
+/// is over.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Spend {
-    /// Id of the machine that ran on the sandbox.
+    /// Id of the machine it belongs to; empty for the template.
     pub machine: String,
-    /// When it was looked up, unix seconds; 0 in older state files.
+    /// When it was looked up, unix seconds.
     #[serde(default)]
     pub at: i64,
-    /// Start of the local day of the lookup, unix seconds.
+    /// Start of the UTC day of the lookup, unix seconds: Agent37 bills by UTC day.
     pub day: i64,
     /// Dollars since `day`.
     pub today: f64,
@@ -86,32 +87,46 @@ pub struct Spend {
     pub month: f64,
 }
 
+/// The user's base env template, as the base env module saved it. Machines with `template: true`
+/// are made from it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateRecord {
+    /// The Agent37 template name.
+    pub name: String,
+    /// Its snapshot's id: its storage's row in usage.
+    pub snapshot_id: String,
+    /// The disk it was saved from: machines made from it get at least this.
+    pub disk_gb: u32,
+    /// Unix ms.
+    pub saved_at: i64,
+    /// What its storage bills on.
+    pub size_bytes: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct State {
     pub machines: Vec<Machine>,
     pub settings: Settings,
-    /// By sandbox id.
+    /// By usage row id: instance ids, and the template's snapshot id.
     pub spend: HashMap<String, Spend>,
     /// Local ports of deleted machines, never given out again: T3 Code may still list one (it
     /// cannot be told to forget a backend), and would reach a new machine there as the old.
     pub retired_ports: Vec<u16>,
-    /// What to delete on Boat until Boat confirms each gone.
+    /// What to delete on Agent37 until Agent37 confirms each gone.
     pub doomed: Vec<Doomed>,
-    /// Older state files' sandboxes of creates still running, loaded into `doomed`. Never written:
-    /// those go to `doomed` now, with their snapshot.
-    #[serde(skip_serializing)]
-    pub pending_sandboxes: Vec<String>,
+    pub template: Option<TemplateRecord>,
 }
 
-/// A deleted machine's sandbox and saved snapshot, or those of a create that failed or never
-/// finished: its watchdog runs, and can save the snapshot, before the create is done. The
-/// snapshot waits for its sandbox: a live one's watchdog can save it again.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+/// An instance to delete: a deleted machine's, or one a create made before it failed or a quit cut
+/// it short. Known by its id, or, when the create's answer never came, by the `machine` tag the
+/// create gave it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Doomed {
-    pub sandbox: Option<String>,
-    pub snapshot: Option<String>,
+    pub instance: Option<String>,
+    pub tag: Option<String>,
 }
 
 pub struct Store {

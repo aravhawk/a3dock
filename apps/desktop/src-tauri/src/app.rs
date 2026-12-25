@@ -1,14 +1,17 @@
-//! The app's model: machines, settings, setup checks. UI-agnostic; the tray and the dev CLI
-//! both drive it.
+//! The app's model: machines, settings, setup checks, costs and the reaper. UI-agnostic; the tray
+//! and the dev CLI both drive it.
 
-use crate::boat::{Boat, Starts};
+use crate::agent37::{self, pricing, Client, KeyCheck};
+use crate::keychain::KeyStore;
+use crate::machine::resize::DiskView;
 use crate::machine::{provision, signin, Event, MachineRuntime, Power, Shared, WatchdogPhase};
 use crate::proxy;
-use crate::store::{Doomed, Settings, Spend, State, Store};
+use crate::ssh::Ssh;
+use crate::store::{Doomed, Settings, Spend, State, Store, TemplateRecord};
 use crate::t3desktop::T3Desktop;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,17 +21,24 @@ use tokio::task::JoinHandle;
 const FIRST_PORT: u16 = 47731;
 /// Machines ever created here: deleted ones keep their port.
 const PORTS: u16 = 1000;
-/// How often a delete Boat hasn't confirmed is tried again.
+/// How often a delete Agent37 hasn't confirmed is tried again.
 const REAP_RETRY: Duration = Duration::from_secs(60);
 /// Pending this long since this launch first tried it: the user is told, and it is tried on.
 const REAP_WARN: Duration = Duration::from_secs(15 * 60);
-/// Every machine's power is read from one `boat list` this often, or sooner after a failed one.
-const BOAT_POLL: Duration = Duration::from_secs(60);
-const BOAT_POLL_RETRY: Duration = Duration::from_secs(10);
+/// Every machine's power is read from one list of instances: this often while one is changing
+/// (waking, going to sleep, being made or resized), this often otherwise, and sooner after a
+/// failed list.
+const POLL_FAST: Duration = Duration::from_secs(5);
+const POLL_SLOW: Duration = Duration::from_secs(45);
+const POLL_RETRY: Duration = Duration::from_secs(10);
+/// Asked to poll now: not more often than this.
+const POLL_MIN: Duration = Duration::from_secs(1);
 /// Costs are looked up this often, and whenever a machine starts or stops.
 const COSTS_EVERY: Duration = Duration::from_secs(300);
 /// Opening the panel looks them up again once older than this.
 const COSTS_FRESH: Duration = Duration::from_secs(30);
+/// `metadata.app` of this app's instances.
+pub const APP_TAG: &str = "t337";
 
 /// Why the app cannot run yet, in the order the user has to fix it.
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
@@ -38,18 +48,48 @@ pub enum Setup {
     #[default]
     Starting,
     Ready,
-    InstallBoat,
-    SignInBoat,
+    /// No working Agent37 API key yet.
+    ApiKey,
     InstallT3,
 }
 
-pub async fn check_setup() -> (Setup, Option<Boat>, Option<T3Desktop>) {
-    let Some(boat) = Boat::locate() else { return (Setup::InstallBoat, None, None) };
-    if !boat.account().await.is_ok_and(|a| a.signed_in) {
-        return (Setup::SignInBoat, Some(boat), None);
+/// The stored key, unless Agent37 refuses it (an unreachable Agent37 doesn't count: the key was
+/// good when saved), then T3 Code's desktop app.
+pub async fn check_setup(keys: &KeyStore) -> (Setup, Option<Client>, Option<T3Desktop>) {
+    let key = match keys.key() {
+        Ok(Some(key)) => key,
+        Ok(None) => return (Setup::ApiKey, None, None),
+        Err(e) => {
+            tracing::warn!("{e:#}");
+            return (Setup::ApiKey, None, None);
+        }
+    };
+    let Ok(a37) = Client::new(&key) else { return (Setup::ApiKey, None, None) };
+    match a37.check_key().await {
+        KeyCheck::Rejected(why) => {
+            tracing::warn!("the saved Agent37 key was refused: {why}");
+            return (Setup::ApiKey, None, None);
+        }
+        KeyCheck::Unreachable(why) => tracing::warn!("checking the Agent37 key: {why}"),
+        KeyCheck::Valid(_) => {}
     }
-    let Some(t3) = T3Desktop::locate() else { return (Setup::InstallT3, Some(boat), None) };
-    (Setup::Ready, Some(boat), Some(t3))
+    let Some(t3) = T3Desktop::locate() else { return (Setup::InstallT3, Some(a37), None) };
+    (Setup::Ready, Some(a37), Some(t3))
+}
+
+/// Checks a pasted key with Agent37, then keeps it: the client for it.
+pub async fn set_api_key(keys: &KeyStore, key: &str) -> Result<Client> {
+    let key = key.trim();
+    if key.is_empty() {
+        bail!("paste your Agent37 API key");
+    }
+    let a37 = Client::new(key)?;
+    match a37.check_key().await {
+        KeyCheck::Valid(_) => {}
+        KeyCheck::Rejected(why) | KeyCheck::Unreachable(why) => bail!("{why}"),
+    }
+    keys.save(key)?;
+    Ok(a37)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
@@ -91,10 +131,14 @@ pub struct MachineView {
     /// When a "keep awake" runs out (unix ms); none when off or until stopped.
     pub keep_awake_until: Option<u64>,
     pub keep_awake_forever: bool,
-    /// An agent there waits on the user: a resize waits for the next sleep.
+    /// An agent there waits on the user: a resize waits until it next goes idle.
     pub waiting: bool,
     /// T3 Connect is on: other devices reach it with the user's T3 account.
     pub connect: bool,
+    pub disk: Option<DiskView>,
+    /// gh is signed in there; none while unknown.
+    pub github: Option<bool>,
+    pub from_template: bool,
 }
 
 /// `detail` as `template` with `{left}` filled in: the time left until `ends_at` (unix ms).
@@ -142,9 +186,6 @@ pub struct MachineUsage {
 pub struct Costs {
     pub today: f64,
     pub month: f64,
-    pub starts_today: u64,
-    /// None: Boat sets no limit.
-    pub starts_limit: Option<u64>,
 }
 
 /// A machine being created: it holds its name and local port until it exists.
@@ -152,16 +193,17 @@ struct Creating {
     name: String,
     step: String,
     port: u16,
-    /// Its Boat sandbox, once there is one.
-    sandbox: Option<String>,
+    /// Its create's tag (`metadata.machine`, the idempotency key).
+    tag: String,
+    /// Its instance, once Agent37 answered.
+    instance: Option<String>,
 }
 
 impl Creating {
-    /// Its sandbox and the snapshot its watchdog saves, as `provision::create` names it: the
-    /// machine's id is its first sandbox's.
-    fn doomed(&self) -> Option<Doomed> {
-        let id = self.sandbox.as_ref()?;
-        Some(Doomed { sandbox: Some(id.clone()), snapshot: Some(provision::snapshot_name(&self.name, id)) })
+    /// What the reaper deletes if it never finishes: its instance, or whatever carries its tag
+    /// (the create's answer may have been lost).
+    fn doomed(&self) -> Doomed {
+        Doomed { instance: self.instance.clone(), tag: Some(self.tag.clone()) }
     }
 }
 
@@ -170,7 +212,8 @@ struct Reaping {
     since: Instant,
     /// The user was told it stays pending.
     told: bool,
-    /// Its delete ran: only then does Boat's list leaving it out confirm it gone.
+    /// Its delete ran (for a tag: it was looked for once): only then does Agent37 not having it
+    /// confirm it gone.
     deleted: bool,
 }
 
@@ -185,49 +228,51 @@ pub struct App {
     data_dir: PathBuf,
     machines: RwLock<Vec<Running>>,
     creating: Mutex<Vec<Creating>>,
-    starts: Mutex<Starts>,
     /// When costs were last looked up.
     costs_at: Mutex<Option<Instant>>,
-    /// By sandbox id, gone sandboxes included: `Spend`.
+    /// By usage row id, gone instances included: `Spend`.
     spend: Mutex<HashMap<String, Spend>>,
     retired_ports: Mutex<Vec<u16>>,
-    /// What the reaper deletes until Boat confirms it gone. Saved, so a quit picks up next launch.
+    /// What the reaper deletes until Agent37 confirms it gone. Saved, so a quit picks up next launch.
     doomed: Mutex<Vec<Doomed>>,
+    /// The user's base env template, kept by the base env module.
+    template: Mutex<Option<TemplateRecord>>,
+    /// Other instances `open_terminal` takes by id (the base env), with their window titles.
+    terminals: RwLock<HashMap<String, String>>,
     /// Wakes the reaper for something just given up.
     reaper: Notify,
-    /// Polls Boat now: a machine was added.
-    power_poll: Notify,
+    /// The background loops: stopped when the key is forgotten.
+    tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl App {
+    /// `app_tag`: `metadata.app` of this app's instances, `APP_TAG` but in tests.
     pub fn new(
-        boat: Boat,
+        a37: Client,
         t3: T3Desktop,
         data_dir: PathBuf,
         events: mpsc::UnboundedSender<Event>,
+        app_tag: &str,
     ) -> Result<Arc<Self>> {
         let store = Store::new(&data_dir);
         let state = store.load().context("reading t337 state")?;
-        let sandboxes = state.pending_sandboxes.into_iter().map(|s| Doomed { sandbox: Some(s), snapshot: None });
-        // A machine saved meanwhile owns its sandbox and snapshot.
+        // A machine saved meanwhile owns its instance.
         let doomed: Vec<Doomed> = state
             .doomed
             .into_iter()
-            .chain(sandboxes)
-            .filter(|d| !state.machines.iter().any(|m| d.sandbox.as_ref() == Some(&m.sandbox_id)))
+            .filter(|d| !state.machines.iter().any(|m| d.instance.as_ref() == Some(&m.id)))
             .collect();
+        let ssh = Ssh::new(a37.clone(), &data_dir)?;
         let shared = Arc::new(Shared {
-            boat,
+            a37,
+            ssh,
+            app_tag: app_tag.to_owned(),
             t3: t3.with_token_file(data_dir.join("t3-token")),
             settings: RwLock::new(state.settings.clone()),
             events,
-            http: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                // Boat answers an unrouted port with a redirect to its fallback page.
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-            saving: Mutex::new(HashSet::new()),
+            http: Shared::edge_http()?,
             costs_stale: Notify::new(),
+            power_poll: Notify::new(),
         });
         let app = Arc::new(Self {
             shared,
@@ -235,80 +280,89 @@ impl App {
             data_dir,
             machines: RwLock::new(Vec::new()),
             creating: Mutex::new(Vec::new()),
-            starts: Mutex::new(Starts::default()),
             costs_at: Mutex::new(None),
             spend: Mutex::new(state.spend),
             retired_ports: Mutex::new(state.retired_ports),
             doomed: Mutex::new(doomed),
+            template: Mutex::new(state.template),
+            terminals: RwLock::new(HashMap::new()),
             reaper: Notify::new(),
-            power_poll: Notify::new(),
+            tasks: Mutex::new(Vec::new()),
         });
         for record in state.machines {
             app.spawn(app.runtime(record));
         }
-        tokio::spawn(app.clone().reap());
-        tokio::spawn(app.clone().follow_power());
-        tokio::spawn(app.clone().follow_costs());
+        let loops = [
+            tokio::spawn(app.clone().reap()),
+            tokio::spawn(app.clone().follow_power()),
+            tokio::spawn(app.clone().follow_costs()),
+        ];
+        app.tasks.lock().unwrap().extend(loops);
         Ok(app)
     }
 
-    /// Follows every machine's power with one `boat list` a poll. One waking or going to sleep
-    /// also asks for itself, more often (`MachineRuntime::run`).
+    /// Stops every loop and proxy of this app: the key it runs with was forgotten. Machines keep
+    /// existing on Agent37; a new App takes them up again.
+    pub fn shutdown(&self) {
+        self.tasks.lock().unwrap().drain(..).for_each(|t| t.abort());
+        for r in self.machines.write().unwrap().drain(..) {
+            r.tasks.iter().for_each(JoinHandle::abort);
+        }
+    }
+
+    /// Follows every machine's power with one list of instances a poll.
     async fn follow_power(self: Arc<Self>) {
         loop {
             let wait = match self.poll_power().await {
-                Ok(()) => BOAT_POLL,
+                Ok(()) => self.poll_interval(),
                 Err(e) => {
-                    tracing::warn!("listing sandboxes: {e:#}");
-                    BOAT_POLL_RETRY
+                    tracing::warn!("listing instances: {e:#}");
+                    POLL_RETRY
                 }
             };
             tokio::select! {
-                _ = self.power_poll.notified() => {}
+                _ = self.shared.power_poll.notified() => tokio::time::sleep(POLL_MIN).await,
                 _ = tokio::time::sleep(wait) => {}
             }
         }
     }
 
+    /// Fast while any machine is changing state, or about to.
+    fn poll_interval(&self) -> Duration {
+        let changing = !self.creating.lock().unwrap().is_empty()
+            || self.machines().iter().any(|m| {
+                m.power().in_transition()
+                    || m.is_waking()
+                    || m.is_quiet()
+                    || m.resizing().is_some()
+                    || m.watchdog_status().is_some_and(|w| w.phase != WatchdogPhase::Active)
+            });
+        if changing { POLL_FAST } else { POLL_SLOW }
+    }
+
     async fn poll_power(&self) -> Result<()> {
-        // Read before the list: a restore meanwhile moves a machine to a sandbox the list predates.
         // Missing is final: nothing left to ask about it.
-        let machines: Vec<_> = self
-            .machines()
-            .into_iter()
-            .filter(|m| m.power() != Power::Missing)
-            .map(|m| (m.sandbox_id(), m))
-            .collect();
+        let machines: Vec<_> = self.machines().into_iter().filter(|m| m.power() != Power::Missing).collect();
         if machines.is_empty() {
             return Ok(());
         }
-        let boat = &self.shared.boat;
-        // Complete or cut short alike: a machine it leaves out is asked about on its own, after
-        // every listed one, so a slow answer holds none of them up. Without a list, so is one
-        // never seen yet: it would show Checking until a list works.
-        let listing = boat.list().await;
-        let mut omitted = Vec::new();
-        for (id, m) in machines {
-            match &listing {
-                Ok(listing) => match listing.sandboxes.iter().find(|s| s.id == id) {
-                    Some(sandbox) => {
-                        m.observe(&id, Some(sandbox));
-                    }
-                    None => omitted.push((id, m)),
-                },
-                Err(_) if m.power() == Power::Unknown => omitted.push((id, m)),
-                Err(_) => {}
-            }
-        }
-        for (id, m) in omitted {
-            match boat.find(&id).await {
-                Ok(sandbox) => {
-                    m.observe(&id, sandbox.as_ref());
+        let a37 = &self.shared.a37;
+        let listed = a37.instances_of(&self.shared.app_tag).await?;
+        for m in machines {
+            match listed.iter().find(|i| i.id == m.id()) {
+                Some(instance) => {
+                    m.observe(Some(instance));
                 }
-                Err(e) => tracing::warn!("boat info {id}: {e:#}"),
+                // Gone, if Agent37 says so of it: a list leaving it out is not enough.
+                None => match a37.instance(&m.id()).await {
+                    Ok(instance) => {
+                        m.observe(instance.as_ref());
+                    }
+                    Err(e) => tracing::warn!("reading {} on Agent37: {e:#}", m.id()),
+                },
             }
         }
-        listing.map(drop)
+        Ok(())
     }
 
     /// Looks costs up on a timer and whenever a machine starts or stops.
@@ -329,9 +383,9 @@ impl App {
         }
     }
 
-    /// Deletes what was given up until Boat confirms each gone: a sandbox left behind bills
-    /// without limit, and Boat can be down for a while. Done only on Boat's list or `info`, never
-    /// on a delete's answer alone.
+    /// Deletes what was given up until Agent37 confirms each gone: an instance left behind bills
+    /// its disk without limit, and Agent37 can be unreachable for a while. Done only once Agent37
+    /// has no such instance after a delete ran, never on a delete's answer alone.
     async fn reap(self: Arc<Self>) {
         let mut reaping: HashMap<String, Reaping> = HashMap::new();
         loop {
@@ -346,64 +400,19 @@ impl App {
         }
     }
 
-    /// Works each doomed pair, its sandbox first, its snapshot once the sandbox is confirmed
-    /// gone. Returns whether any is left.
+    /// Works each doomed instance; a create's tag becomes the instances that carry it. Returns
+    /// whether any is left.
     async fn reap_pass(&self, reaping: &mut HashMap<String, Reaping>) -> bool {
+        self.find_tagged(reaping).await;
         let doomed = self.doomed.lock().unwrap().clone();
-        let boat = &self.shared.boat;
-        let sandboxes = if doomed.iter().any(|d| d.sandbox.is_some()) {
-            let listed = boat.list().await;
-            listed.inspect_err(|e| tracing::warn!("listing sandboxes to confirm deletes: {e:#}")).ok()
-        } else {
-            None
-        };
-        let snapshots = if doomed.iter().any(|d| d.sandbox.is_none()) {
-            let listed = boat.named_snapshots().await;
-            listed.inspect_err(|e| tracing::warn!("listing snapshots to confirm deletes: {e:#}")).ok()
-        } else {
-            None
-        };
+        let a37 = &self.shared.a37;
         let mut confirmed = false;
-        for pair in doomed {
-            let mut left = pair.clone();
-            if let Some(id) = &pair.sandbox {
-                // Its snapshot is being saved: deleted after, or the save could outlive the
-                // snapshot's delete.
-                if self.shared.saving.lock().unwrap().contains(id) {
-                    continue;
-                }
-                // Left out of a list cut short, or with no list, it is gone only if Boat says so
-                // of it.
-                let gone = async {
-                    match &sandboxes {
-                        Some(l) if l.sandboxes.iter().any(|s| s.id == *id) => false,
-                        Some(l) if l.complete => true,
-                        _ => matches!(boat.find(id).await, Ok(None)),
-                    }
-                };
-                let delete = boat.delete(id);
-                if !self.reap_one(reaping, id, gone, "sandbox", "boat delete", delete).await {
-                    continue;
-                }
-                left.sandbox = None;
-            }
-            if let Some(name) = &pair.snapshot {
-                let gone = async { snapshots.as_ref().is_some_and(|l| !l.contains(name)) };
-                let delete = boat.delete_snapshot(name);
-                if self.reap_one(reaping, name, gone, "saved snapshot", "boat snapshot rm", delete).await {
-                    left.snapshot = None;
-                }
-            }
-            if left != pair {
+        for d in doomed {
+            let Some(id) = &d.instance else { continue };
+            let gone = async { matches!(a37.instance(id).await, Ok(None)) };
+            if self.reap_one(reaping, id, gone, a37.delete_instance(id)).await {
                 confirmed = true;
-                let mut doomed = self.doomed.lock().unwrap();
-                if let Some(i) = doomed.iter().position(|d| *d == pair) {
-                    if left == Doomed::default() {
-                        doomed.remove(i);
-                    } else {
-                        doomed[i] = left;
-                    }
-                }
+                self.doomed.lock().unwrap().retain(|x| x.instance.as_ref() != Some(id));
             }
         }
         if confirmed {
@@ -412,33 +421,62 @@ impl App {
         !self.doomed.lock().unwrap().is_empty()
     }
 
-    /// Deletes `key` unless Boat confirms it `gone`, which counts only after a delete ran: a list
-    /// can leave out one it still bills. Unconfirmed (as when Boat's answer failed), it is
-    /// deleted again. Tells the user once of one pending past `REAP_WARN`. Returns whether it is
-    /// confirmed gone.
+    /// A create whose answer never came (a quit, a lost answer) may still have made an instance:
+    /// found by its tag. One not found on two lists made none.
+    async fn find_tagged(&self, reaping: &mut HashMap<String, Reaping>) {
+        let tags: Vec<String> = self.doomed.lock().unwrap().iter().filter(|d| d.instance.is_none()).filter_map(|d| d.tag.clone()).collect();
+        if tags.is_empty() {
+            return;
+        }
+        let listed = match self.shared.a37.instances().await {
+            Ok(listed) => listed,
+            Err(e) => return tracing::warn!("listing instances to find unfinished creates: {e:#}"),
+        };
+        let mut doomed = self.doomed.lock().unwrap();
+        for tag in tags {
+            let made: Vec<String> = listed.iter().filter(|i| i.meta("machine") == Some(tag.as_str())).map(|i| i.id.clone()).collect();
+            let key = format!("tag:{tag}");
+            let looked = reaping.get(&key).is_some_and(|p| p.deleted);
+            if made.is_empty() && !looked {
+                reaping.insert(key, Reaping { since: Instant::now(), told: false, deleted: true });
+                continue;
+            }
+            reaping.remove(&key);
+            doomed.retain(|d| !(d.instance.is_none() && d.tag.as_ref() == Some(&tag)));
+            for id in made {
+                if !doomed.iter().any(|d| d.instance.as_ref() == Some(&id)) {
+                    doomed.push(Doomed { instance: Some(id), tag: Some(tag.clone()) });
+                }
+            }
+        }
+        drop(doomed);
+        self.shared.persist();
+    }
+
+    /// Deletes `id` unless Agent37 confirms it `gone`, which counts only after a delete ran.
+    /// Unconfirmed (as when Agent37's answer failed), it is deleted again. Tells the user once of
+    /// one pending past `REAP_WARN`. Returns whether it is confirmed gone.
     async fn reap_one(
         &self,
         reaping: &mut HashMap<String, Reaping>,
-        key: &str,
+        id: &str,
         gone: impl Future<Output = bool>,
-        what: &str,
-        cmd: &str,
         delete: impl Future<Output = Result<()>>,
     ) -> bool {
-        let p = reaping.entry(key.to_owned()).or_insert(Reaping { since: Instant::now(), told: false, deleted: false });
+        let p = reaping.entry(id.to_owned()).or_insert(Reaping { since: Instant::now(), told: false, deleted: false });
         if p.deleted && gone.await {
-            reaping.remove(key);
+            reaping.remove(id);
             return true;
         }
         if let Err(e) = delete.await {
-            tracing::warn!("deleting {what} {key}: {e:#}");
+            tracing::warn!("deleting instance {id}: {e:#}");
         }
         p.deleted = true;
         if !p.told && p.since.elapsed() >= REAP_WARN {
             p.told = true;
             self.shared.notify(
-                "Boat hasn't confirmed a delete",
-                format!("The {what} {key} may still be on Boat. t337 keeps trying; `{cmd} {key}` deletes it by hand."),
+                "Agent37 hasn't confirmed a delete",
+                format!("The VM {id} may still be on Agent37, billing for its disk. t337 keeps trying; you can also delete it in Agent37's dashboard."),
             );
         }
         false
@@ -491,21 +529,15 @@ impl App {
         // One lock at a time: a guard in a field initializer would live until the end of the `let`.
         let spend = self.spend.lock().unwrap().clone();
         let retired_ports = self.retired_ports.lock().unwrap().clone();
-        // In this order: a sandbox moves from `creating` to a machine or `doomed`, and from a
+        // In this order: an instance moves from `creating` to a machine or `doomed`, and from a
         // machine to `doomed`, each added before it leaves, so a racing save sees it in one or
         // both, never neither. `App::new` gives "both" to the machine. A create still running is
         // saved as doomed: deleted at the next launch if the app quit before it finished.
-        let creating: Vec<Doomed> = self.creating.lock().unwrap().iter().filter_map(Creating::doomed).collect();
+        let creating: Vec<Doomed> = self.creating.lock().unwrap().iter().map(Creating::doomed).collect();
         let machines = self.machines().iter().map(|m| m.record()).collect();
         let doomed = self.doomed.lock().unwrap().iter().cloned().chain(creating).collect();
-        let state = State {
-            machines,
-            settings: self.settings(),
-            spend,
-            retired_ports,
-            doomed,
-            pending_sandboxes: Vec::new(),
-        };
+        let template = self.template();
+        let state = State { machines, settings: self.settings(), spend, retired_ports, doomed, template };
         if let Err(e) = self.store.save(&state) {
             tracing::error!("saving state: {e:#}");
         }
@@ -518,7 +550,7 @@ impl App {
 
     /// Claims the name and a local port for a new machine, so concurrent creates never share
     /// either.
-    fn reserve(&self, name: &str) -> Result<u16> {
+    fn reserve(&self, name: &str, tag: &str) -> Result<u16> {
         let mut creating = self.creating.lock().unwrap();
         let records: Vec<_> = self.machines().iter().map(|m| m.record()).collect();
         let names = records.iter().map(|m| &m.name).chain(creating.iter().map(|c| &c.name));
@@ -535,15 +567,17 @@ impl App {
         let port = (FIRST_PORT..FIRST_PORT + PORTS)
             .find(|p| !used.contains(p) && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
             .ok_or_else(|| anyhow!("no free local port"))?;
-        creating.push(Creating { name: name.to_owned(), step: "Preparing".into(), port, sandbox: None });
+        creating.push(Creating { name: name.to_owned(), step: "Preparing".into(), port, tag: tag.to_owned(), instance: None });
         Ok(port)
     }
 
-    /// Saved before provisioning starts: a quit or crash from here on leaves the sandbox billed.
-    fn set_creating_sandbox(&self, name: &str, sandbox: &str) {
+    /// Saved at once: a quit or crash from here on leaves the instance billed. Its costs count
+    /// from now, whatever becomes of it.
+    fn set_creating_instance(&self, name: &str, instance: &str) {
         if let Some(c) = self.creating.lock().unwrap().iter_mut().find(|c| c.name == name) {
-            c.sandbox = Some(sandbox.to_owned());
+            c.instance = Some(instance.to_owned());
         }
+        self.track_spend(instance, instance);
         self.shared.persist();
     }
 
@@ -554,22 +588,41 @@ impl App {
         self.shared.changed();
     }
 
-    /// Creates a machine, then adds this computer's T3 projects `projects` (ids) to it.
-    pub async fn create_machine(self: &Arc<Self>, name: &str, size: &str, projects: Vec<String>) -> Result<Arc<MachineRuntime>> {
+    /// Creates a machine, from the user's template if `template`, then adds this computer's T3
+    /// projects `projects` (ids) to it.
+    pub async fn create_machine(
+        self: &Arc<Self>,
+        name: &str,
+        size: &str,
+        template: bool,
+        projects: Vec<String>,
+    ) -> Result<Arc<MachineRuntime>> {
         if !valid_name(name) {
             bail!("machine names are 1-32 lowercase letters, digits or dashes, starting with a letter or digit");
         }
-        let port = self.reserve(name)?;
+        provision::size(size)?;
+        let template = match template {
+            true => Some(self.template().ok_or_else(|| anyhow!("there is no base env template yet; set one up, or start from plain Ubuntu"))?),
+            false => None,
+        };
+        let tag = format!("t337-{}", random_tag());
+        let port = self.reserve(name, &tag)?;
         self.shared.changed();
         let result = async {
             let version = self.shared.t3.version().await?;
-            let record = provision::create(
-                &self.shared.boat,
+            let new = provision::NewMachine {
                 name,
                 size,
-                &version,
-                port,
-                |sandbox| self.set_creating_sandbox(name, sandbox),
+                template: template.as_ref(),
+                t3_version: &version,
+                local_port: port,
+                app_tag: &self.shared.app_tag,
+                machine_tag: &tag,
+            };
+            let record = provision::create(
+                &self.shared.a37,
+                &new,
+                |instance| self.set_creating_instance(name, &instance.id),
                 |step| self.set_creating_step(name, step),
             )
             .await?;
@@ -580,24 +633,24 @@ impl App {
                 tracing::warn!("priming {}: {e:#}", machine.id());
             }
             self.spawn(machine.clone());
-            self.power_poll.notify_one();
+            self.shared.power_poll.notify_one();
             Ok::<_, anyhow::Error>(machine)
         }
         .await;
-        // A failed create's sandbox goes to the reaper, with `creating` still locked: see `save`.
+        // A failed create's instance goes to the reaper, with `creating` still locked: see `save`.
         let failed = {
             let mut creating = self.creating.lock().unwrap();
             let c = creating.iter().position(|c| c.name == name).map(|i| creating.remove(i));
-            let doomed = c.filter(|_| result.is_err()).as_ref().and_then(Creating::doomed);
-            let failed = doomed.is_some();
-            if let Some(d) = doomed {
-                self.doomed.lock().unwrap().push(d);
+            match c.filter(|_| result.is_err()) {
+                Some(c) => {
+                    self.doomed.lock().unwrap().push(c.doomed());
+                    true
+                }
+                None => false,
             }
-            failed
         };
         self.shared.persist();
         self.shared.changed();
-        // A start counts, whether or not the create got further.
         self.shared.costs_stale.notify_one();
         if failed {
             self.reaper.notify_one();
@@ -608,7 +661,7 @@ impl App {
             for id in projects {
                 if let Err(e) = app.add_project(&m, &id).await {
                     tracing::warn!("adding project {id} to {}: {e:#}", m.id());
-                    app.shared.notify(format!("A project didn't reach {}", m.record().name), crate::boat::plain(&e));
+                    app.shared.notify(format!("A project didn't reach {}", m.record().name), agent37::plain(&e));
                 }
             }
         });
@@ -656,24 +709,20 @@ impl App {
     /// a backend from outside, so a paired machine ends with T3 Code in front and a note on what
     /// to remove there.
     pub async fn delete_machine(&self, machine: &MachineRuntime, discard: bool) -> Result<()> {
-        // Boat can't report a deleted sandbox's usage: the last chance to count its tail.
-        self.refresh_spend(machine).await;
         if !discard {
             machine.check_idle_before_delete().await?;
         }
         let record = {
-            // Held until retired: a later wake then sees Missing, and none restores meanwhile.
+            // Held until retired: a later wake then sees Missing.
             let _waking = machine.waking.lock().await;
             machine.retire();
             machine.cancel_login();
-            // Read under the lock: a wake may have restored it onto a new sandbox.
             machine.record()
         };
         let id = record.id.as_str();
-        // The reaper deletes them on Boat, saved with the state below, until Boat confirms each
-        // gone. The snapshot exists only if the machine ever slept with this app's watchdog.
-        let snapshot = provision::snapshot_name(&record.name, &record.id);
-        self.doomed.lock().unwrap().push(Doomed { sandbox: Some(record.sandbox_id.clone()), snapshot: Some(snapshot) });
+        // The reaper deletes it on Agent37, saved with the state below, until Agent37 confirms
+        // it gone. Its usage stays counted: Agent37 keeps a deleted instance's rows.
+        self.doomed.lock().unwrap().push(Doomed { instance: Some(record.id.clone()), tag: None });
         let running = {
             let mut machines = self.machines.write().unwrap();
             let idx = machines.iter().position(|r| r.machine.id() == id);
@@ -722,18 +771,19 @@ impl App {
                 keep_awake_forever: false,
                 waiting: false,
                 connect: false,
+                disk: None,
+                github: None,
+                from_template: false,
             });
         }
         views
     }
 
-    /// Totals count every sandbox spent on this month, those of deleted machines and those a
-    /// restore replaced included.
+    /// Totals count every usage row of this app this month: deleted machines' and the
+    /// template's included.
     pub fn costs(&self) -> Costs {
-        let (day, month) = periods(chrono::Local::now());
-        let starts = self.starts.lock().unwrap().clone();
-        let mut costs =
-            Costs { starts_today: starts.used_today, starts_limit: starts.limit_today, ..Costs::default() };
+        let (day, month) = periods(chrono::Utc::now());
+        let mut costs = Costs::default();
         for spend in self.spend.lock().unwrap().values() {
             let u = usage(spend, day, month);
             costs.today += u.today;
@@ -743,7 +793,7 @@ impl App {
     }
 
     fn usage(&self, machine: &MachineRuntime) -> MachineUsage {
-        let (day, month) = periods(chrono::Local::now());
+        let (day, month) = periods(chrono::Utc::now());
         let id = machine.id();
         let mut total = MachineUsage::default();
         for spend in self.spend.lock().unwrap().values().filter(|s| s.machine == id) {
@@ -755,58 +805,109 @@ impl App {
         total
     }
 
-    /// Looks up the spend of the machine's current sandbox. A failed lookup keeps the last known
-    /// figures, never a fake zero.
-    async fn refresh_spend(&self, machine: &MachineRuntime) {
-        if machine.power() == Power::Missing {
-            return;
-        }
-        let boat = &self.shared.boat;
-        let sandbox = machine.sandbox_id();
-        // Before the lookup: one a stop overtakes must not pass for its final figures. Its
-        // periods from the same instant, or one spanning midnight files under the day before.
-        let now = chrono::Local::now();
-        let at = now.timestamp();
-        let (day, month) = periods(now);
-        let Ok((today, this_month)) = tokio::try_join!(boat.usage_since(&sandbox, day), boat.usage_since(&sandbox, month))
-        else {
-            return;
-        };
-        let spend = Spend {
-            machine: machine.id(),
-            at,
-            day,
-            today: today.dollars,
-            awake_secs_today: today.seconds,
-            month: this_month.dollars,
-        };
-        // A slower lookup that started earlier must not overwrite a newer one's figures.
-        let mut all = self.spend.lock().unwrap();
-        if all.get(&sandbox).is_none_or(|s| s.at <= at) {
-            all.insert(sandbox, spend);
-        }
+    /// Counts usage row `id` (an instance, a snapshot) in the totals from the next lookup on,
+    /// under `machine` (empty: none, such as the template).
+    pub fn track_spend(&self, id: &str, machine: &str) {
+        let (day, _) = periods(chrono::Utc::now());
+        let blank = Spend { machine: machine.to_owned(), at: 0, day, today: 0.0, awake_secs_today: 0, month: 0.0 };
+        self.spend.lock().unwrap().entry(id.to_owned()).or_insert(blank);
     }
 
+    /// Looks up this month's and today's usage (Agent37 bills by UTC day, settling within 2 h). A
+    /// failed lookup keeps the last known figures, never a fake zero.
     pub async fn refresh_costs(&self) {
-        let boat = &self.shared.boat;
-        for m in self.machines() {
-            // Stopped since the last lookup: it spent nothing since.
-            let settled = m.power() == Power::Stopped
-                && m.stopped_at().is_some_and(|stop| {
-                    self.spend.lock().unwrap().get(&m.sandbox_id()).is_some_and(|s| s.at > stop.timestamp())
-                });
-            if !settled {
-                self.refresh_spend(&m).await;
+        let now = chrono::Utc::now();
+        let today = now.date_naive();
+        let first = chrono::Datelike::with_day(&today, 1).unwrap_or(today);
+        let a37 = &self.shared.a37;
+        let (day_rows, month_rows) = match tokio::try_join!(a37.usage(today, today), a37.usage(first, today)) {
+            Ok(rows) => rows,
+            Err(e) => return tracing::warn!("reading usage: {e:#}"),
+        };
+        // What is this app's: its machines, what it deleted, and the template's snapshot.
+        let mut ours: HashMap<String, String> =
+            self.spend.lock().unwrap().iter().map(|(id, s)| (id.clone(), s.machine.clone())).collect();
+        ours.extend(self.machines().iter().map(|m| (m.id(), m.id())));
+        ours.extend(self.doomed.lock().unwrap().iter().filter_map(|d| d.instance.clone()).map(|id| (id.clone(), id)));
+        if let Some(t) = self.template() {
+            ours.insert(t.snapshot_id, String::new());
+        }
+        let (day, month) = periods(now);
+        let mut spend = self.spend.lock().unwrap();
+        for (id, machine) in ours {
+            let (d, m) = (day_rows.row(&id), month_rows.row(&id));
+            if d.is_none() && m.is_none() && !spend.contains_key(&id) {
+                continue;
             }
+            let row = Spend {
+                machine,
+                at: now.timestamp(),
+                day,
+                today: d.map_or(0.0, |r| pricing::usd(r.total_micros)),
+                awake_secs_today: d.map_or(0, |r| r.awake_minutes.max(0) as u64 * 60),
+                month: m.map_or(0.0, |r| pricing::usd(r.total_micros)),
+            };
+            spend.insert(id, row);
         }
-        let (_, month) = periods(chrono::Local::now());
-        self.spend.lock().unwrap().retain(|_, s| s.day >= month);
-        if let Ok(starts) = boat.starts().await {
-            *self.starts.lock().unwrap() = starts;
-        }
+        spend.retain(|_, s| s.day >= month);
+        drop(spend);
         *self.costs_at.lock().unwrap() = Some(Instant::now());
         self.shared.persist();
         self.shared.changed();
+    }
+
+    // For the base env module: what it needs of the app.
+
+    pub fn a37(&self) -> &Client {
+        &self.shared.a37
+    }
+
+    pub fn ssh(&self) -> &Ssh {
+        &self.shared.ssh
+    }
+
+    pub fn template(&self) -> Option<TemplateRecord> {
+        self.template.lock().unwrap().clone()
+    }
+
+    /// Saved with the state; the template's storage counts in the costs from then on.
+    pub fn set_template(&self, template: Option<TemplateRecord>) {
+        if let Some(t) = &template {
+            self.track_spend(&t.snapshot_id, "");
+        }
+        *self.template.lock().unwrap() = template;
+        self.shared.persist();
+        self.shared.changed();
+    }
+
+    /// The UI's state moved: sent to the panel.
+    pub fn changed(&self) {
+        self.shared.changed();
+    }
+
+    pub fn notify(&self, title: impl Into<String>, body: impl Into<String>) {
+        self.shared.notify(title, body);
+    }
+
+    /// Lets `open_terminal` open instance `id` too, its window titled `title`.
+    pub fn add_terminal(&self, id: &str, title: &str) {
+        self.terminals.write().unwrap().insert(id.to_owned(), title.to_owned());
+    }
+
+    pub fn remove_terminal(&self, id: &str) {
+        self.terminals.write().unwrap().remove(id);
+    }
+
+    /// A shell on a machine (by id or name) or another known instance, in the system terminal.
+    pub fn open_terminal(&self, id: &str) -> Result<()> {
+        let (instance, title) = match self.machine(id) {
+            Ok(m) => (m.id(), format!("t337 · {}", m.record().name)),
+            Err(e) => match self.terminals.read().unwrap().get(id) {
+                Some(title) => (id.to_owned(), title.clone()),
+                None => return Err(e),
+            },
+        };
+        self.shared.ssh.open_terminal(&instance, &title)
     }
 }
 
@@ -820,15 +921,11 @@ fn local_time(t: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
-/// Starts of `now`'s local day and month, unix seconds.
-fn periods(now: chrono::DateTime<chrono::Local>) -> (i64, i64) {
-    use chrono::{Datelike, Local, TimeZone};
+/// Starts of `now`'s UTC day and month, unix seconds: Agent37's usage periods.
+fn periods(now: chrono::DateTime<chrono::Utc>) -> (i64, i64) {
+    use chrono::{Datelike, TimeZone, Utc};
     let start = |day| {
-        Local
-            .with_ymd_and_hms(now.year(), now.month(), day, 0, 0, 0)
-            .single()
-            .map(|t| t.timestamp())
-            .unwrap_or_default()
+        Utc.with_ymd_and_hms(now.year(), now.month(), day, 0, 0, 0).single().map(|t| t.timestamp()).unwrap_or_default()
     };
     (start(now.day()), start(1))
 }
@@ -842,6 +939,13 @@ fn usage(spend: &Spend, day: i64, month: i64) -> MachineUsage {
         month: if spend.day >= month { spend.month } else { 0.0 },
         awake_secs_today: if today { spend.awake_secs_today } else { 0 },
     }
+}
+
+/// A create's tag: unique across launches and computers.
+fn random_tag() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    (0..16).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.gen_range(0..36)])).collect()
 }
 
 /// What the details view (and agents) show about one machine, beyond its MachineView.
@@ -907,7 +1011,9 @@ fn view(m: &MachineRuntime) -> MachineView {
     };
     use MachineState::*;
     let (state, detail) = match (m.power(), &watchdog) {
-        (Power::Missing, _) => (Missing, "Deleted on Boat".to_owned()),
+        (Power::Missing, _) => (Missing, "Deleted on Agent37".to_owned()),
+        _ if m.resizing().is_some_and(|r| r.disk) => (Waking, "Growing its disk · back in a few seconds".to_owned()),
+        _ if m.resizing().is_some() => (Waking, "Resizing · back in a few seconds".to_owned()),
         (Power::Running, Some(w)) if w.agents_unknown => (Working, "T3 not answering · stays up 30m max".to_owned()),
         (Power::Running, Some(w)) if w.cpu_busy => (Working, "Working · busy CPU".to_owned()),
         (Power::Running, Some(w)) if w.busy => (Working, working_line(w.working_threads, w.working_subagents)),
@@ -933,6 +1039,10 @@ fn view(m: &MachineRuntime) -> MachineView {
             Some(due) => (Asleep, format!("Asleep · wakes {} for scheduled work", local_time(due))),
             None => (Asleep, "Asleep".to_owned()),
         },
+        (Power::Failed, _) => {
+            let why = m.instance().and_then(|i| i.status_reason).and_then(|r| r.message);
+            (Unknown, why.map_or("Failed on Agent37 · Wake to retry".to_owned(), |w| format!("Failed on Agent37: {w}")))
+        }
         (Power::Unknown, _) => (Unknown, "Checking".to_owned()),
     };
     let running_watchdog = watchdog.as_ref().filter(|_| m.power() == Power::Running);
@@ -966,6 +1076,9 @@ fn view(m: &MachineRuntime) -> MachineView {
         keep_awake_forever: running_watchdog.is_some_and(|w| w.keep_awake_forever),
         waiting: running_watchdog.is_some_and(|w| w.waiting_threads > 0),
         connect: r.connect,
+        disk: m.disk_view(),
+        github: r.github,
+        from_template: r.from_template,
     }
 }
 
@@ -999,16 +1112,35 @@ fn human_secs(s: u64) -> String {
     }
 }
 
+/// Opens an `https:` page in the default browser; nothing else (the UI's links, a sign-in's page).
+pub fn open_web_page(url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url).map_err(|_| anyhow!("not a web address: {url}"))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        bail!("t337 opens only https pages");
+    }
+    open_url(parsed.as_str())
+}
+
+/// Tests open nothing: what they would have opened is kept here.
+#[cfg(test)]
+pub static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn open_url(url: &str) -> Result<()> {
+    OPENED.lock().unwrap().push(url.to_owned());
+    Ok(())
+}
+
 /// On Linux through GLib, as `gio open` does: `xdg-open` outside GNOME and KDE takes a scheme
 /// with a digit in it, like `t3code:`, for a file name.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub fn open_url(url: &str) -> Result<()> {
     use gtk::gio;
     gio::AppInfo::launch_default_for_uri(url, None::<&gio::AppLaunchContext>)
         .map_err(|e| anyhow::anyhow!("could not open {url}: {e}"))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(test)))]
 pub fn open_url(url: &str) -> Result<()> {
     let status = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).status()
@@ -1023,153 +1155,4 @@ pub fn open_url(url: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn valid_name() {
-        for ok in ["dev", "0", "a-b-", &"a".repeat(32)] {
-            assert!(super::valid_name(ok), "{ok}");
-        }
-        for bad in ["", "-dev", "Dev", "my dev", "dév", &"a".repeat(33)] {
-            assert!(!super::valid_name(bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn spend_counts_only_in_its_periods() {
-        let spend =
-            crate::store::Spend { machine: "m".into(), at: 100, day: 100, today: 1.0, awake_secs_today: 60, month: 5.0 };
-        let same_day = super::usage(&spend, 100, 0);
-        assert_eq!((same_day.today, same_day.awake_secs_today, same_day.month), (1.0, 60, 5.0));
-        let later_day = super::usage(&spend, 200, 0);
-        assert_eq!((later_day.today, later_day.awake_secs_today, later_day.month), (0.0, 0, 5.0));
-        let later_month = super::usage(&spend, 300, 300);
-        assert_eq!((later_month.today, later_month.month), (0.0, 0.0));
-    }
-
-    /// A Boat CLI that logs each call. `list` fails while `list-down` exists; `bx_a` deletes once
-    /// `up` exists, `bx_ghost` (never listed) always, `bx_stuck` (always listed) never.
-    #[cfg(unix)]
-    const FLAKY_BOAT: &str = r#"#!/bin/sh
-d=$(dirname "$0"); shift
-echo "$*" >> "$d/log"
-case "$1" in
-  list) [ -f "$d/list-down" ] && exit 1
-    a='{"id":"bx_a","state":"running"},'; [ -f "$d/bx_a-gone" ] && a=
-    echo "{\"pageInfo\":{\"hasMore\":false},\"sandboxes\":[$a{\"id\":\"bx_stuck\",\"state\":\"error\"}]}" ;;
-  delete) case "$2" in
-    bx_a) [ -f "$d/up" ] || { echo 'Boat is down' >&2; exit 1; }; touch "$d/bx_a-gone" ;;
-    bx_ghost|bx_new) ;;
-    *) echo 'Boat is down' >&2; exit 1 ;;
-  esac; echo '{}' ;;
-  snapshots) a='{"name":"snap-a"},'; [ -f "$d/snap-a-rm" ] && a=
-    echo "{\"named\":[$a{\"name\":\"snap-b\"}]}" ;;
-  snapshot) touch "$d/$3-rm"; echo '{"status":"deleted"}' ;;
-  *) exit 1 ;;
-esac
-"#;
-
-    #[cfg(unix)]
-    async fn until(what: &str, done: impl Fn() -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !done() {
-            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
-
-    /// What a quit left to delete is deleted at the next launch, kept through refused deletes and
-    /// failed lists, and dropped only once Boat's list confirms it gone after a delete, even one
-    /// the list never showed. A pair's snapshot waits for its own sandbox only, a sandbox for a
-    /// save of it. A create the quit interrupted goes with the snapshot its watchdog may have saved.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn reaper_deletes_until_boat_confirms() {
-        use crate::store::Doomed;
-        use std::os::unix::fs::PermissionsExt;
-        let pair = |sandbox: Option<&str>, snapshot: Option<&str>| Doomed {
-            sandbox: sandbox.map(Into::into),
-            snapshot: snapshot.map(Into::into),
-        };
-        let dir = std::env::temp_dir().join(format!("t337-reaper-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("boat");
-        std::fs::write(&bin, FLAKY_BOAT).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(dir.join("list-down"), "").unwrap();
-        let store = crate::store::Store::new(&dir);
-        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let launch = || {
-            let t3 = crate::t3desktop::T3Desktop::at(dir.join("t3"));
-            super::App::new(crate::boat::Boat::at(bin.clone()), t3, dir.clone(), events.clone()).unwrap()
-        };
-
-        // The launch that quits: two deleted machines and a create past its sandbox. Its reaper
-        // starts with nothing to do and is never woken.
-        let quit = launch();
-        quit.doomed.lock().unwrap().extend([pair(Some("bx_a"), Some("snap-a")), pair(Some("bx_stuck"), Some("snap-b"))]);
-        let port = super::FIRST_PORT;
-        quit.creating.lock().unwrap().push(super::Creating { name: "new".into(), step: String::new(), port, sandbox: Some("bx_new".into()) });
-        quit.save();
-        // `pendingSandboxes` as an older state file has it.
-        let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
-        state["pendingSandboxes"] = serde_json::json!(["bx_ghost"]);
-        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
-
-        let app = launch();
-        let doomed = || app.doomed.lock().unwrap().clone();
-        let log = || std::fs::read_to_string(dir.join("log")).unwrap_or_default();
-        let ran = |call: &str| log().lines().any(|l| l == call);
-
-        // Launch pass: the sandbox list fails, every delete still runs, nothing is dropped.
-        until("the first pass", || ran("delete bx_ghost --yes")).await;
-        for call in ["delete bx_a --yes", "delete bx_stuck --yes", "delete bx_new --yes"] {
-            assert!(ran(call), "{call} despite the failed list");
-        }
-        assert!(!log().contains("snapshot rm"), "snapshots wait for their sandboxes");
-        let all = vec![
-            pair(Some("bx_a"), Some("snap-a")),
-            pair(Some("bx_stuck"), Some("snap-b")),
-            pair(Some("bx_new"), Some("t337-new-bx-new")),
-            pair(Some("bx_ghost"), None),
-        ];
-        assert_eq!(doomed(), all, "all kept after refused deletes and a failed list");
-        app.save();
-        assert_eq!(store.load().unwrap().doomed, all, "saved for the next launch");
-
-        // Boat is back: the list confirms the two sandboxes it never showed, so the interrupted
-        // create's snapshot goes now; `bx_a` is deleted now.
-        std::fs::remove_file(dir.join("list-down")).unwrap();
-        std::fs::write(dir.join("up"), "").unwrap();
-        app.reaper.notify_one();
-        until("ghost and new confirmed", || doomed().len() == 3).await;
-        assert_eq!(doomed()[2], pair(None, Some("t337-new-bx-new")));
-        assert!(ran("snapshot rm t337-new-bx-new"));
-        assert!(dir.join("bx_a-gone").exists());
-        assert!(!ran("snapshot rm snap-a"), "kept until Boat's list confirms its sandbox gone");
-
-        // `bx_a` confirmed: its snapshot goes, though `bx_stuck` still holds its own. The list
-        // confirms the snapshot it never showed.
-        app.reaper.notify_one();
-        let stuck = pair(Some("bx_stuck"), Some("snap-b"));
-        until("bx_a and the new snapshot confirmed", || doomed() == [pair(None, Some("snap-a")), stuck.clone()]).await;
-        assert!(ran("snapshot rm snap-a"));
-        app.reaper.notify_one();
-        until("snap-a confirmed", || doomed().len() == 1).await;
-        assert_eq!(doomed(), [stuck]);
-        assert!(!ran("snapshot rm snap-b"), "a stuck sandbox holds back its own snapshot");
-
-        // A sandbox whose snapshot is being saved waits for the save.
-        app.shared.saving.lock().unwrap().insert("bx_saving".into());
-        app.doomed.lock().unwrap().push(pair(Some("bx_saving"), Some("snap-s")));
-        app.reap_pass(&mut super::HashMap::new()).await;
-        assert!(!ran("delete bx_saving --yes"), "deleted only once its save ends");
-        app.shared.saving.lock().unwrap().clear();
-        app.reap_pass(&mut super::HashMap::new()).await;
-        assert!(ran("delete bx_saving --yes"));
-        app.doomed.lock().unwrap().retain(|d| d.sandbox.as_deref() != Some("bx_saving"));
-        app.save();
-        assert_eq!(store.load().unwrap().doomed, doomed());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

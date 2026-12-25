@@ -186,7 +186,8 @@ impl T3Desktop {
         self.authorized(|origin, token| {
             let payload = payload.clone();
             async move {
-                upstream::call(&origin, &token, tag, payload).await.map_err(|e| {
+                let local = upstream::Endpoint { url: origin, token, edge_key: None };
+                upstream::call(&local, tag, payload).await.map_err(|e| {
                     let rejected = e.chain().any(|c| {
                         matches!(c.downcast_ref(), Some(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 401)
                     });

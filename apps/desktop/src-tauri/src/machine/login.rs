@@ -1,22 +1,31 @@
-//! A browser sign-in t337 runs on a machine (an agent's, or T3 Connect's): one at a time, shown
-//! on the machine while it runs, kept awake meanwhile, and cancellable. Its job on the machine is
-//! stopped when it ends any other way than done.
+//! A browser sign-in t337 runs on a machine (an agent's, GitHub's, or T3 Connect's): one at a
+//! time, shown on the machine while it runs, kept awake meanwhile, and cancellable. Each is
+//! `tools.sh login <what>` run as a job there (docs/vm-protocol.md); the job is stopped when it
+//! ends any other way than done, and its files removed either way: they hold the sign-in page.
 
+use super::relay::CallbackRelay;
 use super::MachineRuntime;
-use crate::boat::Attached;
-use anyhow::{anyhow, bail, Result};
+use crate::agent37::{bash, Job};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Notify;
+
+/// After the page's address, how long the job gets to say what goes with it (a device code, a
+/// callback to relay): tools.sh prints them right after.
+const PAGE_DETAILS: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginView {
-    /// The agent's T3 instance id, or none for T3 Connect.
+    /// The agent's T3 instance id, "github", or none for T3 Connect.
     pub instance_id: Option<String>,
-    /// The agent's name, or "T3 Connect".
+    /// The agent's name, "GitHub" or "T3 Connect".
     pub name: String,
     pub step: LoginStep,
+    /// The device code to type into the page, when the tool shows one.
+    pub code: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -50,10 +59,43 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// A line `tools.sh login` prints; anything else is ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// The page to open in the browser here.
+    Url(String),
+    /// The code to show beside it.
+    Code(String),
+    /// The CLI's own server waits on this port of the machine's loopback for the browser.
+    Callback(u16),
+    /// ...and is reachable from the edge on this port while the job runs.
+    Relay(u16),
+    Done,
+}
+
+pub fn parse(line: &str) -> Option<Said> {
+    let (word, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+    let rest = rest.trim();
+    Some(match word {
+        "T337_URL" if rest.starts_with("https://") => Said::Url(rest.to_owned()),
+        "T337_CODE" if !rest.is_empty() => Said::Code(rest.to_owned()),
+        "T337_CALLBACK" => Said::Callback(rest.parse().ok()?),
+        "T337_RELAY" => Said::Relay(rest.parse().ok()?),
+        "T337_DONE" => Said::Done,
+        _ => return None,
+    })
+}
+
+/// How long a sign-in may take to reach its page, then to be approved.
+pub(super) struct Timeouts {
+    pub page: Duration,
+    pub approve: Duration,
+}
+
 impl MachineRuntime {
-    /// Wakes the machine and runs `login` on it as its sign-in for `instance_id` (an agent's, none
-    /// for T3 Connect) named `name`, through to what puts the sign-in to use: it ends shown with
-    /// its outcome.
+    /// Wakes the machine and runs `login` on it as its sign-in for `instance_id` (an agent's,
+    /// "github", none for T3 Connect) named `name`, through to what puts the sign-in to use: it
+    /// ends shown with its outcome.
     pub(super) async fn run_login(
         &self,
         instance_id: Option<&str>,
@@ -70,6 +112,7 @@ impl MachineRuntime {
                     instance_id: instance_id.map(str::to_owned),
                     name: name.to_owned(),
                     step: LoginStep::Waking,
+                    code: None,
                 },
                 cancel: Arc::new(Notify::new()),
             });
@@ -87,24 +130,90 @@ impl MachineRuntime {
         result
     }
 
-    /// Runs the sign-in's job on the machine: the bash script `prepare` returns, followed by
-    /// `follow` until the sign-in is done. Preparing and following can be cancelled, starting
-    /// can't: a started job is always known, and stopped unless it was followed to its end.
+    /// Runs `tools.sh login <what>` there as a job and follows it to the end of the sign-in:
+    /// its page opens here, with its code shown and its callback relayed. `prepare` (cancellable,
+    /// as following is) runs first; starting can't be: a started job is always known, and
+    /// stopped unless it was followed to its end.
     pub(super) async fn run_login_job(
         &self,
-        prepare: impl Future<Output = Result<String>>,
-        follow: impl AsyncFnOnce(Attached) -> Result<()>,
+        what: &str,
+        prepare: impl Future<Output = Result<()>>,
+        name: &str,
+        timeouts: Timeouts,
     ) -> Result<()> {
-        let script = self.cancellable(prepare).await?;
-        let (boat, id) = (&self.shared.boat, self.sandbox_id());
-        let pid = boat.exec_detached(&id, &script).await?;
-        let followed = self.cancellable(async { follow(boat.attach(&id, pid)?).await }).await;
+        self.cancellable(prepare).await?;
+        let (a37, id) = (&self.shared.a37, self.id());
+        let mut job = a37.start_job(&id, &format!("exec /root/.t337/tools.sh login {what}")).await?;
+        let followed = self.cancellable(self.follow_login(&mut job, name, &timeouts)).await;
         if followed.is_err()
-            && let Err(e) = boat.kill(&id, pid).await
+            && let Err(e) = a37.exec(&id, &bash(&stop_tree(job.pid()))).await
         {
-            tracing::warn!("stopping the sign-in on {}: {e:#}", self.id());
+            tracing::warn!("stopping the sign-in on {id}: {e:#}");
+        }
+        if let Err(e) = job.remove().await {
+            tracing::debug!("removing the sign-in's files on {id}: {e:#}");
         }
         followed
+    }
+
+    /// Opens the job's page once it said what goes with it, and waits for the approval. A job
+    /// that needs no sign-in (still signed in) ends without a page.
+    async fn follow_login(&self, job: &mut Job, name: &str, timeouts: &Timeouts) -> Result<()> {
+        let failed = || format!("the {name} sign-in failed");
+        let mut url = None;
+        let mut callback = None;
+        let mut relay = None;
+        let mut code = None;
+        let page_by = tokio::time::Instant::now() + timeouts.page;
+        loop {
+            let complete = url.is_some() && (code.is_some() || (callback.is_some() && relay.is_some()));
+            if complete {
+                break;
+            }
+            // Its details come right after the page's address.
+            let wait = if url.is_some() { PAGE_DETAILS } else { page_by.saturating_duration_since(tokio::time::Instant::now()) };
+            let line = match tokio::time::timeout(wait, job.next_line()).await {
+                Ok(line) => line?,
+                Err(_) if url.is_some() => break,
+                Err(_) => bail!("the {name} sign-in did not start on the machine"),
+            };
+            let Some(line) = line else {
+                // Ended: done without a page (signed in already), or failed.
+                job.finish().await.with_context(failed)?;
+                if url.is_none() {
+                    return Ok(());
+                }
+                bail!("the {name} sign-in ended before it was approved");
+            };
+            match parse(&line) {
+                Some(Said::Url(u)) => url = url.or(Some(u)),
+                Some(Said::Code(c)) => code = Some(c),
+                Some(Said::Callback(p)) => callback = Some(p),
+                Some(Said::Relay(p)) => relay = Some(p),
+                Some(Said::Done) => {
+                    job.finish().await.with_context(failed)?;
+                    return Ok(());
+                }
+                None => {}
+            }
+        }
+        let url = url.ok_or_else(|| anyhow!("the {name} sign-in has no page"))?;
+        // The browser's redirect to localhost lands here, and goes on to the machine.
+        let _relay = match (callback, relay) {
+            (Some(port), Some(remote)) => Some(
+                CallbackRelay::start(self, port, remote)
+                    .await
+                    .with_context(|| format!("relaying the {name} sign-in's callback on port {port}"))?,
+            ),
+            (Some(port), None) => bail!("the {name} sign-in waits on port {port} on the machine, which t337 can't reach"),
+            _ => None,
+        };
+        self.set_login_code(code);
+        self.open_login_page(&url)?;
+        tokio::time::timeout(timeouts.approve, job.finish())
+            .await
+            .map_err(|_| anyhow!("the {name} sign-in was not finished in the browser"))?
+            .with_context(failed)
     }
 
     /// Runs `f` until it ends or the running sign-in is cancelled.
@@ -119,10 +228,17 @@ impl MachineRuntime {
     }
 
     /// Opens the sign-in's page here: the user takes it from there.
-    pub(super) fn open_login_page(&self, url: &str) -> Result<()> {
-        crate::app::open_url(url)?;
+    fn open_login_page(&self, url: &str) -> Result<()> {
+        crate::app::open_web_page(url)?;
         self.set_login_step(LoginStep::Browser);
         Ok(())
+    }
+
+    fn set_login_code(&self, code: Option<String>) {
+        if let Some(login) = self.login.lock().unwrap().as_mut() {
+            login.view.code = code;
+        }
+        self.shared.changed();
     }
 
     pub(super) fn set_login_step(&self, step: LoginStep) {
@@ -141,5 +257,63 @@ impl MachineRuntime {
 
     pub fn login_view(&self) -> Option<LoginView> {
         self.login.lock().unwrap().as_ref().map(|l| l.view.clone())
+    }
+}
+
+/// Ends the job `pid` started and everything under it: a CLI under `script` runs in a session
+/// of its own and may outlive a signal to the job's group, keeping its callback port.
+fn stop_tree(pid: u32) -> String {
+    format!(
+        "d() {{ for c in $(ps -o pid= --ppid \"$1\" 2>/dev/null); do echo \"$c\"; d \"$c\"; done; }}; \
+         t=\"$(d {pid}) {pid}\"; kill -TERM $t 2>/dev/null; \
+         for _ in $(seq 1 20); do a=0; for p in $t; do kill -0 \"$p\" 2>/dev/null && a=1; done; [ $a = 1 ] || break; sleep 0.1; done; \
+         kill -KILL $t 2>/dev/null; exit 0"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_a_sign_in_job_says() {
+        assert_eq!(parse("T337_URL https://github.com/login/device"), Some(Said::Url("https://github.com/login/device".into())));
+        assert_eq!(parse("T337_CODE ABCD-1234\r"), Some(Said::Code("ABCD-1234".into())));
+        assert_eq!(parse("T337_CALLBACK 1455"), Some(Said::Callback(1455)));
+        assert_eq!(parse("T337_RELAY 3776"), Some(Said::Relay(3776)));
+        assert_eq!(parse("T337_DONE"), Some(Said::Done));
+        assert_eq!(parse("T337_URL http://insecure.example"), None);
+        assert_eq!(parse("T337_CALLBACK later"), None);
+        assert_eq!(parse("! First copy your one-time code: ABCD-1234"), None);
+        assert_eq!(parse(""), None);
+    }
+
+    /// `ps --ppid` is procps', as on the VM.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stops_a_whole_tree() {
+        // A child in a session of its own, as `script` makes, survives a signal to the group.
+        let mut parent = tokio::process::Command::new("bash")
+            .arg("-c")
+            .arg("setsid sleep 300 & echo $!; wait")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = tokio::io::BufReader::new(parent.stdout.take().unwrap());
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut out, &mut line).await.unwrap();
+        let child: i32 = line.trim().parse().unwrap();
+        let pid = parent.id().unwrap();
+        let status = std::process::Command::new("bash").arg("-c").arg(stop_tree(pid)).status().unwrap();
+        assert!(status.success());
+        let _ = parent.wait().await;
+        // Gone, or a zombie waiting for init to reap it.
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
+            let alive = unsafe { libc::kill(child, 0) } == 0;
+            !alive || stat.contains(") Z ")
+        });
+        assert!(gone, "the detached child is gone too");
     }
 }

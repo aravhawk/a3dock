@@ -1,0 +1,266 @@
+//! Moving a machine onto another size, and growing its disk. Agent37 resizes only an awake VM,
+//! and a resize reboots it cold: T3 restarts, back in about 10 s (the entrypoint's hook starts
+//! it). So both wait for an idle machine: one where an agent works, or waits on the user (the
+//! restart would expire its approval), is resized once it next goes idle.
+
+use super::{provision, DiskUsage, MachineRuntime, Power, WatchdogPhase, WatchdogStatus};
+use crate::agent37::{pricing, Resize, Resources, Status};
+use anyhow::{bail, Result};
+use serde::Serialize;
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+/// Over this full, an idle machine's disk grows by `DISK_STEP_GB`.
+pub const GROW_AT: f64 = 0.80;
+/// Over this full while agents work: the user is warned, as it can't grow mid-run.
+pub const NEARLY_FULL: f64 = 0.95;
+/// A resize that moves the VM to another host finishes on its own; this is plenty.
+const RESIZE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// A resize under way. `disk`: it grows the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resizing {
+    pub disk: bool,
+}
+
+/// The disk as last read, and the warnings the user was given about it.
+#[derive(Debug, Default)]
+pub struct DiskState {
+    pub usage: Option<DiskUsage>,
+    told_nearly_full: bool,
+    told_at_max: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiskWarning {
+    NearlyFull,
+    AtMax,
+    Growing,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskView {
+    pub used_gb: f64,
+    pub size_gb: u32,
+    pub max_gb: u32,
+    pub warning: Option<DiskWarning>,
+}
+
+/// The shape an idle machine is moved onto, if it differs from `current`: the size the user
+/// wants, and a disk grown by a step (up to the maximum) once over `GROW_AT`.
+pub fn plan(wanted: &pricing::Size, current: Resources, usage: Option<DiskUsage>) -> Option<Resize> {
+    let mut to = Resize::default();
+    if (wanted.cpu, wanted.memory_gb) != (current.cpu, current.memory) {
+        to.cpu = Some(wanted.cpu);
+        to.memory = Some(wanted.memory_gb);
+    }
+    if usage.is_some_and(|u| u.fraction() > GROW_AT) && current.disk < provision::MAX_DISK_GB {
+        to.disk = Some((current.disk + provision::DISK_STEP_GB).min(provision::MAX_DISK_GB));
+    }
+    (to != Resize::default()).then_some(to)
+}
+
+/// What the user is told of the disk. `busy`: agents work there, so it can't grow now.
+pub fn warning(size_gb: u32, usage: Option<DiskUsage>, busy: bool, resizing: Option<Resizing>) -> Option<DiskWarning> {
+    if resizing.is_some_and(|r| r.disk) {
+        return Some(DiskWarning::Growing);
+    }
+    let full = usage?.fraction();
+    if size_gb >= provision::MAX_DISK_GB && full > GROW_AT {
+        Some(DiskWarning::AtMax)
+    } else if busy && full > NEARLY_FULL {
+        Some(DiskWarning::NearlyFull)
+    } else {
+        None
+    }
+}
+
+impl MachineRuntime {
+    pub fn resizing(&self) -> Option<Resizing> {
+        *self.resizing.lock().unwrap()
+    }
+
+    /// Its disk for the UI: none until its usage was read once.
+    pub fn disk_view(&self) -> Option<DiskView> {
+        let size_gb = self.instance()?.resources.disk;
+        let usage = self.disk.lock().unwrap().usage?;
+        let busy = self.watchdog_status().is_some_and(|w| w.busy);
+        Some(DiskView {
+            used_gb: (usage.used_bytes as f64 / 1e8).round() / 10.0,
+            size_gb,
+            max_gb: provision::MAX_DISK_GB,
+            warning: warning(size_gb, Some(usage), busy, self.resizing()),
+        })
+    }
+
+    /// New size: an idle machine is moved onto it now, woken first if asleep; a working one, or
+    /// one where an agent waits on the user, once it next goes idle (the run loop).
+    pub async fn resize(&self, size: &str) -> Result<()> {
+        let wanted = provision::size(size)?;
+        if self.record().size != size {
+            self.update_record(|m| m.size = size.to_owned());
+        }
+        let current = self.instance().map(|i| i.resources);
+        if current.is_some_and(|r| (r.cpu, r.memory) == (wanted.cpu, wanted.memory_gb)) {
+            return Ok(());
+        }
+        match self.settled_power().await {
+            Power::Running => {}
+            Power::Stopped | Power::Failed => self.ensure_awake("a resize").await?,
+            Power::Missing => bail!("the machine no longer exists on Agent37"),
+            _ => bail!("still waking; try again in a moment"),
+        }
+        let s = self.watchdog_get("/status?fresh").await?;
+        self.maintain(&s).await;
+        Ok(())
+    }
+
+    /// Applies what waits for an idle machine (a new size, a bigger disk) and warns, once each
+    /// time, of a disk filling up.
+    pub(super) async fn maintain(&self, s: &WatchdogStatus) {
+        let Some(instance) = self.instance().filter(|i| i.status == Status::Running) else { return };
+        let usage = s.disk.or(self.disk.lock().unwrap().usage);
+        self.warn_disk(instance.resources.disk, usage, s.busy);
+        let idle = s.phase == WatchdogPhase::Active && !s.busy && s.waiting_threads == 0;
+        let Ok(wanted) = provision::size(&self.record().size) else { return };
+        let Some(to) = plan(wanted, instance.resources, usage).filter(|_| idle) else { return };
+        if let Err(e) = self.apply_resize(to, s).await {
+            tracing::warn!("resizing {}: {e:#}", self.id());
+            self.shared.notify(format!("{} could not be resized", self.record().name), crate::agent37::plain(&e));
+        }
+    }
+
+    fn warn_disk(&self, size_gb: u32, usage: Option<DiskUsage>, busy: bool) {
+        let warning = warning(size_gb, usage, busy, None);
+        let name = self.record().name;
+        let mut d = self.disk.lock().unwrap();
+        let nearly_full = warning == Some(DiskWarning::NearlyFull);
+        if nearly_full && !d.told_nearly_full {
+            self.shared.notify(
+                format!("{name}'s disk is nearly full"),
+                "Over 95% full while agents work. t337 makes it bigger once they finish; until then, work there may fail.",
+            );
+        }
+        d.told_nearly_full = nearly_full;
+        let at_max = warning == Some(DiskWarning::AtMax);
+        if at_max && !d.told_at_max {
+            self.shared.notify(
+                format!("{name}'s disk is full"),
+                format!("It is at {} GB, the most t337 gives a machine. Free up space there.", provision::MAX_DISK_GB),
+            );
+        }
+        d.told_at_max = at_max;
+    }
+
+    /// Resizes the running machine and waits for T3 to answer again. Under the wake lock: no
+    /// sleep or wake meanwhile. A "keep awake" is taken again after (the reboot ends it).
+    async fn apply_resize(&self, to: Resize, s: &WatchdogStatus) -> Result<()> {
+        let _guard = self.waking.lock().await;
+        if self.power() != Power::Running || self.is_quiet() {
+            return Ok(());
+        }
+        let id = self.id();
+        tracing::info!("resizing {id} to {to:?}");
+        let hold = match (s.keep_awake_forever, s.keep_awake_secs) {
+            (true, _) => Some(None),
+            (false, 0) => None,
+            (false, secs) => Some(Some(secs.div_ceil(60))),
+        };
+        *self.resizing.lock().unwrap() = Some(Resizing { disk: to.disk.is_some() });
+        self.set_power(Power::Starting);
+        let started = Instant::now();
+        let result = async {
+            self.shared.a37.resize(&id, &to).await?;
+            self.until_resized(&to, started).await?;
+            // T3 restarted: what it served may have moved, approvals expired.
+            self.cache.lock().unwrap().bump_epoch();
+            self.wait_ready_or_provision(started).await
+        }
+        .await;
+        *self.resizing.lock().unwrap() = None;
+        if result.is_ok() {
+            // Read again on the next poll: this one is from before the boot.
+            self.disk.lock().unwrap().usage = None;
+            self.send_activity(false).await;
+            if let Some(minutes) = hold
+                && let Err(e) = self.watchdog_post("/keep-awake", json!({ "minutes": minutes })).await
+            {
+                tracing::warn!("keeping {id} awake again after its resize: {e:#}");
+            }
+            self.set_power(Power::Running);
+            tracing::info!("{id} resized in {:?}", started.elapsed());
+        } else {
+            let _ = self.refresh_power().await;
+        }
+        result
+    }
+
+    /// Agent37 reads `updating` until the VM runs on its new shape.
+    async fn until_resized(&self, to: &Resize, started: Instant) -> Result<()> {
+        loop {
+            if let Some(i) = self.shared.a37.instance(&self.id()).await? {
+                let r = i.resources;
+                let shaped = to.cpu.is_none_or(|c| c == r.cpu)
+                    && to.memory.is_none_or(|m| m == r.memory)
+                    && to.disk.is_none_or(|d| d <= r.disk);
+                *self.instance.lock().unwrap() = Some(i.clone());
+                if shaped && i.status == Status::Running {
+                    return Ok(());
+                }
+            } else {
+                bail!("the machine no longer exists on Agent37");
+            }
+            if started.elapsed() > RESIZE_TIMEOUT {
+                bail!("Agent37 is still resizing the machine");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(used_gb: u64, size_gb: u64) -> Option<DiskUsage> {
+        let gb = 1_000_000_000;
+        Some(DiskUsage { used_bytes: used_gb * gb, avail_bytes: (size_gb - used_gb) * gb, size_bytes: size_gb * gb })
+    }
+
+    fn shape(cpu: u32, memory: u32, disk: u32) -> Resources {
+        Resources { cpu, memory, disk }
+    }
+
+    #[test]
+    fn grows_the_disk_by_a_step_up_to_the_maximum() {
+        let small = &pricing::SMALL;
+        assert_eq!(plan(small, shape(2, 4, 10), usage(7, 10)), None, "70% full: fine");
+        assert_eq!(plan(small, shape(2, 4, 10), usage(9, 10)), Some(Resize { disk: Some(15), ..Default::default() }));
+        assert_eq!(plan(small, shape(2, 4, 28), usage(25, 28)), Some(Resize { disk: Some(30), ..Default::default() }), "capped");
+        assert_eq!(plan(small, shape(2, 4, 30), usage(29, 30)), None, "at the maximum");
+        assert_eq!(plan(small, shape(2, 4, 10), None), None, "unknown usage");
+    }
+
+    #[test]
+    fn moves_onto_the_wanted_size_with_the_disk_in_one_go() {
+        let large = &pricing::LARGE;
+        assert_eq!(plan(large, shape(2, 4, 10), usage(1, 10)), Some(Resize { cpu: Some(4), memory: Some(8), disk: None }));
+        assert_eq!(plan(large, shape(2, 4, 10), usage(9, 10)), Some(Resize { cpu: Some(4), memory: Some(8), disk: Some(15) }));
+        assert_eq!(plan(large, shape(4, 8, 10), usage(1, 10)), None);
+    }
+
+    #[test]
+    fn warns_of_a_full_disk() {
+        let growing = Some(Resizing { disk: true });
+        assert_eq!(warning(10, usage(9, 10), false, growing), Some(DiskWarning::Growing));
+        assert_eq!(warning(10, usage(10, 10), true, None), Some(DiskWarning::NearlyFull), "can't grow mid-run");
+        assert_eq!(warning(10, usage(9, 10), true, None), None, "90% while working: grows once idle");
+        assert_eq!(warning(10, usage(10, 10), false, None), None, "idle: it grows instead");
+        assert_eq!(warning(30, usage(25, 30), false, None), Some(DiskWarning::AtMax));
+        assert_eq!(warning(30, usage(29, 30), true, None), Some(DiskWarning::AtMax));
+        assert_eq!(warning(30, usage(20, 30), true, None), None);
+        assert_eq!(warning(10, None, true, None), None);
+    }
+}

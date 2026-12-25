@@ -233,7 +233,7 @@ login_device() {
 }
 
 # A login that hands its page (with a localhost redirect) to $BROWSER: the hook passes it here
-# through a fifo, as t3boat did. The page's redirect lands on the CLI's own server on the VM;
+# through a fifo. The page's redirect lands on the CLI's own server on the VM;
 # a relay makes that reachable through the edge for the app to forward a laptop port to.
 login_browser() {
   local name="$1" command="$2" raw="$JOBS/$1.raw" fifo="$JOBS/$1.url" hook="$JOBS/$1.browser" pid url port relay=''

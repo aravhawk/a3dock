@@ -1,9 +1,9 @@
-//! Creating and upgrading machines: everything that runs on the sandbox goes through
-//! `provision.sh`, which is idempotent.
+//! Creating and upgrading machines: everything that runs on the VM goes through `provision.sh`,
+//! which is idempotent. docs/vm-protocol.md is the contract.
 
-use crate::boat::Boat;
+use crate::agent37::{self, pricing, Client, Instance, NewInstance};
 use crate::proxy::auth::random_token;
-use crate::store::Machine;
+use crate::store::{Machine, TemplateRecord};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use serde::Deserialize;
@@ -12,13 +12,27 @@ const PROVISION_SH: &str = include_str!("provision.sh");
 const WATCHDOG_MJS: &str = include_str!("watchdog.mjs");
 pub const BOOT_SH: &str = include_str!("boot.sh");
 pub const TOOLS_SH: &str = include_str!("tools.sh");
-const T3_PORT: u16 = 3773;
-const WATCHDOG_PORT: u16 = 3774;
+pub const T3_PORT: u16 = 3773;
+pub const WATCHDOG_PORT: u16 = 3774;
+/// The watchdog's keepalive: the one port with a public URL, serving nothing but `/keepalive`.
+pub const KEEPALIVE_PORT: u16 = 3775;
+/// Where a browser sign-in's callback is reachable from the edge while it runs.
+pub const RELAY_PORT: u16 = 3776;
+/// What machines start from without a template.
+pub const BASE_TEMPLATE: &str = "agent37-ubuntu";
+/// Agent37's minimum: the VM sleeps this long after the watchdog stops its keepalive pings.
+pub const IDLE_TIMEOUT_SECS: u64 = 300;
+/// Disks grow by this, while idle, up to `MAX_DISK_GB`.
+pub const DISK_STEP_GB: u32 = 5;
+pub const MAX_DISK_GB: u32 = 30;
+/// A fresh install takes ~25 s; T3's download may be slow.
+const PROVISION_TIMEOUT_SECS: u64 = 600;
 
 /// Identifies the provisioning scripts; a machine provisioned with others gets them on wake, or
 /// in place while it runs.
 pub fn revision() -> String {
-    let hash = fnv1a(PROVISION_SH.bytes().chain(WATCHDOG_MJS.bytes()).chain(SLEEP_AFTER_SECS.to_string().bytes()));
+    let scripts = [PROVISION_SH, BOOT_SH, WATCHDOG_MJS, TOOLS_SH];
+    let hash = fnv1a(scripts.iter().flat_map(|s| s.bytes()).chain(SLEEP_AFTER_SECS.to_string().bytes()));
     format!("{hash:016x}")
 }
 
@@ -34,7 +48,7 @@ pub struct Provisioned {
     pub upstream_token: Option<String>,
 }
 
-/// Machine sizes, as Boat sells them.
+/// A size t337 offers, as the UI lists it.
 #[derive(Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SizeInfo {
@@ -43,68 +57,74 @@ pub struct SizeInfo {
     pub hourly: f64,
 }
 
-pub const SIZES: &[SizeInfo] = &[
-    SizeInfo { id: "small", spec: "2 vCPU · 4 GB", hourly: 0.018 },
-    SizeInfo { id: "default", spec: "4 vCPU · 8 GB", hourly: 0.036 },
-    SizeInfo { id: "large", spec: "8 vCPU · 16 GB", hourly: 0.072 },
-];
+pub fn sizes() -> Vec<SizeInfo> {
+    pricing::SIZES.iter().map(|s| SizeInfo { id: s.id, spec: s.spec, hourly: s.hourly() }).collect()
+}
 
-pub fn size(id: &str) -> Result<&'static SizeInfo> {
-    SIZES.iter().find(|s| s.id == id).ok_or_else(|| anyhow!("unknown size {id}"))
+pub fn size(id: &str) -> Result<&'static pricing::Size> {
+    pricing::size(id).ok_or_else(|| anyhow!("unknown size {id}; t337 offers small and large"))
 }
 
 /// How long a machine stays up after the last agent turn and the last action through t337.
-/// Long enough to read a result and type a follow-up without waiting for a wake; a wake soon
-/// after is quick, as Boat usually keeps the stopped VM about 10 minutes.
+/// Long enough to read a result and type a follow-up without waiting for a wake, though a wake
+/// takes about a second.
 pub const SLEEP_AFTER_SECS: u64 = 180;
 
-/// The machine's sandbox, as Boat lists it.
-pub fn sandbox_name(name: &str) -> String {
+/// The machine's VM, as Agent37's dashboard lists it.
+pub fn instance_name(name: &str) -> String {
     format!("t337 · {name}")
 }
 
-/// The saved snapshot replaced at every sleep. Boat deletes a stopped sandbox's
-/// disk after 14 days; this stays, so the machine can be restored from it. Unique per machine,
-/// whoever else uses the Boat account. Boat takes lowercase letters, digits and dashes.
-pub fn snapshot_name(name: &str, machine_id: &str) -> String {
-    let id: String = machine_id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-    format!("t337-{name}-{id}")
+/// What `provision.sh` needs to set a machine up or upgrade it.
+pub struct Setup<'a> {
+    pub instance: &'a str,
+    pub name: &'a str,
+    /// None: live, T3 is left as it runs, neither installed nor restarted.
+    pub t3_version: Option<&'a str>,
+    pub watchdog_secret: &'a str,
+    pub keepalive_url: &'a str,
+    pub mint_upstream_token: bool,
 }
 
-/// Copies the scripts over as a file (the watchdog secret must not appear in any command line)
-/// and runs `provision.sh`. No T3 version: T3 is left as it runs, neither installed nor restarted.
-pub async fn run(
-    boat: &Boat,
-    sandbox_id: &str,
-    name: &str,
-    t3_version: Option<&str>,
-    watchdog_secret: &str,
-    snapshot: &str,
-    mint_upstream_token: bool,
-) -> Result<Provisioned> {
+/// The one script `run` uploads: it writes the four scripts into a temp dir and runs
+/// `provision.sh` with the secrets in its environment, never in a command line. It deletes
+/// itself.
+fn script(s: &Setup) -> Result<String> {
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
-    let script = format!(
+    Ok(format!(
         "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\" \"$0\"' EXIT\n\
-         echo {p} | base64 -d > \"$d/provision.sh\"; echo {w} | base64 -d > \"$d/watchdog.mjs\"\n\
-         T337_SECRET={s} bash \"$d/provision.sh\" {v} {sleep} {snapshot} {mint} {name} {sandbox}\n",
+         echo {p} | base64 -d > \"$d/provision.sh\"\n\
+         echo {b} | base64 -d > \"$d/boot.sh\"\n\
+         echo {w} | base64 -d > \"$d/watchdog.mjs\"\n\
+         echo {t} | base64 -d > \"$d/tools.sh\"\n\
+         T337_SECRET={secret} T337_KEEPALIVE_URL={keepalive} bash \"$d/provision.sh\" {v} {sleep} {mint} {name} {instance} {idle}\n",
         p = b64(PROVISION_SH),
+        b = b64(BOOT_SH),
         w = b64(WATCHDOG_MJS),
-        v = shell_word(t3_version.unwrap_or("-"))?,
-        s = shell_word(watchdog_secret)?,
+        t = b64(TOOLS_SH),
+        secret = shell_word(s.watchdog_secret)?,
+        keepalive = agent37::shell_quote(s.keepalive_url),
+        v = shell_word(s.t3_version.unwrap_or("-"))?,
         sleep = SLEEP_AFTER_SECS,
-        snapshot = shell_word(snapshot)?,
-        mint = u8::from(mint_upstream_token),
-        name = shell_word(name)?,
-        sandbox = shell_word(sandbox_id)?,
-    );
-    let name = format!("t337-provision-{}.sh", random_token());
-    let local = std::env::temp_dir().join(&name);
-    crate::store::write_private(&local, script.as_bytes())?;
-    let remote = format!("/tmp/{name}");
-    let uploaded = boat.upload(sandbox_id, &local, &remote).await;
-    let _ = std::fs::remove_file(&local);
-    uploaded?;
-    let out = boat.exec_ok(sandbox_id, &format!("bash {remote}"), 600).await?;
+        mint = u8::from(s.mint_upstream_token),
+        name = shell_word(s.name)?,
+        instance = shell_word(s.instance)?,
+        idle = IDLE_TIMEOUT_SECS,
+    ))
+}
+
+/// Uploads the scripts as a file (the watchdog secret must not appear in any command line) and
+/// runs `provision.sh`, once: a retried exec returns the first run's result.
+pub async fn run(a37: &Client, s: &Setup<'_>) -> Result<Provisioned> {
+    let run = format!("t337-provision-{}", random_token());
+    let remote = format!("/tmp/{run}.sh");
+    a37.upload(s.instance, script(s)?.as_bytes(), &remote, 0o600).await?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(PROVISION_TIMEOUT_SECS),
+        a37.exec_named_ok(s.instance, &format!("bash {remote}"), &run),
+    )
+    .await
+    .map_err(|_| anyhow!("provisioning the machine took over {} minutes", PROVISION_TIMEOUT_SECS / 60))??;
     let line = out
         .lines()
         .rev()
@@ -113,70 +133,102 @@ pub async fn run(
     Ok(serde_json::from_str(line)?)
 }
 
-/// Downloads and unpacks T3 `t3_version` on a running machine without switching to it, so the
-/// wake that moves the machine there only switches and restarts T3: T3's installer keeps each
-/// version apart and skips one already there. Its launcher goes to a folder of t337's own, as
-/// T3 removes a version no launcher points at when it starts. One per wake: a machine kept awake
-/// across releases would pile them up, as T3 prunes only as it starts; the wake removes the
-/// launcher and installs the version it wants.
-pub async fn stage(boat: &Boat, sandbox_id: &str, t3_version: &str) -> Result<()> {
-    let script = format!(
-        "set -o pipefail; [ -e \"$HOME/.t337/staged/t3\" ] || curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION={v} T3CODE_INSTALL_BIN_DIR=\"$HOME/.t337/staged\" sh",
-        v = shell_word(t3_version)?,
-    );
-    boat.exec_ok(sandbox_id, &script, 600).await.map(drop)
+/// Downloads T3 `t3_version` beside the running one, so the wake that moves the machine there
+/// only switches and restarts T3. One per wake: T3 prunes old versions only as it starts.
+pub async fn stage(a37: &Client, instance: &str, t3_version: &str) -> Result<()> {
+    a37.exec_ok(instance, &format!("/root/.t337/tools.sh stage-t3 {}", shell_word(t3_version)?)).await.map(drop)
 }
 
 /// Only `[A-Za-z0-9._-]` reaches the remote shell.
 fn shell_word(s: &str) -> Result<&str> {
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+    if s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
         bail!("unsafe value for the remote shell: {s}");
     }
     Ok(s)
 }
 
-/// Hosts the T3 server's and the watchdog's ports publicly: their URLs, in that order.
-/// Idempotent: hosting again keeps the URLs.
-pub async fn host(boat: &Boat, sandbox_id: &str) -> Result<(String, String)> {
-    tokio::try_join!(boat.host_public(sandbox_id, T3_PORT), boat.host_public(sandbox_id, WATCHDOG_PORT))
+/// The keepalive port's public URL: made now, or read back when it exists already.
+pub async fn keepalive_url(a37: &Client, instance: &str) -> Result<String> {
+    match a37.create_public_port(instance, KEEPALIVE_PORT, Some("t337 keepalive")).await {
+        Ok(port) => Ok(port.url),
+        Err(e) if agent37::is_code(&e, "public_port_exists") => a37
+            .public_ports(instance)
+            .await?
+            .into_iter()
+            .find(|p| p.port == KEEPALIVE_PORT)
+            .map(|p| p.url)
+            .ok_or_else(|| anyhow!("Agent37 has a keepalive port for the machine but won't show it")),
+        Err(e) => Err(e.context("opening the machine's keepalive port")),
+    }
 }
 
-/// Creates a new machine end to end. Takes about a minute, most of it Boat and the T3 install.
-/// On failure after `created`, the caller deletes the sandbox.
+/// What a new machine is made of.
+pub struct NewMachine<'a> {
+    pub name: &'a str,
+    pub size: &'a str,
+    /// Its base env template; none: plain Ubuntu.
+    pub template: Option<&'a TemplateRecord>,
+    pub t3_version: &'a str,
+    pub local_port: u16,
+    /// `metadata.app`: how t337 knows its instances among the workspace's.
+    pub app_tag: &'a str,
+    /// `metadata.machine`, and the create's idempotency key: finds the instance of a create
+    /// whose answer never came.
+    pub machine_tag: &'a str,
+}
+
+/// The instance a new machine asks for.
+pub fn new_instance(m: &NewMachine) -> Result<NewInstance> {
+    let disk = m.template.map_or(pricing::DEFAULT_DISK_GB, |t| t.disk_gb.max(pricing::DEFAULT_DISK_GB));
+    let template = m.template.map_or(BASE_TEMPLATE, |t| t.name.as_str());
+    let mut new = NewInstance::vm(template, size(m.size)?.resources(disk));
+    if m.template.is_some() {
+        // A snapshot carries its own type.
+        new.kind = None;
+    }
+    new.name = Some(instance_name(m.name));
+    new.metadata = Some(serde_json::json!({ "app": m.app_tag, "machine": m.machine_tag }));
+    new.auto_sleep = true;
+    new.idle_timeout_seconds = Some(IDLE_TIMEOUT_SECS);
+    new.auto_wake = Some(true);
+    Ok(new)
+}
+
+/// Creates a new machine end to end: the VM, its keepalive URL, then T3 and the watchdog. About
+/// half a minute, most of it T3's install. On failure after `created`, the caller deletes the
+/// instance.
 pub async fn create(
-    boat: &Boat,
-    name: &str,
-    size: &str,
-    t3_version: &str,
-    local_port: u16,
-    created: impl FnOnce(&str),
+    a37: &Client,
+    m: &NewMachine<'_>,
+    created: impl FnOnce(&Instance),
     progress: impl Fn(&str),
 ) -> Result<Machine> {
-    self::size(size)?;
-    progress("Creating sandbox on Boat");
-    let id = boat
-        .create(&sandbox_name(name), size, None)
-        .await
-        .context("creating the Boat sandbox")?;
-    created(&id);
+    let new = new_instance(m)?;
+    progress("Creating the VM on Agent37");
+    let instance = a37.create_instance(&new, m.machine_tag).await.context("creating the machine on Agent37")?;
+    created(&instance);
+    let id = instance.id.as_str();
+    let keepalive = keepalive_url(a37, id).await?;
     progress("Installing T3 Code");
     let secret = random_token();
-    let provisioned = run(boat, &id, name, Some(t3_version), &secret, &snapshot_name(name, &id), true).await?;
-    progress("Opening the machine's address");
-    let (upstream_url, watchdog_url) = host(boat, &id).await?;
+    let setup = Setup {
+        instance: id,
+        name: m.name,
+        t3_version: Some(m.t3_version),
+        watchdog_secret: &secret,
+        keepalive_url: &keepalive,
+        mint_upstream_token: true,
+    };
+    let provisioned = run(a37, &setup).await?;
     Ok(Machine {
-        id: id.clone(),
-        sandbox_id: id,
-        name: name.to_owned(),
-        size: size.to_owned(),
-        upstream_url,
-        upstream_token: provisioned
-            .upstream_token
-            .ok_or_else(|| anyhow!("provisioning issued no token"))?,
-        watchdog_url,
+        id: id.to_owned(),
+        name: m.name.to_owned(),
+        size: m.size.to_owned(),
+        upstream_token: provisioned.upstream_token.ok_or_else(|| anyhow!("provisioning issued no token"))?,
         watchdog_secret: secret,
-        local_port,
-        t3_version: t3_version.to_owned(),
+        keepalive_url: keepalive,
+        local_port: m.local_port,
+        t3_version: m.t3_version.to_owned(),
         provision_revision: revision(),
         environment_id: provisioned.environment_id,
         client_tokens: Vec::new(),
@@ -184,6 +236,64 @@ pub async fn create(
         created_at: chrono::Utc::now().timestamp(),
         next_due_at: None,
         connect: false,
-        saved_stop: None,
+        from_template: m.template.is_some(),
+        github: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template() -> TemplateRecord {
+        TemplateRecord { name: "t337-base-2".into(), snapshot_id: "snap".into(), disk_gb: 12, saved_at: 0, size_bytes: 1 }
+    }
+
+    #[test]
+    fn asks_for_an_auto_sleeping_vm() {
+        let m = NewMachine {
+            name: "dev",
+            size: "large",
+            template: None,
+            t3_version: "0.1.17",
+            local_port: 1,
+            app_tag: "t337",
+            machine_tag: "tag1",
+        };
+        let v = serde_json::to_value(new_instance(&m).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"template":"agent37-ubuntu","type":"vm","resources":{"cpu":4,"memory":8,"disk":10},
+                "region":"us","name":"t337 · dev","metadata":{"app":"t337","machine":"tag1"},
+                "auto_sleep":true,"idle_timeout_seconds":300,"auto_wake":true})
+        );
+        // From the template: its disk floor, and no type (the snapshot has one).
+        let t = template();
+        let v = serde_json::to_value(new_instance(&NewMachine { template: Some(&t), size: "small", ..m }).unwrap()).unwrap();
+        assert_eq!(v["template"], "t337-base-2");
+        assert_eq!(v["resources"], serde_json::json!({"cpu":2,"memory":4,"disk":12}));
+        assert!(v.get("type").is_none());
+        assert!(new_instance(&NewMachine { size: "default", ..m }).is_err());
+    }
+
+    #[test]
+    fn the_script_keeps_secrets_out_of_argv() {
+        let s = Setup {
+            instance: "abc123",
+            name: "dev",
+            t3_version: None,
+            watchdog_secret: "s3cret",
+            keepalive_url: "https://slug.agent37.app",
+            mint_upstream_token: false,
+        };
+        let text = script(&s).unwrap();
+        let last = text.lines().last().unwrap();
+        assert_eq!(
+            last,
+            "T337_SECRET=s3cret T337_KEEPALIVE_URL=https://slug.agent37.app bash \"$d/provision.sh\" - 180 0 dev abc123 300"
+        );
+        assert_eq!(text.matches("base64 -d").count(), 4);
+        assert!(script(&Setup { name: "a b", ..s }).is_err());
+        assert_eq!(sizes().len(), 2);
+    }
 }

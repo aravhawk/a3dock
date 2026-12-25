@@ -1,0 +1,68 @@
+//! A browser sign-in's localhost callback, relayed to the machine. The vendor's page sends the
+//! browser to `http://localhost:<port>/...` on this computer once the user approves; the CLI
+//! waiting for that runs on the machine, where `tools.sh` makes its server reachable from
+//! Agent37's edge on the relay port for as long as the sign-in runs. So the credential is made
+//! on the machine and stays there, and no SSH key needs to reach the VM first.
+
+use super::MachineRuntime;
+use anyhow::{Context, Result};
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use tokio::task::JoinHandle;
+
+/// A callback is a redirect with a code in its query; a form post at most.
+const MAX_BODY: usize = 1024 * 1024;
+
+/// Serves the callback port here while it lives; dropping it closes the port.
+pub(super) struct CallbackRelay {
+    task: JoinHandle<()>,
+}
+
+impl Drop for CallbackRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl CallbackRelay {
+    /// Listens on loopback `port`, as the page's redirect names it, and sends each request on to
+    /// the machine's `remote_port` through the edge.
+    pub(super) async fn start(m: &MachineRuntime, port: u16, remote_port: u16) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .with_context(|| format!("port {port} on this computer is taken; quit what uses it and sign in again"))?;
+        let (http, key) = (m.shared.http.clone(), m.shared.a37.key().to_owned());
+        let base = m.shared.a37.edge_url(&m.id(), remote_port);
+        let app = axum::Router::new().fallback(move |req: Request| {
+            let (http, key, base) = (http.clone(), key.clone(), base.clone());
+            async move { forward(&http, &key, &base, req).await.unwrap_or_else(|e| (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()) }
+        });
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(Self { task })
+    }
+}
+
+async fn forward(http: &reqwest::Client, key: &str, base: &str, req: Request) -> Result<Response> {
+    let (parts, body) = req.into_parts();
+    let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let body = axum::body::to_bytes(body, MAX_BODY).await?;
+    let mut rb = http.request(parts.method, format!("{base}{target}")).body(body);
+    for (k, v) in &parts.headers {
+        // The edge sets its own Host; the length is what is sent here.
+        if k != header::HOST && k != header::CONTENT_LENGTH && k != header::CONNECTION {
+            rb = rb.header(k, v);
+        }
+    }
+    let res = rb.header(crate::agent37::KEY_HEADER, key).send().await?;
+    let mut out = Response::builder().status(res.status());
+    for (k, v) in res.headers() {
+        if k != header::TRANSFER_ENCODING && k != header::CONNECTION {
+            out = out.header(k, v);
+        }
+    }
+    Ok(out.body(Body::from(res.bytes().await?))?)
+}

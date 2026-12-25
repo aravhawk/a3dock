@@ -32,6 +32,9 @@ pub enum ExecReply {
     Started(u32),
     /// A refusal with this status and JSON body.
     Refused(u16, Value),
+    /// Runs this command in the local shell instead, as the call asked (sync or background):
+    /// for commands naming paths that exist only on a VM.
+    Run(String),
 }
 
 type ExecHandler = Arc<dyn Fn(&str, &str, bool) -> Option<ExecReply> + Send + Sync>;
@@ -728,6 +731,11 @@ async fn exec(State(state): State<Shared>, Path(id): Path<String>, Json(body): J
         }
         Some(ExecReply::Done(r)) => serde_json::to_value(r).unwrap_or_default(),
         Some(ExecReply::Started(pid)) => json!({"pid": pid}),
+        Some(ExecReply::Run(instead)) if background => match run_background(&home, &instead) {
+            Ok(pid) => json!({"pid": pid}),
+            Err(e) => return refuse(500, "internal_error", &e.to_string()),
+        },
+        Some(ExecReply::Run(instead)) => run(&home, &instead).await,
         None if background => match run_background(&home, &command) {
             Ok(pid) => json!({"pid": pid}),
             Err(e) => return refuse(500, "internal_error", &e.to_string()),

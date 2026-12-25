@@ -1,0 +1,586 @@
+//! A machine against the fake Agent37 (`agent37::fake`), with its T3 server and watchdog played
+//! by one local server that the edge pattern points at.
+
+use super::*;
+use crate::agent37::fake::{ExecReply, FakeAgent37, FAKE_KEY};
+use crate::agent37::{Endpoints, ExecResult, Resources};
+use axum::extract::ws::{Message as WsMsg, WebSocketUpgrade};
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+
+/// What the machine's T3 server and watchdog do, and saw.
+pub(crate) struct Stand {
+    /// `METHOD /path?query`, T3's and the watchdog's alike.
+    pub requests: Vec<String>,
+    /// Requests that came without the workspace key, which the edge would refuse.
+    pub keyless: u32,
+    /// The watchdog's status.
+    pub status: Value,
+    /// T3 doesn't answer: booted without its supervisor.
+    pub t3_down: bool,
+    /// The shell's sequence: captures check it against the manifest.
+    pub sequence: u64,
+    /// Upstream WebSockets open now, and ever.
+    pub sockets: i32,
+    pub sockets_opened: u32,
+    /// Created when the sign-in callback arrives.
+    pub called: Option<PathBuf>,
+}
+
+pub(crate) type Stage = Arc<Mutex<Stand>>;
+
+/// A watchdog status in `phase`.
+pub(crate) fn status(phase: &str, busy: bool) -> Value {
+    json!({
+        "phase": phase, "busy": busy, "workingThreads": u32::from(busy), "workingSubagents": 0, "waitingThreads": 0,
+        "cpuBusy": false, "agentsUnknown": false, "keepAwakeSecs": 0, "keepAwakeForever": false, "idleSecs": 0,
+        "sleepAfterSecs": 180, "manifest": null, "wakeCron": {"state": "unsupported"},
+    })
+}
+
+/// The status with the disk `used` of `size` GB full.
+pub(crate) fn with_disk(mut s: Value, used: u64, size: u64) -> Value {
+    let gb = 1_000_000_000u64;
+    s["disk"] = json!({"usedBytes": used * gb, "availBytes": (size - used) * gb, "sizeBytes": size * gb});
+    s
+}
+
+pub(crate) async fn serve_stand() -> (String, Stage) {
+    let stage = Arc::new(Mutex::new(Stand {
+        requests: Vec::new(),
+        keyless: 0,
+        status: status("active", false),
+        t3_down: false,
+        sequence: 7,
+        sockets: 0,
+        sockets_opened: 0,
+        called: None,
+    }));
+    let (ws_stage, any_stage) = (stage.clone(), stage.clone());
+    let app = axum::Router::new()
+        .route("/ws", axum::routing::get(move |up: WebSocketUpgrade| socket(ws_stage.clone(), up)))
+        .fallback(move |req: Request| answer(any_stage.clone(), req));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, stage)
+}
+
+/// T3's RPC socket: every request succeeds with `{"providers": []}`.
+async fn socket(stage: Stage, up: WebSocketUpgrade) -> Response {
+    {
+        let mut s = stage.lock().unwrap();
+        s.sockets += 1;
+        s.sockets_opened += 1;
+    }
+    up.on_upgrade(move |mut ws| async move {
+        while let Some(Ok(msg)) = ws.recv().await {
+            if let WsMsg::Text(text) = msg
+                && let Ok(v) = serde_json::from_str::<Value>(text.as_str())
+                && v["_tag"] == "Request"
+            {
+                let exit = json!({"_tag": "Exit", "requestId": v["id"], "exit": {"_tag": "Success", "value": {"providers": []}}});
+                let _ = ws.send(WsMsg::text(exit.to_string())).await;
+            }
+        }
+        stage.lock().unwrap().sockets -= 1;
+    })
+}
+
+async fn answer(stage: Stage, req: Request) -> Response {
+    let mut s = stage.lock().unwrap();
+    let line = format!("{} {}", req.method(), req.uri());
+    if req.headers().get(KEY_HEADER).and_then(|v| v.to_str().ok()) != Some(FAKE_KEY) {
+        s.keyless += 1;
+    }
+    s.requests.push(line);
+    let json = |v: Value| axum::Json(v).into_response();
+    match req.uri().path() {
+        "/.well-known/t3/environment" | "/api/auth/session" if s.t3_down => StatusCode::BAD_GATEWAY.into_response(),
+        "/.well-known/t3/environment" => json(json!({ "environmentId": "env" })),
+        "/api/auth/session" => json(json!({})),
+        "/api/orchestration/shell" => json(json!({ "snapshotSequence": s.sequence, "threads": [], "projects": [] })),
+        "/api/connect/link-state" => json(json!({})),
+        "/callback" => {
+            if let Some(path) = &s.called {
+                let _ = std::fs::write(path, "");
+            }
+            "signed in".into_response()
+        }
+        "/activity" | "/keep-awake" => {
+            s.status["phase"] = "active".into();
+            s.status["manifest"] = Value::Null;
+            json(s.status.clone())
+        }
+        "/sleep-check" if s.status["phase"] != "drained" => {
+            (StatusCode::CONFLICT, axum::Json(json!({ "error": "not drained" }))).into_response()
+        }
+        _ => json(s.status.clone()),
+    }
+}
+
+/// Remote commands the machine ran, in order.
+pub(crate) type Ran = Arc<Mutex<Vec<String>>>;
+
+pub(crate) struct Harness {
+    pub fake: FakeAgent37,
+    pub machine: Arc<MachineRuntime>,
+    pub stage: Stage,
+    pub ran: Ran,
+    pub dir: PathBuf,
+    pub events: mpsc::UnboundedReceiver<Event>,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Harness {
+    pub fn requested(&self, request: &str) -> bool {
+        self.stage.lock().unwrap().requests.iter().any(|r| r == request)
+    }
+    pub fn count(&self, request: &str) -> usize {
+        self.stage.lock().unwrap().requests.iter().filter(|r| r.as_str() == request).count()
+    }
+    pub fn called(&self, call: &str) -> bool {
+        let path = format!("/v1/instances/{}/{call}", self.machine.id());
+        self.fake.calls().iter().any(|c| c.ends_with(&path))
+    }
+    pub fn ran(&self, part: &str) -> bool {
+        self.ran.lock().unwrap().iter().any(|c| c.contains(part))
+    }
+    pub fn set_status(&self, s: Value) {
+        self.stage.lock().unwrap().status = s;
+    }
+    pub fn notifications(&mut self) -> Vec<String> {
+        let mut titles = Vec::new();
+        while let Ok(ev) = self.events.try_recv() {
+            if let Event::Notify { title, .. } = ev {
+                titles.push(title);
+            }
+        }
+        titles
+    }
+}
+
+/// Answers what only exists on a VM: provisioning, the tools, staging. The rest runs in the fake's
+/// local shell (jobs, uploads to its home).
+pub(crate) fn script_vm(fake: &FakeAgent37, stage: &Stage, ran: &Ran) {
+    let (stage, ran) = (stage.clone(), ran.clone());
+    fake.on_exec(move |_, cmd, _| {
+        ran.lock().unwrap().push(cmd.to_owned());
+        let done = |stdout: &str| Some(ExecReply::Done(ExecResult { exit_code: Some(0), stdout: stdout.into(), ..Default::default() }));
+        if cmd.starts_with("bash /tmp/t337-provision-") {
+            // provision.sh starts the supervisor, which starts T3.
+            stage.lock().unwrap().t3_down = false;
+            return done("{\"environmentId\":\"env\",\"upstreamToken\":\"up\"}\n");
+        }
+        if cmd.contains("t337-provision-") || cmd.contains("tools.sh stage-t3") || cmd.contains("tools.sh install") {
+            return done("");
+        }
+        if cmd == "/root/.t337/tools.sh status" {
+            return done("{\"gh\":{\"installed\":true,\"signedIn\":true,\"account\":\"me\"}}\n");
+        }
+        None
+    });
+}
+
+pub(crate) fn client(fake: &FakeAgent37, edge: &str) -> Client {
+    let endpoints = Endpoints { api: fake.endpoints().api.clone(), exec: fake.endpoints().exec.clone(), edge: edge.to_owned() };
+    Client::with_endpoints(FAKE_KEY, endpoints).unwrap()
+}
+
+pub(crate) fn temp_dir(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("t337-{test}-{}-{}", std::process::id(), random_token_lower()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("machine")).unwrap();
+    dir
+}
+
+fn random_token_lower() -> String {
+    use rand::Rng;
+    (0..8).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz"[rand::thread_rng().gen_range(0..26)])).collect()
+}
+
+/// A `t3` CLI that says it is `version`.
+pub(crate) fn desktop(dir: &Path, version: &str) -> T3Desktop {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("t3");
+    std::fs::write(&path, format!("#!/bin/sh\necho 't3 v{version}'\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    T3Desktop::at(path)
+}
+
+/// A machine on T3 `on` and scripts `revision`, in `state` on Agent37, with T3 Code on `desktop`.
+pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str, desktop_version: &str) -> Harness {
+    let dir = temp_dir(test);
+    let fake = FakeAgent37::start().await;
+    let instance = fake.add_instance("agent37-ubuntu", Resources { cpu: 2, memory: 4, disk: 10 }, json!({"app": "t337-test"}));
+    fake.set_status(&instance.id, state);
+    let (url, stage) = serve_stand().await;
+    let ran = Ran::default();
+    script_vm(&fake, &stage, &ran);
+    let a37 = client(&fake, &url);
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared {
+        ssh: Ssh::new(a37.clone(), &dir).unwrap(),
+        a37,
+        app_tag: "t337-test".into(),
+        t3: desktop(&dir, desktop_version),
+        settings: RwLock::new(Settings::default()),
+        events: events_tx,
+        http: Shared::edge_http().unwrap(),
+        costs_stale: Notify::new(),
+        power_poll: Notify::new(),
+    });
+    let record = Machine {
+        id: instance.id.clone(),
+        name: "dev".into(),
+        size: "small".into(),
+        upstream_token: "up".into(),
+        watchdog_secret: "secret".into(),
+        keepalive_url: "https://keepalive.agent37.app".into(),
+        local_port: 0,
+        t3_version: on.into(),
+        provision_revision: revision.into(),
+        environment_id: "env".into(),
+        client_tokens: vec!["client".into()],
+        link_tokens: Vec::new(),
+        created_at: 0,
+        next_due_at: None,
+        connect: false,
+        from_template: false,
+        github: None,
+    };
+    let machine = Arc::new(MachineRuntime::new(shared, record, dir.join("machine")));
+    machine.observe(fake.instance(&instance.id).as_ref());
+    Harness { fake, machine, stage, ran, dir, events }
+}
+
+async fn until(what: &str, secs: u64, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[test]
+fn tunnel_traffic_counts_only_while_someone_is_around() {
+    let minutes = |m: u64| Some(Duration::from_secs(m * 60));
+    assert!(!attended(None));
+    assert!(attended(minutes(119)));
+    assert!(!attended(minutes(121)));
+}
+
+#[test]
+fn reads_agent37_statuses_as_power() {
+    assert_eq!(Power::of(&Status::Running), Power::Running);
+    assert_eq!(Power::of(&Status::Sleeping), Power::Stopped);
+    assert_eq!(Power::of(&Status::Stopped), Power::Stopped);
+    assert_eq!(Power::of(&Status::Updating), Power::Starting);
+    assert_eq!(Power::of(&Status::Restarting), Power::Starting);
+    assert_eq!(Power::of(&Status::Failed), Power::Failed);
+    assert_eq!(Power::of(&Status::Deleting), Power::Missing);
+    assert_eq!(Power::of(&Status::Other("hibernating".into())), Power::Unknown);
+}
+
+/// A sleeping machine wakes with Agent37's start, then tells its watchdog it was woken, so a
+/// drained one doesn't go back to sleep. Everything through the edge carries the key.
+#[tokio::test]
+async fn wakes_with_start() {
+    let h = harness("wake-start", Status::Sleeping, "1.0", &provision::revision(), "1.0").await;
+    assert_eq!(h.machine.power(), Power::Stopped);
+    h.machine.ensure_awake("a test").await.unwrap();
+    assert_eq!(h.machine.power(), Power::Running);
+    assert!(h.called("start"));
+    assert!(h.requested("POST /activity"));
+    assert_eq!(h.stage.lock().unwrap().keyless, 0);
+    assert!(!h.ran("t337-provision"), "nothing to provision");
+}
+
+/// New scripts alone don't hold a wake up: the run loop applies them live. Nor does the
+/// watchdog's slow fresh check run when there is nothing to upgrade.
+#[tokio::test]
+async fn wake_leaves_new_scripts_to_the_run_loop() {
+    let h = harness("wake-scripts", Status::Sleeping, "1.0", "older", "1.0").await;
+    h.machine.ensure_awake("a test").await.unwrap();
+    assert!(!h.ran("t337-provision"));
+    assert!(!h.requested("GET /status?fresh"));
+    assert_eq!(h.machine.record().provision_revision, "older");
+}
+
+/// A new T3 version is installed before the machine counts as running, scripts with it.
+#[tokio::test]
+async fn wake_moves_to_the_desktop_version() {
+    let h = harness("wake-version", Status::Sleeping, "1.0", "older", "2.0").await;
+    h.machine.ensure_awake("a test").await.unwrap();
+    assert!(h.requested("GET /status?fresh"));
+    assert!(h.ran("bash /tmp/t337-provision-"));
+    let record = h.machine.record();
+    assert_eq!((record.t3_version.as_str(), record.provision_revision), ("2.0", provision::revision()));
+}
+
+/// Restarting T3 would kill what works or waits there: the new version waits for a later wake.
+#[tokio::test]
+async fn wake_defers_the_upgrade_while_busy() {
+    let h = harness("wake-busy", Status::Sleeping, "1.0", "older", "2.0").await;
+    h.set_status(status("active", true));
+    h.machine.ensure_awake("a test").await.unwrap();
+    assert!(!h.ran("t337-provision"));
+    assert_eq!(h.machine.record().t3_version, "1.0");
+}
+
+/// The desktop app's version downloads onto a running machine on another one, beside it.
+#[tokio::test]
+async fn stages_the_desktop_version_beside_the_running_one() {
+    let h = harness("stage", Status::Running, "1.0", "older", "2.0").await;
+    h.machine.stage_upgrade().await.unwrap();
+    assert!(h.ran("/root/.t337/tools.sh stage-t3 2.0"));
+    // Nothing to download once the machine runs T3 Code's version.
+    let h = harness("stage-same", Status::Running, "2.0", "older", "2.0").await;
+    h.machine.stage_upgrade().await.unwrap();
+    assert!(!h.ran("stage-t3"));
+}
+
+/// A wake that booted fresh (`memory_not_restored`) without T3 coming up, as after Agent37
+/// reset the VM's root, provisions again, which starts it.
+#[tokio::test]
+async fn a_cold_wake_without_t3_provisions_again() {
+    let h = harness("cold", Status::Sleeping, "1.0", &provision::revision(), "1.0").await;
+    let reason = crate::agent37::StatusReason { code: "memory_not_restored".into(), ..Default::default() };
+    h.fake.set_status_reason(&h.machine.id(), Some(reason));
+    h.stage.lock().unwrap().t3_down = true;
+    h.machine.ensure_awake("a test").await.unwrap();
+    assert!(h.ran("bash /tmp/t337-provision-"));
+    assert_eq!(h.machine.power(), Power::Running);
+}
+
+/// Drained: captured, checked with the watchdog, put to sleep with Agent37's sleep, and then
+/// left alone: no more polls of the watchdog, whose bytes would keep the VM up.
+#[tokio::test]
+async fn a_drained_machine_sleeps_and_polling_stops() {
+    let h = harness("drained", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let mut drained = status("drained", false);
+    drained["manifest"] = json!({"sequence": 7, "threads": {}});
+    h.set_status(drained);
+    let run = tokio::spawn(h.machine.clone().run());
+    until("asleep", 10, || h.machine.power() == Power::Stopped).await;
+    assert!(h.requested("POST /sleep-check"));
+    assert!(h.called("sleep"));
+    assert!(h.machine.fresh_capture().is_some(), "the capture holds: drained at its sequence");
+    let polls = h.count("GET /status");
+    tokio::time::sleep(WATCHDOG_POLL + Duration::from_secs(1)).await;
+    assert_eq!(h.count("GET /status"), polls, "not polled while asleep");
+    assert!(!h.requested("POST /activity"), "nothing woke it");
+    run.abort();
+}
+
+/// The watchdog calls the sleep off on its last check (someone used it): no sleep, and polling
+/// goes on.
+#[tokio::test]
+async fn a_sleep_the_watchdog_calls_off_does_not_happen() {
+    let h = harness("called-off", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.set_status(status("drained", false));
+    h.machine.on_watchdog_status(serde_json::from_value(status("drained", false)).unwrap()).await;
+    assert!(h.machine.is_quiet());
+    h.set_status(status("active", false));
+    assert!(!h.machine.sleep_drained().await.unwrap());
+    assert!(!h.called("sleep"));
+    assert!(!h.machine.is_quiet(), "polled again");
+    assert_eq!(h.machine.power(), Power::Running);
+}
+
+/// T3 Code's socket through the proxy: its upstream closes as the machine goes to sleep (its
+/// pings would keep the VM up), and once asleep a request wakes the machine with Agent37's
+/// start before anything goes upstream again.
+#[tokio::test]
+async fn upstream_sockets_close_as_the_machine_sleeps() {
+    let mut h = harness("sockets", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    h.machine.update_record(|r| r.local_port = port);
+    h.machine.prime().await.unwrap();
+    let proxy = tokio::spawn(crate::proxy::serve(h.machine.clone()));
+    let open = || async {
+        let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://localhost:{port}/ws")).unwrap();
+        req.headers_mut().insert("authorization", "Bearer client".parse().unwrap());
+        for _ in 0..50 {
+            if let Ok((ws, _)) = tokio_tungstenite::connect_async(req.clone()).await {
+                return ws;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the proxy didn't take the socket");
+    };
+    let _client = open().await;
+    until("the upstream socket", 5, || h.stage.lock().unwrap().sockets == 1).await;
+
+    h.set_status(status("drained", false));
+    assert!(h.machine.sleep_drained().await.unwrap());
+    assert_eq!(h.machine.power(), Power::Stopped);
+    until("the upstream closed", 5, || h.stage.lock().unwrap().sockets == 0).await;
+
+    // A request on a new socket wakes it: start, then a new upstream.
+    let mut client = open().await;
+    let request = json!({"_tag": "Request", "id": "1", "tag": "server.getConfig", "payload": {}, "headers": []});
+    futures_util::SinkExt::send(&mut client, tokio_tungstenite::tungstenite::Message::text(request.to_string())).await.unwrap();
+    until("woken by start", 10, || h.called("start")).await;
+    until("a new upstream", 10, || h.stage.lock().unwrap().sockets_opened == 2).await;
+    assert_eq!(h.stage.lock().unwrap().keyless, 0);
+    let _ = h.notifications();
+    proxy.abort();
+}
+
+/// Agent37 resizes only an awake VM: an asleep machine is woken first, then resized, and runs
+/// on its new shape once T3 answers.
+#[tokio::test]
+async fn resizing_wakes_a_sleeping_machine_first() {
+    let h = harness("resize-asleep", Status::Sleeping, "1.0", &provision::revision(), "1.0").await;
+    h.machine.resize("large").await.unwrap();
+    let calls = h.fake.calls();
+    let at = |call: &str| calls.iter().position(|c| c.ends_with(call)).unwrap_or_else(|| panic!("no {call}"));
+    let id = h.machine.id();
+    assert!(at(&format!("{id}/start")) < at(&format!("{id}/resize")));
+    let resources = h.fake.instance(&id).unwrap().resources;
+    assert_eq!((resources.cpu, resources.memory), (4, 8));
+    assert_eq!(h.machine.record().size, "large");
+    assert_eq!(h.machine.power(), Power::Running);
+    assert!(h.machine.resizing().is_none());
+}
+
+/// A working machine, or one where an agent waits on the user, is resized once it next goes
+/// idle, never mid-turn.
+#[tokio::test]
+async fn a_resize_waits_for_an_idle_machine() {
+    let h = harness("resize-busy", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.set_status(status("active", true));
+    h.machine.resize("large").await.unwrap();
+    assert!(!h.called("resize"));
+    assert_eq!(h.machine.record().size, "large");
+    let mut waiting = status("active", false);
+    waiting["waitingThreads"] = 1.into();
+    h.machine.maintain(&serde_json::from_value(waiting).unwrap()).await;
+    assert!(!h.called("resize"), "an approval waits there");
+    h.machine.maintain(&serde_json::from_value(status("active", false)).unwrap()).await;
+    assert!(h.called("resize"));
+    assert_eq!(h.fake.instance(&h.machine.id()).unwrap().resources.cpu, 4);
+}
+
+/// Over 80% full: grown by 5 GB while idle, never while agents work. Over 95% while they work,
+/// and full at 30 GB, the user is told once each.
+#[tokio::test]
+async fn the_disk_grows_while_idle_and_warns_once() {
+    let mut h = harness("disk", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let st = |v: Value| -> WatchdogStatus { serde_json::from_value(v).unwrap() };
+    let id = h.machine.id();
+    h.machine.maintain(&st(with_disk(status("active", true), 9, 10))).await;
+    assert!(!h.called("resize"), "not while an agent works");
+    h.machine.maintain(&st(with_disk(status("active", true), 10, 10))).await;
+    h.machine.maintain(&st(with_disk(status("active", true), 10, 10))).await;
+    assert_eq!(h.notifications(), ["dev's disk is nearly full"], "told once");
+
+    h.machine.maintain(&st(with_disk(status("active", false), 9, 10))).await;
+    assert_eq!(h.fake.instance(&id).unwrap().resources.disk, 15);
+    assert_eq!(h.machine.power(), Power::Running);
+
+    // At the most a machine gets: no more growth, and the user is told once.
+    let resized = h.machine.shared.a37.resize(&id, &crate::agent37::Resize { disk: Some(30), ..Default::default() }).await;
+    resized.unwrap();
+    h.machine.refresh_power().await.unwrap();
+    h.machine.refresh_power().await.unwrap();
+    let calls = h.fake.calls().len();
+    h.machine.maintain(&st(with_disk(status("active", false), 26, 30))).await;
+    h.machine.maintain(&st(with_disk(status("active", false), 27, 30))).await;
+    assert_eq!(h.fake.calls().len(), calls, "nothing to grow");
+    assert_eq!(h.notifications(), ["dev's disk is full"]);
+    h.machine.disk.lock().unwrap().usage = st(with_disk(status("active", false), 27, 30)).disk;
+    let view = h.machine.disk_view().unwrap();
+    assert_eq!((view.size_gb, view.max_gb, view.warning), (30, 30, Some(resize::DiskWarning::AtMax)));
+}
+
+/// A `tools.sh` whose `login` prints what the real one does for `what`.
+fn fake_tools(dir: &Path, login: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("tools.sh");
+    std::fs::write(&path, format!("#!/bin/sh\n[ \"$1\" = login ] || exit 1\n{login}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+/// Runs `tools.sh login` jobs with `tools` in place of the VM's.
+fn script_logins(h: &Harness, tools: String) {
+    h.fake.on_exec(move |_, cmd, background| {
+        (background && cmd.contains("/root/.t337/tools.sh login")).then(|| ExecReply::Run(cmd.replace("/root/.t337/tools.sh", &tools)))
+    });
+}
+
+/// GitHub's device sign-in: its page opens, its code shows beside it, gh is signed in after.
+#[tokio::test]
+async fn signs_github_in_with_a_device_code() {
+    let h = harness("github", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let tools = fake_tools(
+        &h.dir,
+        "echo 'T337_URL https://github.com/login/device?t=signs-github'; echo 'T337_CODE ABCD-1234'; sleep 1; echo T337_DONE",
+    );
+    script_logins(&h, tools);
+    let m = h.machine.clone();
+    let seen = tokio::spawn(async move {
+        loop {
+            if let Some(code) = m.login_view().and_then(|l| l.code) {
+                return code;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    h.machine.sign_in_github().await.unwrap();
+    assert_eq!(seen.await.unwrap(), "ABCD-1234");
+    assert!(crate::app::OPENED.lock().unwrap().iter().any(|u| u.contains("signs-github")));
+    assert!(h.ran("/root/.t337/tools.sh install gh"));
+    assert_eq!(h.machine.record().github, Some(true));
+    assert!(h.machine.login_view().is_none());
+}
+
+/// A browser sign-in's redirect to localhost reaches the CLI on the machine through the relay.
+#[tokio::test]
+async fn relays_a_browser_sign_ins_callback() {
+    let h = harness("relay", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let called = h.fake.home().join("called");
+    h.stage.lock().unwrap().called = Some(called.clone());
+    let url = format!("https://claude.example/oauth?t=relays&redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcallback");
+    let tools = fake_tools(
+        &h.dir,
+        &format!(
+            "echo 'T337_URL {url}'; echo 'T337_CALLBACK {port}'; echo 'T337_RELAY 3776'; \
+             until [ -e {c} ]; do sleep 0.1; done; echo T337_DONE",
+            c = called.display()
+        ),
+    );
+    script_logins(&h, tools);
+    let m = h.machine.clone();
+    let signing_in = tokio::spawn(async move { m.sign_in(signin::Agent::Claude).await });
+    until("the page", 10, || crate::app::OPENED.lock().unwrap().iter().any(|u| u.contains("t=relays"))).await;
+    let answer = reqwest::get(format!("http://127.0.0.1:{port}/callback?code=x")).await.unwrap();
+    assert_eq!(answer.text().await.unwrap(), "signed in");
+    signing_in.await.unwrap().unwrap();
+    assert!(h.requested("GET /callback?code=x"));
+}
+
+/// Cancelled, the sign-in's job on the machine is stopped, and its files removed.
+#[tokio::test]
+async fn a_cancelled_sign_in_stops_its_job() {
+    let h = harness("cancel", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let tools = fake_tools(&h.dir, "echo 'T337_URL https://github.com/login/device?t=cancel'; echo 'T337_CODE WXYZ-9876'; sleep 300");
+    script_logins(&h, tools);
+    let m = h.machine.clone();
+    let signing_in = tokio::spawn(async move { m.sign_in_github().await });
+    until("the page", 10, || h.machine.login_view().is_some_and(|l| l.step == login::LoginStep::Browser)).await;
+    h.machine.cancel_login();
+    let e = signing_in.await.unwrap().unwrap_err();
+    assert!(e.is::<login::Cancelled>());
+    assert!(h.ran("ps -o pid= --ppid"), "its tree was stopped");
+    assert!(h.ran("rm -f $HOME/.t337/jobs/"), "its files went");
+}

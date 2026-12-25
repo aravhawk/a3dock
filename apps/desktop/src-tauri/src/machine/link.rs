@@ -42,10 +42,7 @@ impl MachineRuntime {
             credential: String,
         }
         let pairing: Pairing = self
-            .shared
-            .http
-            .post(format!("{}/api/auth/pairing-token", self.upstream_url()))
-            .bearer_auth(self.upstream_token())
+            .t3(reqwest::Method::POST, "/api/auth/pairing-token")
             .json(&json!({"label": "t337 link", "scopes": SCOPES}))
             .timeout(Duration::from_secs(10))
             .send()
