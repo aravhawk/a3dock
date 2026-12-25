@@ -454,9 +454,18 @@ impl MachineRuntime {
             self.set_power(Power::Missing);
             return self.power();
         };
-        *self.slept_at.lock().unwrap() = i.slept_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0));
-        *self.instance.lock().unwrap() = Some(i.clone());
         let mut p = Power::of(&i.status);
+        {
+            // Agent37 leaves `slept_at` out for a moment after a sleep: then it slept about now,
+            // or when first seen asleep.
+            let mut slept_at = self.slept_at.lock().unwrap();
+            *slept_at = match i.slept_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
+                Some(t) => Some(t),
+                None if p == Power::Stopped => slept_at.or_else(|| Some(chrono::Utc::now())),
+                None => None,
+            };
+        }
+        *self.instance.lock().unwrap() = Some(i.clone());
         if p == Power::Running && *self.sleeping.lock().unwrap() {
             // Listed before this app's sleep call took.
             p = Power::Stopping;
@@ -605,8 +614,14 @@ impl MachineRuntime {
         self.set_power(Power::Starting);
         let mut resumed = false;
         let mut desktop_version = None;
+        // Known asleep: straight to the start, which answers the same for one that runs.
+        let mut known = self.instance().map(|i| Power::of(&i.status)).filter(|p| matches!(p, Power::Stopped | Power::Failed));
         loop {
-            match self.refresh_power().await? {
+            let power = match known.take() {
+                Some(p) => p,
+                None => self.refresh_power().await?,
+            };
+            match power {
                 Power::Running => break,
                 Power::Stopped | Power::Failed => {
                     tracing::info!("starting {id}");
@@ -617,7 +632,11 @@ impl MachineRuntime {
                     desktop_version = Some(tokio::spawn(async move { t3.version().await }));
                     // Agent37 may still be writing the checkpoint right after a sleep: its
                     // `try_again` is retried by the client.
-                    self.shared.a37.start(&id).await.context("waking the machine on Agent37")?;
+                    let ack = self.shared.a37.start(&id).await.context("waking the machine on Agent37")?;
+                    if let Some(i) = self.instance.lock().unwrap().as_mut() {
+                        i.status = ack.status;
+                        i.slept_at = None;
+                    }
                     resumed = true;
                     break;
                 }
@@ -637,19 +656,11 @@ impl MachineRuntime {
         }
         self.drop_capture();
         self.set_power(Power::Starting);
-        // `memory_not_restored`: it booted fresh, T3 restarts. Read after the start.
-        if resumed && let Err(e) = self.refresh_power().await {
-            tracing::warn!("reading {id} on Agent37: {e:#}");
-        }
-        let cold = resumed && self.instance().is_some_and(|i| i.memory_lost());
-        if cold {
-            tracing::info!("{id} woke with a cold boot");
-        }
         if self.fetch_descriptor().await.is_none() {
             self.wait_ready_or_provision(started).await?;
         }
         if let Some(desktop_version) = desktop_version
-            && let Err(e) = self.upgrade_on_resume(desktop_version, cold).await
+            && let Err(e) = self.upgrade_on_resume(desktop_version).await
         {
             tracing::warn!("upgrading {id}: {e:#}");
             // Provisioning may have restarted T3 on the new version before it failed.
@@ -679,11 +690,14 @@ impl MachineRuntime {
     /// which takes a restart of T3: quick when the run loop downloaded it while the machine ran
     /// (`stage_upgrade`), a download inside the wake otherwise. New scripts alone don't hold the
     /// wake up: the run loop applies them live.
-    async fn upgrade_on_resume(&self, desktop_version: tokio::task::JoinHandle<Result<String>>, cold: bool) -> Result<()> {
+    async fn upgrade_on_resume(&self, desktop_version: tokio::task::JoinHandle<Result<String>>) -> Result<()> {
         let version = desktop_version.await.context("reading T3 Code's version")??;
         if version == self.record().t3_version {
             return Ok(());
         }
+        // `memory_not_restored`: the wake booted fresh, T3 restarted.
+        self.refresh_power().await?;
+        let cold = self.instance().is_some_and(|i| i.memory_lost());
         // T3 serves now and may have started work on its own, or an agent waits on the user;
         // restarting it would kill that. After a cold boot there is nothing to kill.
         if !cold && self.watchdog_get("/status?fresh").await.is_ok_and(|s| s.busy || s.waiting_threads > 0) {
@@ -1246,10 +1260,17 @@ impl MachineRuntime {
         // checked: a restarted watchdog takes that for T3 starting, not maybe mid-turn.
         let active = s.phase == WatchdogPhase::Active;
         let upgrade = active && !s.agents_unknown && self.record().provision_revision != provision::revision();
+        let keepalive_failing = active && s.keepalive.failures > 2;
         let status = s.clone();
         self.on_watchdog_status(s).await;
         if self.is_quiet() {
             return;
+        }
+        if keepalive_failing && last_upgrade.is_none_or(|t| t.elapsed() >= UPGRADE_RETRY) {
+            *last_upgrade = Some(Instant::now());
+            if let Err(e) = self.repair_keepalive().await {
+                tracing::warn!("repairing {}'s keepalive: {e:#}", self.id());
+            }
         }
         self.maintain(&status).await;
         if upgrade && last_upgrade.is_none_or(|t| t.elapsed() >= UPGRADE_RETRY) {
@@ -1270,6 +1291,18 @@ impl MachineRuntime {
                 }
             });
         }
+    }
+
+    /// The watchdog's keepalive pings fail: Agent37 may sleep the VM under a running agent. A
+    /// keepalive port deleted on Agent37 is made again, and the watchdog given its new URL.
+    async fn repair_keepalive(&self) -> Result<()> {
+        let url = provision::keepalive_url(&self.shared.a37, &self.id()).await?;
+        if url == self.record().keepalive_url {
+            return Ok(());
+        }
+        tracing::warn!("{}'s keepalive port was gone: made again", self.id());
+        self.update_record(|r| r.keepalive_url = url);
+        self.provision(None).await.map(drop)
     }
 
     /// Puts the drained machine to sleep; on failure tries again later, and tells the user once

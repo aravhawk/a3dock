@@ -72,7 +72,7 @@ pub const SLEEP_AFTER_SECS: u64 = 180;
 
 /// The machine's VM, as Agent37's dashboard lists it.
 pub fn instance_name(name: &str) -> String {
-    format!("t337 · {name}")
+    format!("t337: {name}")
 }
 
 /// What `provision.sh` needs to set a machine up or upgrade it.
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(
             v,
             serde_json::json!({"template":"agent37-ubuntu","type":"vm","resources":{"cpu":4,"memory":8,"disk":10},
-                "region":"us","name":"t337 · dev","metadata":{"app":"t337","machine":"tag1"},
+                "region":"us","name":"t337: dev","metadata":{"app":"t337","machine":"tag1"},
                 "auto_sleep":true,"idle_timeout_seconds":300,"auto_wake":true})
         );
         // From the template: its disk floor, and no type (the snapshot has one).

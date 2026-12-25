@@ -55,7 +55,7 @@ impl T3Desktop {
             .map(|cli| Self { cli, token_file: None, token: Arc::default() })
     }
 
-    #[cfg(test)]
+    /// The desktop app's CLI at `cli`: tests and the live check use a stand-in.
     pub fn at(cli: PathBuf) -> Self {
         Self { cli, token_file: None, token: Arc::default() }
     }

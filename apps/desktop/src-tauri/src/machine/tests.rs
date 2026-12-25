@@ -501,6 +501,22 @@ async fn the_disk_grows_while_idle_and_warns_once() {
     assert_eq!((view.size_gb, view.max_gb, view.warning), (30, 30, Some(resize::DiskWarning::AtMax)));
 }
 
+/// The keepalive port gone on Agent37 (its pings fail): made again, the watchdog provisioned with
+/// its new URL.
+#[tokio::test]
+async fn a_lost_keepalive_port_is_made_again() {
+    let h = harness("keepalive", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.machine.repair_keepalive().await.unwrap();
+    let url = h.machine.record().keepalive_url;
+    let ports = h.fake.instance(&h.machine.id()).unwrap().public_ports;
+    assert_eq!(ports.iter().find(|p| p.port == provision::KEEPALIVE_PORT).map(|p| p.url.clone()), Some(url));
+    assert!(h.ran("bash /tmp/t337-provision-"));
+    // Still there: nothing to do.
+    let runs = h.ran.lock().unwrap().len();
+    h.machine.repair_keepalive().await.unwrap();
+    assert_eq!(h.ran.lock().unwrap().len(), runs);
+}
+
 /// A `tools.sh` whose `login` prints what the real one does for `what`.
 fn fake_tools(dir: &Path, login: &str) -> String {
     use std::os::unix::fs::PermissionsExt;

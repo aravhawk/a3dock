@@ -1118,6 +1118,10 @@ pub fn open_web_page(url: &str) -> Result<()> {
     if parsed.scheme() != "https" || parsed.host_str().is_none() {
         bail!("t337 opens only https pages");
     }
+    // For headless runs (the live end-to-end check): nobody is at this browser.
+    if std::env::var_os("T337_NO_BROWSER").is_some() {
+        return Ok(());
+    }
     open_url(parsed.as_str())
 }
 
@@ -1136,8 +1140,8 @@ pub fn open_url(url: &str) -> Result<()> {
 #[cfg(all(target_os = "linux", not(test)))]
 pub fn open_url(url: &str) -> Result<()> {
     use gtk::gio;
-    gio::AppInfo::launch_default_for_uri(url, None::<&gio::AppLaunchContext>)
-        .map_err(|e| anyhow::anyhow!("could not open {url}: {e}"))
+    // The link may hold a pairing code or a sign-in's state: not in the error.
+    gio::AppInfo::launch_default_for_uri(url, None::<&gio::AppLaunchContext>).map_err(|e| anyhow!("could not open the link: {e}"))
 }
 
 #[cfg(all(not(target_os = "linux"), not(test)))]
@@ -1149,7 +1153,7 @@ pub fn open_url(url: &str) -> Result<()> {
         std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).status()
     }?;
     if !status.success() {
-        bail!("could not open {url}");
+        bail!("could not open the link");
     }
     Ok(())
 }
