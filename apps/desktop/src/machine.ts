@@ -1,37 +1,29 @@
-import type { AgentRef, MachineLogin, MachineState, MachineView, Size } from "./types";
+import type { AgentRef, MachineLogin, MachineState, MachineView, Size, SizeId } from "./types";
 
-const TAGS: Record<MachineState, string> = {
-  working: "working",
-  idle: "idle",
-  sleeping: "dozing off",
-  asleep: "zzz",
-  waking: "waking",
-  creating: "building",
-  missing: "gone",
-  unknown: "…",
+export const STATE_LABELS: Record<MachineState, string> = {
+  working: "Working",
+  idle: "Idle",
+  sleeping: "Going to sleep",
+  asleep: "Asleep",
+  waking: "Waking",
+  creating: "Creating",
+  missing: "Missing",
+  unknown: "Checking",
 };
-
-export const stateTag = (s: MachineState) => TAGS[s];
 
 /** Stable key: creating rows have no id yet. */
 export const machineKey = (m: MachineView) => m.id || `new:${m.name}`;
-
-export function seedOf(key: string): number {
-  let h = 0;
-  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) | 0;
-  return (h >>> 0) / 4294967296;
-}
 
 /** A backend command for one machine, with the arguments it needs beyond the id. */
 export type Action = {
   label: string;
   busy: string;
-  /** solid button when primary; outline otherwise */
+  /** filled button when primary; outline otherwise */
   solid?: boolean;
 } & (
   | { cmd: "open_machine"; thread?: string }
-  | { cmd: "pair_machine" | "wake_machine" | "sleep_machine" }
-  | { cmd: "resize_machine"; size: string }
+  | { cmd: "pair_machine" | "wake_machine" | "sleep_machine" | "open_terminal" }
+  | { cmd: "resize_machine"; size: SizeId }
   /** null = until stopped (auto sleep off), 0 ends it */
   | { cmd: "keep_awake"; minutes: number | null }
   /** discard: delete even while work runs on it */
@@ -44,10 +36,17 @@ export const PICK_PROJECT = { kind: "pickProject", label: "Add a project…" } a
 export type MenuItem = Action | typeof PICK_PROJECT;
 
 /** A browser sign-in on the machine: not a tracked action, it shows as the machine's `login`. */
-export type LoginAction = { cmd: "sign_in_agent"; agent: AgentRef } | { cmd: "turn_on_connect" };
+export type LoginAction =
+  | { cmd: "sign_in_agent"; agent: AgentRef }
+  | { cmd: "sign_in_github" }
+  | { cmd: "turn_on_connect" };
 
 export const signInTo = (agent: AgentRef): LoginAction => ({ cmd: "sign_in_agent", agent });
+export const SIGN_IN_GITHUB: LoginAction = { cmd: "sign_in_github" };
 export const TURN_ON_CONNECT: LoginAction = { cmd: "turn_on_connect" };
+
+/** `login.instanceId` of a GitHub sign-in. */
+export const GITHUB_LOGIN = "github";
 
 const LOGIN_STEPS: Record<MachineLogin["step"], string> = {
   waking: "Waking…",
@@ -67,6 +66,7 @@ export const ACTIONS = {
   wake: { cmd: "wake_machine", label: "Wake now", busy: "Waking…" },
   retry: { cmd: "wake_machine", label: "Try again", busy: "Waking…" },
   sleep: { cmd: "sleep_machine", label: "Sleep now", busy: "Sleeping…" },
+  terminal: { cmd: "open_terminal", label: "Open terminal", busy: "Opening…" },
   remove: { cmd: "delete_machine", label: "Remove", busy: "Removing…", discard: true },
   del: { cmd: "delete_machine", label: "Delete", busy: "Deleting…", discard: false },
   deleteAnyway: { cmd: "delete_machine", label: "Delete anyway", busy: "Deleting…", discard: true },
@@ -82,7 +82,7 @@ export function primaryAction(m: MachineView): Action | null {
     case "missing":
       return ACTIONS.remove;
     default:
-      return null; // transitional: the boat + detail line say what's happening
+      return null; // transitional: the dot and detail line say what's happening
   }
 }
 
@@ -113,7 +113,7 @@ export const autoSleep = (on: boolean): Action => ({
   minutes: on ? 0 : null,
 });
 
-export const resizeTo = (size: string): Action => ({
+export const resizeTo = (size: SizeId): Action => ({
   cmd: "resize_machine",
   label: `Resize to ${size}`,
   busy: "Resizing…",
@@ -126,7 +126,7 @@ export function menuActions(m: MachineView, sizes: Size[]): MenuItem[] {
   const out: MenuItem[] = [];
   if (m.state === "asleep") out.push(ACTIONS.wake);
   if (m.state === "working" || m.state === "idle") out.push(ACTIONS.sleep);
-  out.push(PICK_PROJECT);
+  out.push(ACTIONS.terminal, PICK_PROJECT);
   if (m.paired) out.push(ACTIONS.repair);
   sizes.filter((s) => s.id !== m.size).forEach((s) => out.push(resizeTo(s.id)));
   return out;
@@ -144,7 +144,7 @@ export function resizeHint(m: MachineView): string {
   if (m.state === "asleep") return "Applies on next wake";
   if (m.state === "working" || m.waiting) return "Applies after it next sleeps, never mid-turn";
   if (m.state === "idle") return "Restarts onto the new size now";
-  return "Billed only while awake";
+  return "Compute is billed only while awake";
 }
 
 /** "2h 14m", "2h", "38m", "0m" */
@@ -171,21 +171,20 @@ export const hasRepo = (m: MachineView, repoKey: string) => m.projects.some((p) 
 export const needsProject = (m: MachineView) =>
   m.paired && !m.projects.length && !["creating", "missing"].includes(m.state);
 
-export const shortDate = (unixSecs: number) =>
-  new Date(unixSecs * 1000).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+export const shortDate = (unixMs: number) =>
+  new Date(unixMs).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 
 export const money = (n: number) => `$${n.toFixed(2)}`;
 export const hourly = (n: number) => `$${n < 0.1 ? n.toFixed(3) : n.toFixed(2)}/h`;
+/** "6.2", "10" */
+export const gb = (n: number) => String(Math.round(n * 10) / 10);
 
-export const sizeOf = (sizes: Size[], id: string) => sizes.find((s) => s.id === id);
-
-const NAMES = ["skiff", "dinghy", "sloop", "ketch", "yawl", "cutter", "dory", "schooner", "clipper", "catboat", "junk", "brig"];
+export const sizeOf = (sizes: Size[], id: SizeId) => sizes.find((s) => s.id === id);
 
 export function suggestName(taken: string[]): string {
   const used = new Set(taken);
-  const free = NAMES.find((n) => !used.has(n));
-  if (free) return free;
-  for (let i = 2; ; i++) if (!used.has(`skiff-${i}`)) return `skiff-${i}`;
+  if (!used.has("devbox")) return "devbox";
+  for (let i = 2; ; i++) if (!used.has(`devbox-${i}`)) return `devbox-${i}`;
 }
 
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -197,3 +196,6 @@ export function cleanName(raw: string): string {
     .replace(/[^a-z0-9-]/g, "")
     .slice(0, 32);
 }
+
+export const DASHBOARD_URL = "https://www.agent37.com/dashboard";
+export const BILLING_URL = "https://www.agent37.com/dashboard/cloud/billing";

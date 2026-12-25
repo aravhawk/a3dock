@@ -41,7 +41,10 @@ interface MachineView {
                        // browser opens, the user authorizes, done.
   needsSignIn: boolean; // no agent there is signed in (one T3 can't tell counts as maybe signed in), and
                        // t337 can sign one in: the row offers those with canSignIn
-  login: { instanceId: string | null; name: string; step: "waking" | "starting" | "browser" | "finishing" } | null;
+  login: { instanceId: string | null; name: string; step: "waking" | "starting" | "browser" | "finishing";
+           code?: string | null } | null;
+                       // code: the device code to type into the page, when the tool shows one
+                       // (`gh auth login` does): shown big with Copy. May be left out
                        // a sign-in t337 runs there (sign_in_agent, turn_on_connect): instanceId =
                        // the agent's (match rows by it), null for T3 Connect; name = the agent's
                        // display name or "T3 Connect", only for showing; step: "Waking…", "Opening sign-in…", then
@@ -153,6 +156,7 @@ interface MachineDetails {
 | `get_machine_details` | `{ id }` | → `MachineDetails`; should work while asleep (from cache / the Agent37 API, without waking it). Rejection = toast, last data stays |
 | `add_mcp` | `{ client }` | `"claudeCode" \| "codex"`: registers t337 as an MCP server in that CLI's config so its agents can control t337; resolves when done, then `UiState.mcp[client]` is `true` |
 | `update_settings` | `{ settings }` | full settings object |
+| `open_url` | `{ url }` | opens an `https:` page in the default browser (reject anything else). The webview doesn't follow links: the UI uses it for the Agent37 dashboard, billing, and a sign-in's page |
 | `setup_action` | `{ action }` | `"installT3" \| "recheck"` |
 | `quit_app` | – | |
 

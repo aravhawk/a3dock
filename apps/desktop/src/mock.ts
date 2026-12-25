@@ -1,19 +1,31 @@
 // Browser-only stand-in for the Tauri backend so `bun run dev` works without Tauri.
-// URL params shape the starting state: ?setup=installBoat|signInBoat|installT3|starting
-// ?machines=0|many|<count>  ?busy=1  ?mcp=mixed (Claude Code added, Codex not installed)
-// ?projects=0|error (T3 Code has no projects with a remote / listing them fails)
-// ?ready=1 (a new machine comes up in T3 Code with its agents signed in and acme on it, as the website shows it)
+// URL params shape the starting state:
+//   ?setup=apiKey|installT3|starting  (&busy=1)
+//   ?machines=0|many|<count>          many: every state, disk warnings, a wake error, a creating row
+//   ?template=1                       the user has a base env template
+//   ?baseEnv=creating|ready|saving|failed|login   a base env already exists (login: a sign-in with a device code)
+//   ?mcp=mixed                        Claude Code added, Codex not installed
+//   ?projects=0|error                 T3 Code has no projects with a remote / listing them fails
+// A key starting with "sk_live_" is accepted.
 import type { Backend } from "./api";
-import { timeLapse } from "./pixel/clock";
-import type { CommandArgs, CommandName, LocalProject, MachineDetails, MachineProject, MachineView, Setup, UiState } from "./types";
+import type {
+  BaseEnvStep,
+  BaseEnvStepId,
+  BaseEnvView,
+  CommandArgs,
+  CommandName,
+  LocalProject,
+  MachineDetails,
+  MachineProject,
+  MachineView,
+  Setup,
+  UiState,
+} from "./types";
 
 const params = new URLSearchParams(location.search);
 
-type Seed = Omit<
-  MachineView,
-  "wakeError" | "countdown" | "agents" | "needsSignIn" | "login" | "t3Version" | "projects" | "keepAwakeUntil" | "keepAwakeForever" | "waiting" | "connect"
-> &
-  Partial<Pick<MachineView, "wakeError" | "countdown" | "agents" | "needsSignIn" | "projects" | "connect">>;
+type Seed = Pick<MachineView, "id" | "name" | "size" | "state" | "detail" | "paired"> & Partial<MachineView>;
+
 /** T3's default Claude and Codex instances (those t337 signs in), both signed in or neither. */
 const agents = (signedIn: boolean): Pick<MachineView, "agents" | "needsSignIn"> => ({
   agents: [
@@ -22,6 +34,14 @@ const agents = (signedIn: boolean): Pick<MachineView, "agents" | "needsSignIn"> 
   ],
   needsSignIn: !signedIn,
 });
+
+const disk = (usedGb: number, sizeGb: number, warning: NonNullable<MachineView["disk"]>["warning"] = null) => ({
+  usedGb,
+  sizeGb,
+  maxGb: 30,
+  warning,
+});
+
 const machine = (m: Seed): MachineView => ({
   wakeError: null,
   countdown: null,
@@ -33,6 +53,9 @@ const machine = (m: Seed): MachineView => ({
   keepAwakeForever: false,
   waiting: false,
   connect: false,
+  disk: disk(4.1, 10),
+  github: true,
+  fromTemplate: false,
   ...m,
 });
 
@@ -60,56 +83,163 @@ const keptAwake = (endsAt: number) => ({
   countdown: { template: "Kept awake · {left} left", endsAt },
 });
 
-const seedMachines: MachineView[] = [
+const seedMachines = (): MachineView[] => [
   // first: asleep until its T3 Code sends a turn
-  machine({ id: "sb_e4d1", name: "devbox", size: "default", state: "asleep", detail: "Asleep · free", paired: true, projects: [onMachine("acme", "github.com/you/acme")] }),
   machine({
-    id: "sb_7f2a",
+    id: "inst_e4d1",
+    name: "devbox",
+    size: "small",
+    state: "asleep",
+    detail: "Asleep",
+    paired: true,
+    projects: [onMachine("acme", "github.com/you/acme")],
+    fromTemplate: true,
+  }),
+  machine({
+    id: "inst_7f2a",
     name: "t3-main",
-    size: "default",
+    size: "large",
     state: "working",
     detail: "Working · 2 threads · 3 subagents",
     paired: true,
     projects: [onMachine("t3code", "github.com/pingdotgg/t3code"), onMachine("website", "github.com/you/website")],
     connect: true,
+    disk: disk(11.8, 15),
   }),
   machine({
-    id: "sb_19c0",
+    id: "inst_19c0",
     name: "side-quest",
     size: "small",
     state: "idle",
     ...idle(),
     paired: true,
     ...agents(false),
+    github: false,
   }),
-  machine({ id: "sb_02bb", name: "scratch", size: "small", state: "idle", detail: "Idle · not in T3 Code yet", paired: false }),
+  machine({
+    id: "inst_02bb",
+    name: "scratch",
+    size: "small",
+    state: "idle",
+    detail: "Idle · not in T3 Code yet",
+    paired: false,
+    disk: null,
+    github: null,
+  }),
 ];
 
-const manyExtra: MachineView[] = [
-  machine({ id: "sb_aa01", name: "docs-site", size: "small", state: "waking", detail: "Waking up…", paired: true }),
+const manyExtra = (): MachineView[] => [
+  machine({ id: "inst_aa01", name: "docs-site", size: "small", state: "waking", detail: "Waking up…", paired: true }),
   machine({
-    id: "sb_aa02",
+    id: "inst_aa02",
     name: "infra",
-    size: "default",
+    size: "small",
     state: "asleep",
     detail: "Asleep",
-    wakeError: "Boat's limit on machine starts is reached for now. Try again later.",
+    wakeError: "Your Agent37 wallet is empty. Add funds, then try again.",
     paired: true,
+    projects: [onMachine("website", "github.com/you/website")],
   }),
-  machine({ id: "sb_aa03", name: "old-spike", size: "small", state: "missing", detail: "Deleted on Boat", paired: true }),
-  machine({ id: "", name: "new-api", size: "default", state: "creating", detail: "Installing T3 server…", paired: false }),
+  machine({
+    id: "inst_aa03",
+    name: "monorepo-build",
+    size: "large",
+    state: "working",
+    detail: "Working · 1 thread",
+    paired: true,
+    projects: [onMachine("acme", "github.com/you/acme")],
+    disk: disk(19.4, 20, "nearlyFull"),
+  }),
+  machine({
+    id: "inst_aa04",
+    name: "data-pipeline",
+    size: "large",
+    state: "idle",
+    ...idle(),
+    paired: true,
+    projects: [onMachine("acme", "github.com/you/acme")],
+    disk: disk(26.7, 30, "atMax"),
+  }),
+  machine({
+    id: "inst_aa05",
+    name: "ml-experiments",
+    size: "small",
+    state: "waking",
+    detail: "Restarting…",
+    paired: true,
+    projects: [onMachine("acme", "github.com/you/acme")],
+    disk: disk(8.6, 10, "growing"),
+  }),
+  machine({ id: "inst_aa06", name: "old-spike", size: "small", state: "missing", detail: "Deleted on Agent37", paired: true, disk: null }),
+  machine({ id: "", name: "new-api", size: "small", state: "creating", detail: "Installing T3 Code…", paired: false, disk: null, github: null }),
 ];
 
 /** Per-machine extras get_machine_details adds on top of MachineView. */
 const seedDetails: Record<string, { awake: number; month: number; days: number }> = {
-  sb_7f2a: { awake: 8040, month: 6.4, days: 13 },
-  sb_19c0: { awake: 1260, month: 1.1, days: 4 },
-  sb_e4d1: { awake: 0, month: 3.9, days: 30 },
+  inst_7f2a: { awake: 8040, month: 3.61, days: 13 },
+  inst_19c0: { awake: 1260, month: 0.94, days: 4 },
+  inst_e4d1: { awake: 0, month: 1.87, days: 30 },
 };
+
+const HOURLY = { small: 0.0151, large: 0.0302 };
+
+const STEP_LABELS: Record<BaseEnvStepId, string> = {
+  github: "GitHub",
+  ssh: "SSH key for GitHub",
+  claude: "Claude Code",
+  codex: "Codex",
+};
+
+const STEP_DONE: Record<BaseEnvStepId, string> = {
+  github: "Signed in as you",
+  ssh: "SHA256:9yQ2…kT4w",
+  claude: "you@example.com",
+  codex: "you@example.com",
+};
+
+/** What a step's sign-in shows while the browser is open; `ssh` needs none. */
+const STEP_PAGES: Record<Exclude<BaseEnvStepId, "ssh">, { code: string | null; url: string }> = {
+  github: { code: "8F3A-2C91", url: "https://github.com/login/device" },
+  claude: { code: null, url: "https://claude.ai/oauth/authorize?client_id=demo" },
+  codex: { code: "QK7M-4TZP", url: "https://auth.openai.com/codex/device" },
+};
+
+const steps = (done: boolean | null): BaseEnvStep[] =>
+  (Object.keys(STEP_LABELS) as BaseEnvStepId[]).map((id) => ({
+    id,
+    label: STEP_LABELS[id],
+    done,
+    detail: done ? STEP_DONE[id] : null,
+  }));
+
+const baseEnvSeed = (kind: string): BaseEnvView => {
+  const base: BaseEnvView = {
+    id: "inst_base",
+    state: "ready",
+    detail: "",
+    fromTemplate: false,
+    size: "small",
+    steps: steps(false),
+    login: null,
+    hourly: HOURLY.small,
+  };
+  const first = steps(false).map((s) => (s.id === "github" ? { ...s, done: true, detail: STEP_DONE.github } : s));
+  if (kind === "creating") return { ...base, id: "", state: "creating", detail: "Creating the VM…", steps: steps(null) };
+  if (kind === "saving") return { ...base, state: "saving", detail: "Taking a snapshot…", steps: steps(true) };
+  if (kind === "failed") return { ...base, state: "failed", detail: "The VM didn't start. Discard it and try again." };
+  if (kind === "login") {
+    return { ...base, steps: first, login: { step: "codex", phase: "browser", ...STEP_PAGES.codex } };
+  }
+  return { ...base, steps: first };
+};
+
+const TEMPLATE = { savedAt: Date.now() - 5 * 86_400_000, sizeGb: 7.4, monthly: 0.59, diskGb: 10 };
+
+const ACCOUNT = { workspace: "Acme", balance: 18.35, autoTopUp: false };
 
 function seed(): UiState {
   const m = params.get("machines");
-  const all = [...seedMachines, ...manyExtra];
+  const all = [...seedMachines(), ...manyExtra()];
   const count = Number(m);
   const machines =
     m === "many"
@@ -120,45 +250,30 @@ function seed(): UiState {
             const lap = Math.floor(i / all.length);
             return lap ? { ...base, id: base.id && `${base.id}-${lap}`, name: `${base.name}-${lap + 1}` } : base;
           })
-        : seedMachines;
+        : seedMachines();
+  const setup = (params.get("setup") as Setup | null) ?? "ready";
+  const baseEnv = params.get("baseEnv");
   return {
-    setup: (params.get("setup") as Setup | null) ?? "ready",
+    setup,
     setupBusy: params.get("busy") === "1",
-    signInCode: params.get("busy") === "1" && params.get("setup") === "signInBoat" ? "XM22-RFXJ" : null,
-    account: { identifier: "you@example.com", plan: "Pro" },
-    machines: structuredClone(machines),
-    costs: { today: 0.42, month: 12.8, startsToday: 3, startsLimit: 50 },
+    account: setup === "apiKey" || setup === "starting" ? null : { ...ACCOUNT },
+    machines,
+    costs: { today: 0.21, month: 6.84 },
     settings: { startAtLogin: true },
-    mcp: params.get("mcp") === "mixed" ? { claudeCode: true, codex: null } : { claudeCode: false, codex: false },
     sizes: [
-      { id: "small", spec: "2 vCPU · 4 GB", hourly: 0.018 },
-      { id: "default", spec: "4 vCPU · 8 GB", hourly: 0.036 },
-      { id: "large", spec: "8 vCPU · 16 GB", hourly: 0.072 },
+      { id: "small", spec: "2 vCPU · 4 GB", hourly: HOURLY.small },
+      { id: "large", spec: "4 vCPU · 8 GB", hourly: HOURLY.large },
     ],
+    diskMonthlyPerGb: 0.08,
+    template: params.get("template") === "1" ? { ...TEMPLATE } : null,
+    baseEnv: baseEnv ? baseEnvSeed(baseEnv) : null,
+    mcp: params.get("mcp") === "mixed" ? { claudeCode: true, codex: null } : { claudeCode: false, codex: false },
   };
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** The mock, with T3 Code's side of a machine: what the real backend sees through its proxy. */
-export interface MockBackend extends Backend {
-  /**
-   * A turn sent from T3 Code, a stage at a time for a demo that steps through it: the
-   * machine wakes for the message, an agent works on it, and once that is done it idles.
-   */
-  turn(id: string, stage: "wake" | "work" | "done"): void;
-  /**
-   * Time flies for an idle machine: its countdown runs out within `ms`, the sea a time lapse
-   * meanwhile, then it goes to sleep.
-   */
-  later(id: string, ms: number): Promise<void>;
-}
-
-let shared: MockBackend | null = null;
-/** One per page: the UI and whoever plays T3 Code next to it share its state. */
-export const mockBackend = (): MockBackend => (shared ??= create());
-
-function create(): MockBackend {
+export function mockBackend(): Backend {
   let state = seed();
   const listeners = new Set<(s: UiState) => void>();
 
@@ -179,13 +294,13 @@ function create(): MockBackend {
   /** Each machine's latest sign-in: a cancelled one's steps must not run on into the next. */
   const logins = new Map<string, symbol>();
   /** A browser sign-in as the backend runs it: waking, its page opening, the user approving, putting it to use. False once cancelled. */
-  const browserLogin = async (id: string, instanceId: string | null, name: string) => {
+  const browserLogin = async (id: string, instanceId: string | null, name: string, code: string | null = null) => {
     const running = find(id).login;
     if (running) throw `the ${running.name} sign-in is still open there; finish or cancel it first`;
     const mine = Symbol();
     logins.set(id, mine);
-    for (const [step, ms] of [["waking", 1200], ["starting", 800], ["browser", 3000], ["finishing", 1000]] as const) {
-      patch(id, { login: { instanceId, name, step } });
+    for (const [step, ms] of [["waking", 1200], ["starting", 800], ["browser", 5000], ["finishing", 1000]] as const) {
+      patch(id, { login: { instanceId, name, step, code: step === "browser" ? code : null } });
       await wait(ms);
       if (!find(id).login || logins.get(id) !== mine) return false;
     }
@@ -193,23 +308,49 @@ function create(): MockBackend {
     return true;
   };
 
-  const setupOrder: Setup[] = ["installBoat", "signInBoat", "installT3", "ready"];
+  /** Bumped by every new base env and cancel, so a stale run stops. */
+  let baseRun = 0;
+  const patchBase = (p: Partial<BaseEnvView>) => {
+    if (!state.baseEnv) return;
+    state.baseEnv = { ...state.baseEnv, ...p };
+    emit();
+  };
+
+  const setupOrder: Setup[] = ["apiKey", "installT3", "ready"];
+  const nextSetup = () => {
+    state.setup = setupOrder[setupOrder.indexOf(state.setup) + 1] ?? "ready";
+  };
 
   const handlers: { [C in CommandName]: (a: CommandArgs<C>) => Promise<unknown> } = {
     get_state: async () => structuredClone(state),
 
-    async create_machine({ name, size, projects }) {
+    async set_api_key({ key }) {
+      await wait(900);
+      if (!key.startsWith("sk_live_")) throw "Agent37 doesn't accept this key. Copy it again from the dashboard.";
+      state.account = { ...ACCOUNT };
+      nextSetup();
+      emit();
+    },
+
+    async clear_api_key() {
+      await wait(500);
+      state.setup = "apiKey";
+      state.account = null;
+      emit();
+    },
+
+    async create_machine({ name, size, template, projects }) {
       if (state.machines.some((m) => m.name === name)) throw `a machine called "${name}" already exists`;
-      const row = machine({ id: "", name, size, state: "creating", detail: "Creating sandbox…", paired: false });
+      const row = machine({ id: "", name, size, state: "creating", detail: "Creating the machine…", paired: false, disk: null, github: null });
       state.machines = [...state.machines, row];
       emit();
-      const steps = ["Creating sandbox…", "Installing T3 server…", "Starting T3 server…", "Asking T3 Code to add it…"];
-      for (const step of steps) {
-        state.machines = state.machines.map((m) => (m.name === name ? { ...m, detail: step } : m));
+      const progress = ["Creating the machine…", "Installing T3 Code…", "Starting T3 Code…", "Asking T3 Code to add it…"];
+      for (const detail of progress) {
+        state.machines = state.machines.map((m) => (m.name === name ? { ...m, detail } : m));
         emit();
         await wait(1800);
       }
-      const id = `sb_${Math.random().toString(16).slice(2, 6)}`;
+      const id = `inst_${Math.random().toString(16).slice(2, 6)}`;
       state.machines = state.machines.map((m) =>
         m.name === name
           ? {
@@ -217,13 +358,13 @@ function create(): MockBackend {
               id,
               state: "idle",
               ...idle(),
-              ...(params.get("ready") === "1"
-                ? { paired: true, projects: projects?.length ? [] : [onMachine("acme", "github.com/you/acme")] }
-                : agents(false)),
+              ...agents(template),
+              github: template,
+              fromTemplate: template,
+              disk: disk(2.3, template ? (state.template?.diskGb ?? 10) : 10),
             }
           : m,
       );
-      state.costs.startsToday += 1;
       emit();
       for (const p of projects ?? []) await handlers.add_project({ id, projectId: p });
     },
@@ -255,8 +396,6 @@ function create(): MockBackend {
       patch(id, WAKING);
       await wait(2600);
       patch(id, { state: "idle", ...idle() });
-      state.costs.startsToday += 1;
-      emit();
     },
 
     async sleep_machine({ id }) {
@@ -264,7 +403,7 @@ function create(): MockBackend {
       patch(id, { state: "sleeping", detail: "Going to sleep…", countdown: null });
       await wait(1800);
       // A stop ends any keep-awake, as on a real machine.
-      patch(id, { state: "asleep", detail: "Asleep · free", keepAwakeUntil: null, keepAwakeForever: false });
+      patch(id, { state: "asleep", detail: "Asleep", keepAwakeUntil: null, keepAwakeForever: false });
     },
 
     async keep_awake({ id, minutes }) {
@@ -282,7 +421,7 @@ function create(): MockBackend {
     async resize_machine({ id, size }) {
       const m = find(id);
       if (m.state === "idle") {
-        patch(id, { state: "sleeping", detail: "Moving to " + size + "…", countdown: null });
+        patch(id, { state: "sleeping", detail: `Moving to ${size}…`, countdown: null });
         await wait(1600);
         patch(id, WAKING);
         await wait(2200);
@@ -309,8 +448,18 @@ function create(): MockBackend {
       return true;
     },
 
+    async sign_in_github({ id }) {
+      if (!(await browserLogin(id, "github", "GitHub", "B4D2-77FE"))) return false;
+      patch(id, { github: true });
+      return true;
+    },
+
     async cancel_login({ id }) {
       if (find(id).login) patch(id, { login: null });
+    },
+
+    async open_terminal({ id }) {
+      console.info(`[mock] open_terminal ${id}`);
     },
 
     async open_machine({ id }) {
@@ -319,8 +468,6 @@ function create(): MockBackend {
         await wait(1200);
         patch(id, { paired: true, ...idle() });
       }
-      // pretend the user finishes the agent sign-ins in T3 Code
-      if (m.needsSignIn) setTimeout(() => patch(id, agents(true)), 4000);
     },
 
     async pair_machine({ id }) {
@@ -332,7 +479,7 @@ function create(): MockBackend {
     async delete_machine({ id, discard }) {
       if (find(id).state === "working" && !discard) {
         await wait(400);
-        throw "work is still running on it (an agent or a build); wait for it to finish, or delete and discard";
+        throw "Work is still running on it (an agent or a build). Wait for it to finish, or delete and discard it.";
       }
       await wait(500);
       state.machines = state.machines.filter((x) => x.id !== id);
@@ -341,16 +488,15 @@ function create(): MockBackend {
 
     async latest_thread({ id }) {
       await wait(150);
-      return id === "sb_7f2a" ? "th_1" : null;
+      return id === "inst_7f2a" ? "th_1" : null;
     },
 
     async get_machine_details({ id }): Promise<MachineDetails> {
       const m = find(id);
       await wait(350);
-      const size = state.sizes.find((s) => s.id === m.size);
       const extra = seedDetails[id] ?? { awake: 0, month: 0, days: 0 };
       const awake = extra.awake + (m.state === "working" || m.state === "idle" ? 300 : 0);
-      const costToday = (awake / 3600) * (size?.hourly ?? 0);
+      const costToday = (awake / 3600) * HOURLY[m.size];
       return {
         id,
         costToday,
@@ -358,6 +504,68 @@ function create(): MockBackend {
         awakeSecsToday: awake,
         createdAt: Math.floor(Date.now() / 1000) - extra.days * 86400,
       };
+    },
+
+    async start_base_env({ edit }) {
+      if (state.baseEnv) throw "a base env is already running";
+      const run = ++baseRun;
+      const fromTemplate = edit && !!state.template;
+      state.baseEnv = { ...baseEnvSeed("creating"), fromTemplate };
+      emit();
+      for (const detail of ["Creating the VM…", fromTemplate ? "Restoring your template…" : "Installing GitHub, Claude Code and Codex…"]) {
+        patchBase({ detail });
+        await wait(1500);
+        if (run !== baseRun) return;
+      }
+      patchBase({ id: "inst_base", state: "ready", detail: "", steps: steps(fromTemplate) });
+    },
+
+    async base_env_step({ step }) {
+      if (!state.baseEnv || state.baseEnv.state !== "ready") throw "the base env isn't ready";
+      if (state.baseEnv.login) throw "another step is still running";
+      const run = ++baseRun;
+      const phases = step === "ssh" ? (["starting", "finishing"] as const) : (["starting", "browser", "finishing"] as const);
+      for (const phase of phases) {
+        const page = step !== "ssh" && phase === "browser" ? STEP_PAGES[step] : { code: null, url: null };
+        patchBase({ login: { step, phase, ...page } });
+        await wait(phase === "browser" ? 6000 : 900);
+        if (run !== baseRun) return false;
+      }
+      patchBase({
+        login: null,
+        steps: state.baseEnv!.steps.map((s) => (s.id === step ? { ...s, done: true, detail: STEP_DONE[step] } : s)),
+      });
+      return true;
+    },
+
+    async cancel_base_env_login() {
+      baseRun++;
+      patchBase({ login: null });
+    },
+
+    async save_base_env() {
+      if (!state.baseEnv) throw "there is no base env";
+      baseRun++;
+      patchBase({ state: "saving", login: null, detail: "Taking a snapshot…" });
+      await wait(2500);
+      patchBase({ detail: "Deleting the VM…" });
+      await wait(1000);
+      state.template = { ...TEMPLATE, savedAt: Date.now() };
+      state.baseEnv = null;
+      emit();
+    },
+
+    async discard_base_env() {
+      baseRun++;
+      await wait(800);
+      state.baseEnv = null;
+      emit();
+    },
+
+    async delete_template() {
+      await wait(700);
+      state.template = null;
+      emit();
     },
 
     async add_mcp({ client }) {
@@ -372,14 +580,16 @@ function create(): MockBackend {
       emit();
     },
 
+    async open_url({ url }) {
+      window.open(url, "_blank", "noopener");
+    },
+
     async setup_action({ action }) {
       state.setupBusy = true;
       emit();
       await wait(1600);
       state.setupBusy = false;
-      if (action === "recheck" || action === state.setup) {
-        state.setup = setupOrder[setupOrder.indexOf(state.setup) + 1] ?? "ready";
-      }
+      if (action === "recheck" || action === state.setup) nextSetup();
       emit();
     },
 
@@ -400,11 +610,20 @@ function create(): MockBackend {
       .forEach((m) => void handlers.sleep_machine({ id: m.id }));
   }, 500);
 
+  // a disk being grown comes back bigger
+  if (state.machines.some((m) => m.disk?.warning === "growing")) {
+    setTimeout(() => {
+      state.machines
+        .filter((m) => m.disk?.warning === "growing")
+        .forEach((m) => patch(m.id, { state: "idle", ...idle(), disk: disk(m.disk!.usedGb, m.disk!.sizeGb + 5) }));
+    }, 20_000);
+  }
+
   if (state.setup === "starting") {
     setTimeout(() => {
-      state.setup = "installBoat";
+      state.setup = "apiKey";
       emit();
-    }, 1500);
+    }, 4000);
   }
 
   return {
@@ -415,31 +634,6 @@ function create(): MockBackend {
     async subscribe(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);
-    },
-    turn(id, stage) {
-      if (stage === "wake") state.costs.startsToday += 1;
-      patch(
-        id,
-        stage === "wake"
-          ? WAKING
-          : stage === "work"
-            ? { state: "working", detail: "Working · 1 thread", countdown: null }
-            : { state: "idle", ...idle() },
-      );
-    },
-    async later(id, ms) {
-      const { countdown } = find(id);
-      const left = countdown ? countdown.endsAt - Date.now() : 0;
-      const ticks = Math.round(ms / 100);
-      timeLapse(left / ms);
-      for (let i = 1; countdown && i <= ticks; i++) {
-        await wait(ms / ticks);
-        // woken, slept or deleted meanwhile: no more time to skip
-        if (state.machines.find((m) => m.id === id)?.state !== "idle") break;
-        patch(id, { countdown: { ...countdown, endsAt: Date.now() + (left * (ticks - i)) / ticks } });
-      }
-      timeLapse(1);
-      if (state.machines.find((m) => m.id === id)?.state === "idle") await handlers.sleep_machine({ id });
     },
   };
 }

@@ -1,13 +1,32 @@
-import { useEffect, useReducer, useState } from "react";
-import { timeLeft } from "../machine";
-import type { MachineView } from "../types";
+import { createContext, useContext, useEffect, useReducer, useState, type ReactNode } from "react";
+import { call, errorText } from "../api";
+import { STATE_LABELS, timeLeft } from "../machine";
+import type { MachineState, MachineView } from "../types";
+import { Icon } from "./Icons";
 
-export function Dots() {
+export type ShowToast = (text: string, tone?: "error" | "info") => void;
+
+export const ToastContext = createContext<ShowToast>(() => {});
+
+export function Spinner() {
   return (
-    <span className="dots" aria-hidden>
-      <i />
-      <i />
-      <i />
+    <svg className="spinner" viewBox="0 0 24 24" aria-hidden>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 3a9 9 0 0 1 9 9" />
+    </svg>
+  );
+}
+
+/** A machine's state as a dot; `label` adds the word beside it (a pill). */
+export function StatusDot({ state, label }: { state: MachineState; label?: boolean }) {
+  return label ? (
+    <span className={`pill status-${state}`}>
+      <i className="dot" aria-hidden />
+      {STATE_LABELS[state]}
+    </span>
+  ) : (
+    <span className={`status status-${state}`} title={STATE_LABELS[state]}>
+      <i className="dot" role="img" aria-label={STATE_LABELS[state]} />
     </span>
   );
 }
@@ -66,6 +85,38 @@ export function useArmed(): [boolean, (run: () => void) => void] {
   ];
 }
 
+/** An inline "are you sure", saying what happens. The webview has no `confirm()` dialog. */
+export function Confirm({
+  children,
+  action,
+  cancel = "Cancel",
+  danger,
+  onAction,
+  onCancel,
+}: {
+  children: ReactNode;
+  action: string;
+  cancel?: string;
+  danger?: boolean;
+  onAction: () => void;
+  onCancel: () => void;
+}) {
+  useEscape(true, onCancel);
+  return (
+    <div className="confirm" role="alertdialog" aria-label={action}>
+      <p>{children}</p>
+      <div className="confirm-actions">
+        <button type="button" className="btn btn-sm btn-outline" onClick={onCancel} autoFocus>
+          {cancel}
+        </button>
+        <button type="button" className={`btn btn-sm ${danger ? "btn-danger" : "btn-primary"}`} onClick={onAction}>
+          {action}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** Why the last delete was refused, with "Delete anyway" / "Keep". */
 export function DeleteErrorNote({
   error,
@@ -79,13 +130,59 @@ export function DeleteErrorNote({
   onKeep: () => void;
 }) {
   return (
-    <div className="row-note is-danger" role="alert">
-      <span className="row-note-text">{error}</span>
-      <button className="btn btn-sm btn-danger" disabled={busy} onClick={onDeleteAnyway}>
-        Delete anyway
-      </button>
-      <button className="btn btn-sm btn-quiet" onClick={onKeep}>
-        Keep
+    <div className="note is-danger is-block" role="alert">
+      <span className="note-text">{error}</span>
+      <div className="note-actions">
+        <button className="btn btn-xs btn-danger-outline" disabled={busy} onClick={onDeleteAnyway}>
+          Delete anyway
+        </button>
+        <button className="btn btn-xs btn-ghost" onClick={onKeep}>
+          Keep
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** A link out: the backend opens it in the default browser. */
+export function ExternalLink({ href, children }: { href: string; children: ReactNode }) {
+  const toast = useContext(ToastContext);
+  return (
+    <a
+      className="link"
+      href={href}
+      title={href}
+      onClick={(e) => {
+        e.preventDefault();
+        call("open_url", { url: href }).catch((err) => toast(errorText(err)));
+      }}
+    >
+      {children}
+      <Icon name="open" size={12} />
+    </a>
+  );
+}
+
+/** A sign-in's device code, to type into its page. */
+export function DeviceCode({ code }: { code: string }) {
+  const toast = useContext(ToastContext);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(t);
+  }, [copied]);
+  const copy = () =>
+    navigator.clipboard.writeText(code).then(
+      () => setCopied(true),
+      () => toast("Couldn't copy. Select the code and copy it."),
+    );
+  return (
+    <div className="code">
+      <code className="code-value selectable">{code}</code>
+      <button type="button" className="btn btn-sm btn-outline" onClick={copy}>
+        <Icon name={copied ? "check" : "copy"} size={13} />
+        {copied ? "Copied" : "Copy"}
       </button>
     </div>
   );

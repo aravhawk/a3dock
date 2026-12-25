@@ -76,6 +76,8 @@ export interface MachineLogin {
   name: string; // the agent's display name, or "T3 Connect"
   // browser: its page is open, the user approves it there; finishing: signed in, no longer cancellable
   step: "waking" | "starting" | "browser" | "finishing";
+  /** the device code to type into the page, when the tool shows one (`gh auth login` does) */
+  code?: string | null;
 }
 
 export interface MachineProject {
@@ -217,6 +219,8 @@ export interface Commands {
   delete_template: [undefined, void];
   add_mcp: [{ client: McpClient }, void];
   update_settings: [{ settings: Settings }, void];
+  /** Opens an https page in the default browser: the webview doesn't follow links itself. */
+  open_url: [{ url: string }, void];
   setup_action: [{ action: SetupAction }, void];
   quit_app: [undefined, void];
 }
