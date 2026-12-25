@@ -68,6 +68,9 @@ pub struct Client {
     http: reqwest::Client,
     key: Arc<str>,
     endpoints: Arc<Endpoints>,
+    /// Agent37's clock minus this computer's, in ms, from its last `Date` header; `i64::MIN`
+    /// until one came.
+    clock_offset_ms: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl std::fmt::Debug for Client {
@@ -159,7 +162,34 @@ impl Client {
             .user_agent(concat!("t337/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("setting up the Agent37 client")?;
-        Ok(Self { http, key: key.trim().into(), endpoints: Arc::new(endpoints) })
+        Ok(Self {
+            http,
+            key: key.trim().into(),
+            endpoints: Arc::new(endpoints),
+            clock_offset_ms: Arc::new(i64::MIN.into()),
+        })
+    }
+
+    /// How far Agent37's clock runs ahead of this computer's (behind if negative), as its last
+    /// answer's `Date` said; zero until one came. To the second: what `Date` carries.
+    pub fn clock_offset(&self) -> chrono::TimeDelta {
+        match self.clock_offset_ms.load(std::sync::atomic::Ordering::Relaxed) {
+            i64::MIN => chrono::TimeDelta::zero(),
+            ms => chrono::TimeDelta::milliseconds(ms),
+        }
+    }
+
+    /// Now, by Agent37's clock.
+    pub fn agent37_now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + self.clock_offset()
+    }
+
+    fn note_date(&self, headers: &reqwest::header::HeaderMap) {
+        let Some(date) = headers.get(reqwest::header::DATE).and_then(|v| v.to_str().ok()) else { return };
+        let Ok(at) = chrono::DateTime::parse_from_rfc2822(date) else { return };
+        // `Date` is truncated to the second: its middle is the better guess.
+        let offset = at.timestamp_millis() + 500 - chrono::Utc::now().timestamp_millis();
+        self.clock_offset_ms.store(offset, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The workspace key, for what must carry it elsewhere (the SSH tunnel). Never log it.
@@ -222,6 +252,7 @@ impl Client {
             req = req.json(body);
         }
         let resp = req.send().await.map_err(Failure::Transport)?;
+        self.note_date(resp.headers());
         let status = resp.status();
         let retry_after = resp
             .headers()

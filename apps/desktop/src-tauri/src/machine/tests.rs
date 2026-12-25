@@ -408,6 +408,23 @@ async fn a_drained_machine_sleeps_and_polling_stops() {
     run.abort();
 }
 
+/// This computer's clock runs 2 minutes fast: the capture (dated here) and the sleep (dated by
+/// Agent37) are compared on one clock, so the capture still holds.
+#[tokio::test]
+async fn a_fast_laptop_clock_keeps_the_capture() {
+    let h = harness("clock-skew", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.fake.set_clock_skew(-120);
+    let mut drained = status("drained", false);
+    drained["manifest"] = json!({"sequence": 7, "threads": {}});
+    h.set_status(drained);
+    let run = tokio::spawn(h.machine.clone().run());
+    until("asleep", 10, || h.machine.power() == Power::Stopped).await;
+    let offset = h.machine.shared.a37.clock_offset().num_seconds();
+    assert!((-122..=-118).contains(&offset), "{offset}");
+    assert!(h.machine.fresh_capture().is_some(), "the capture holds");
+    run.abort();
+}
+
 /// The watchdog calls the sleep off on its last check (someone used it): no sleep, and polling
 /// goes on.
 #[tokio::test]

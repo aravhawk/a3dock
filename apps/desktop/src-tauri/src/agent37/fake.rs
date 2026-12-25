@@ -63,6 +63,8 @@ struct Fake {
     billing: Billing,
     usage: Usage,
     resize_moves: bool,
+    /// Seconds Agent37's clock is ahead of this computer's: in `Date` and `slept_at`.
+    skew: i64,
     calls: Vec<String>,
     failures: Vec<Failure>,
     exec_handlers: Vec<ExecHandler>,
@@ -142,6 +144,7 @@ impl FakeAgent37 {
             },
             usage: Usage::default(),
             resize_moves: false,
+            skew: 0,
             calls: Vec::new(),
             failures: Vec::new(),
             exec_handlers: Vec::new(),
@@ -202,7 +205,7 @@ impl FakeAgent37 {
     pub fn set_status(&self, id: &str, status: Status) {
         self.with(|s| {
             if let Some(i) = s.instances.get_mut(id) {
-                i.slept_at = (status == Status::Sleeping).then(now);
+                i.slept_at = (status == Status::Sleeping).then(|| now() + s.skew);
                 i.status = status;
             }
         });
@@ -218,6 +221,12 @@ impl FakeAgent37 {
 
     pub fn set_usage(&self, usage: Usage) {
         self.with(|s| s.usage = usage);
+    }
+
+    /// Agent37's clock runs `secs` ahead of this computer's (behind if negative): its `Date`
+    /// headers and sleep times say so.
+    pub fn set_clock_skew(&self, secs: i64) {
+        self.with(|s| s.skew = secs);
     }
 
     /// Resizes answer `202` with the instance still `updating`, as a move to another host does.
@@ -345,6 +354,16 @@ async fn gate(State(state): State<Shared>, req: Request, next: Next) -> Response
     if stalled {
         return std::future::pending().await;
     }
+    let skew = state.lock().unwrap().skew;
+    let mut res = gate_lost_or_checked(lost, exec_plane, req, next).await;
+    let date = (chrono::Utc::now() + chrono::TimeDelta::seconds(skew)).format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&date) {
+        res.headers_mut().insert(axum::http::header::DATE, v);
+    }
+    res
+}
+
+async fn gate_lost_or_checked(lost: Option<(StatusCode, Value)>, exec_plane: bool, req: Request, next: Next) -> Response {
     if let Some((status, body)) = lost {
         let _ = Box::pin(gate_checked(exec_plane, req, next)).await;
         return (status, Json(body)).into_response();
@@ -483,13 +502,14 @@ async fn lifecycle(State(state): State<Shared>, Path((id, action)): Path<(String
     let body = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let mut s = state.lock().unwrap();
     let moves = s.resize_moves;
+    let skew = s.skew;
     let Some(i) = s.instances.get_mut(&id) else { return not_found("Instance") };
     let ack = |i: &Instance| json!({"id": i.id, "status": i.status, "resources": i.resources});
     match action.as_str() {
         "sleep" => {
             if i.status != Status::Sleeping {
                 i.status = Status::Sleeping;
-                i.slept_at = Some(now());
+                i.slept_at = Some(now() + skew);
             }
             ok(StatusCode::OK, json!({"id": i.id, "status": "sleeping"}))
         }

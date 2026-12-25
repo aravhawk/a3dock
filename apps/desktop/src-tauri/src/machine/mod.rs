@@ -554,7 +554,7 @@ impl MachineRuntime {
             let mut slept_at = self.slept_at.lock().unwrap();
             *slept_at = match i.slept_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
                 Some(t) => Some(t),
-                None if p == Power::Stopped => slept_at.or_else(|| Some(chrono::Utc::now())),
+                None if p == Power::Stopped => slept_at.or_else(|| Some(self.shared.a37.agent37_now())),
                 None => None,
             };
         }

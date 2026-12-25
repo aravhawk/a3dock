@@ -26,14 +26,16 @@ const CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
 impl MachineRuntime {
     /// The capture stands in for the server only if it was confirmed, by an accepted ack or by
-    /// seeing the watchdog drained at its sequence, and the sleep followed closely.
+    /// seeing the watchdog drained at its sequence, and the sleep followed closely. The capture
+    /// is dated by this computer's clock and the sleep by Agent37's: compared on Agent37's,
+    /// through the offset its answers' `Date` gives.
     pub fn fresh_capture(&self) -> Option<Capture> {
         if self.power() != Power::Stopped {
             return None;
         }
         let slept_at = self.slept_at()?;
         let capture = self.cache.lock().unwrap().capture.clone().filter(|c| c.confirmed)?;
-        let gap = slept_at - chrono::DateTime::from_timestamp_millis(capture.at)?;
+        let gap = slept_at - (chrono::DateTime::from_timestamp_millis(capture.at)? + self.shared.a37.clock_offset());
         (gap >= -CLOCK_SKEW && gap <= CAPTURE_TO_STOP_MAX).then_some(capture)
     }
 
