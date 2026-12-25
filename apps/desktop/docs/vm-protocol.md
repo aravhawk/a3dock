@@ -158,7 +158,8 @@ at once. A `drained` VM sleeps on its own 300–360 s later unless the laptop sl
 after a wake (verified). A tick more than 30 s after the last one means the VM slept: a
 keep-awake ends, an `active` watchdog restarts its countdown, a `drained` one stays drained: whoever
 woke it says why (the laptop with `/activity {resumed:true}`, a wake cron by the work now due,
-which holds the machine up). A stray request lets it sleep again after the idle timeout. Cold
+which holds the machine up). A stray request lets it sleep again after the idle timeout. A sleep shorter than 30 s goes
+unnoticed, which costs nothing: nothing it would do differs. Cold
 boots (restart, resize, `memory_not_restored`) start a fresh watchdog, `active`, keep-awake
 cleared (boot id).
 
@@ -346,7 +347,8 @@ laptop, which must reach the CLI on the VM. Two ways:
 2. SSH `-L <port>:127.0.0.1:<port>` over Agent37's SSH tunnel (verified in the spike), as t3boat's
    `boat.forward` did.
 
-Either way the laptop port must be free (Codex's is always 1455). The sign-in for a base env
+Either way the laptop port must be free (Codex's is always 1455). One browser sign-in at a
+time: the relay port is shared. The sign-in for a base env
 (gh, then `tools.sh ssh-key`, then claude, codex) is the same commands; a machine made from the
 base env template inherits all of it.
 
@@ -392,6 +394,7 @@ All on 2/4 VMs in `us`, T3 0.1.17, 2026-12-25 (see the test scripts for exactly 
 | Live provision with new scripts (supervisor + watchdog restart, T3 untouched) | 3.4 s |
 | `stage-t3`, then provision onto it (T3 restart) | 6.9 s + 6.9 s |
 | Drained → `sleeping` by auto-sleep, no traffic | 318 s |
+| Nobody around: last use → draining (idle 180 s) → drained (no ack, 45 s grace) → `sleeping` | 177 s + 45 s + ~298 s = 512 s after the last request |
 | Drained → `/sleep-check` + sleep API → `sleeping` (first sleep after a boot) | 6.0 s |
 | Wake (`start`) → T3 same pid, VM clock right | 1.0 s (once right after `sleeping`: one `409` first) |
 | Keep-awake, nothing but the pings | still up after 424 s (> 300 + 60) |
