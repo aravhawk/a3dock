@@ -285,6 +285,27 @@ fn tunnel_traffic_counts_only_while_someone_is_around() {
 }
 
 #[test]
+fn tells_a_computer_sleep_from_a_slow_turn() {
+    let t = SystemTime::now();
+    assert_eq!(resumed(t, t + Duration::from_secs(6)), None);
+    assert_eq!(resumed(t, t + Duration::from_secs(30)), None);
+    assert_eq!(resumed(t, t + Duration::from_secs(600)), Some(Duration::from_secs(600)));
+    assert_eq!(resumed(t + Duration::from_secs(5), t), None, "a clock set back");
+}
+
+/// After this computer slept, a machine Agent37 put to sleep meanwhile is seen asleep before
+/// anything goes through the edge, which would wake it.
+#[tokio::test]
+async fn after_this_computer_slept_the_power_is_read_before_the_edge() {
+    let h = harness("resume", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.fake.set_status(&h.machine.id(), Status::Sleeping);
+    assert_eq!(h.machine.power(), Power::Running, "stale");
+    h.machine.after_resume(Duration::from_secs(3600)).await;
+    assert_eq!(h.machine.power(), Power::Stopped);
+    assert!(h.stage.lock().unwrap().requests.is_empty(), "nothing went through the edge");
+}
+
+#[test]
 fn reads_agent37_statuses_as_power() {
     assert_eq!(Power::of(&Status::Running), Power::Running);
     assert_eq!(Power::of(&Status::Sleeping), Power::Stopped);

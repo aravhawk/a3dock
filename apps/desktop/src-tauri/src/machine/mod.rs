@@ -59,6 +59,8 @@ const LINK_CHECK: Duration = Duration::from_secs(10 * 60);
 /// than Agent37's own sleep of a drained VM (300-360 s after the last edge traffic), so the
 /// retries can't keep it up. That sleep is the fallback.
 const SLEEP_RETRY: Duration = Duration::from_secs(7 * 60);
+/// A run loop turn this much later than the last, by the wall clock: this computer slept.
+const RESUME_GAP: Duration = Duration::from_secs(60);
 /// The watchdog not answering this long: its last status is no longer shown.
 const WATCHDOG_STALE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 /// Not answering this long while Agent37 lists the machine running: dead or crash-looping. It is
@@ -1400,6 +1402,17 @@ impl MachineRuntime {
         true
     }
 
+    /// This computer woke from sleep: the power known here may be stale (Agent37 may have put the
+    /// machine to sleep meanwhile), and a request through the edge would wake it. Read again
+    /// first, and the shared list polled soon.
+    async fn after_resume(&self, gap: Duration) {
+        tracing::info!("this computer slept for about {}s: reading {} again", gap.as_secs(), self.id());
+        self.shared.power_poll.notify_one();
+        if let Err(e) = self.refresh_power().await {
+            tracing::warn!("reading {} on Agent37: {e:#}", self.id());
+        }
+    }
+
     /// Background loop: follows the machine's watchdog while it runs, and acts on what it says.
     pub async fn run(self: Arc<Self>) {
         let unprimed = {
@@ -1425,7 +1438,14 @@ impl MachineRuntime {
         let mut watchdog_failures = 0u32;
         let mut was_busy = false;
         let mut was_running = false;
+        // By the wall clock: the monotonic one stands still while macOS sleeps.
+        let mut last_turn = SystemTime::now();
         loop {
+            let now = SystemTime::now();
+            if let Some(gap) = resumed(last_turn, now) {
+                self.after_resume(gap).await;
+            }
+            last_turn = now;
             if watchdog_failures >= 2 {
                 // Maybe asleep by now: Agent37 sleeps a VM its watchdog stopped pinging for.
                 watchdog_failures = 0;
@@ -1606,6 +1626,11 @@ impl MachineRuntime {
                 c["type"].as_str().is_some_and(|k| classify::WAKING_COMMANDS.contains(&k))
             })
     }
+}
+
+/// How long this computer slept between two run loop turns, if it did.
+fn resumed(last: SystemTime, now: SystemTime) -> Option<Duration> {
+    now.duration_since(last).ok().filter(|gap| *gap > WATCHDOG_POLL + RESUME_GAP)
 }
 
 /// `since`: time since the person's last other action, if any.
