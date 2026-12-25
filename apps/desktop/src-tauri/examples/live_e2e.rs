@@ -17,6 +17,19 @@
 //! fails (a local stand-in for Agent37's API refuses `POST .../sleep`, everything else goes
 //! through): nothing more goes through the edge, T3 Code's socket stays open on the proxy, and
 //! Agent37's own auto-sleep puts it to sleep (M1). About half a cent.
+//!
+//!   T337_AGENT37_KEY=sk_live_... cargo run --example live_e2e -- --template-flow
+//!
+//! The base env and template through the app (`t337-dev-p5-*`): starts a base env, which
+//! installs the tools, runs the GitHub step to its device code and cancels it, writes a marker
+//! file in /root (the user's own setup) and some files a save must drop, saves the template,
+//! makes a small machine from it with the app's create, finds the marker there and none of the
+//! dropped files, checks T3 through the proxy on localhost, drains it to sleep and wakes it
+//! through the proxy, puts it to sleep with work due (the watchdog's test hook) and sees the wake
+//! cron bring it back, then deletes the machine and the template and checks nothing of the run is
+//! left, its SSH key included. Serves as its own SSH ProxyCommand (`live_e2e tunnel <host>`).
+//! About a tenth of a cent (two runs: $0.0005 and $0.0009 before settling); takes about 9 minutes,
+//! 6 of them waiting for the cron.
 
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -47,6 +60,10 @@ fn random(n: usize) -> String {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "tunnel") {
+        std::process::exit(t337_lib::ssh::tunnel_main(&args[1..]));
+    }
     // Sign-in pages aren't opened: nobody is at this browser.
     // SAFETY: before any thread starts.
     unsafe { std::env::set_var("T337_NO_BROWSER", "1") };
@@ -59,6 +76,9 @@ async fn run_all() -> Result<()> {
     let a37 = Client::new(&key)?;
     let fixes = std::env::args().any(|a| a == "--fixes");
     let idempotency = std::env::args().any(|a| a == "--idempotency");
+    if std::env::args().any(|a| a == "--template-flow") {
+        return template::run_all(&a37).await;
+    }
     let before = a37.billing().await?.balance_usd;
     println!("balance before: ${before:.6}");
     let data = std::env::temp_dir().join(format!("t337-live-e2e-{}", random(6)));
@@ -545,5 +565,381 @@ async fn cleanup(a37: &Client, made: Option<&str>) {
             println!("cleanup: {} of this test's instances left {ours:?}", ours.len());
         }
         Err(e) => println!("cleanup: listing FAILED: {e:#}"),
+    }
+}
+
+/// `--template-flow`.
+mod template {
+    use super::{open_socket, random, rpc, stand_in_t3, step, t3_pid, wait_for, T3_VERSION};
+    use anyhow::{bail, ensure, Context, Result};
+    use futures_util::FutureExt;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use t337_lib::agent37::{self, Client, InstancePatch};
+    use t337_lib::app::{App, BaseEnvSetup};
+    use t337_lib::baseenv::{EnvState, LoginPhase, Options, StepId};
+    use t337_lib::machine::{Event, Power, WatchdogPhase};
+    use t337_lib::ssh::Ssh;
+
+    const TAG: &str = "t337-dev";
+    const PREFIX: &str = "t337-dev-p5-";
+
+    /// What this run made, by id and name, for the cleanup.
+    #[derive(Default)]
+    struct Made {
+        instances: Vec<String>,
+        templates: Vec<String>,
+    }
+
+    pub async fn run_all(a37: &Client) -> Result<()> {
+        let started = chrono::Utc::now().timestamp();
+        let before = a37.billing().await?.balance_usd;
+        println!("balance before: ${before:.6}");
+        // Discovery adopts any base env with this tag: one left by another run isn't ours.
+        let stray: Vec<String> = a37.instances_of(TAG).await?.into_iter().filter(|i| i.meta("role") == Some("baseenv")).map(|i| i.id).collect();
+        ensure!(stray.is_empty(), "a base env with metadata.app {TAG} exists already ({stray:?}); not starting");
+        let data = std::env::temp_dir().join(format!("t337-live-template-{}", random(6)));
+        std::fs::create_dir_all(&data)?;
+        let ssh = Ssh::new(a37.clone(), &data)?.with_tunnel_exe(std::env::current_exe()?);
+        let made = Arc::new(Mutex::new(Made::default()));
+        // A panic still reaches the cleanup; with a limit, so nothing bills forever.
+        let running = std::panic::AssertUnwindSafe(run(a37, ssh.clone(), &data, &made)).catch_unwind();
+        tokio::pin!(running);
+        let result = tokio::select! {
+            done = &mut running => done.map_err(|_| anyhow::anyhow!("the run panicked")).and_then(|r| r),
+            _ = tokio::time::sleep(Duration::from_secs(40 * 60)) => Err(anyhow::anyhow!("the run took over 40 minutes")),
+            _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("interrupted")),
+        };
+        if let Err(e) = &result {
+            println!("FAILED: {e:#}");
+            // Operations still running in their own tasks may yet make something.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        let clean = cleanup(a37, &ssh, &made, started).await;
+        let _ = std::fs::remove_dir_all(&data);
+        let after = a37.billing().await?.balance_usd;
+        println!("balance after:  ${after:.6} (spent ${:.6}; compute settles within 2 h)", before - after);
+        let today = chrono::Utc::now().date_naive();
+        let usage = a37.usage(today.pred_opt().unwrap_or(today), today).await?;
+        let made = made.lock().unwrap();
+        let micros: i64 = made.instances.iter().filter_map(|id| usage.row(id)).map(|r| r.total_micros).sum();
+        println!("usage so far for this run's VMs: ${:.6}", micros as f64 / 1e6);
+        result.and(clean)
+    }
+
+    async fn run(a37: &Client, ssh: Ssh, data: &std::path::Path, made: &Arc<Mutex<Made>>) -> Result<()> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let setup = BaseEnvSetup { forwarder: Arc::new(ssh), options: Options { prefix: PREFIX.into(), ..Options::default() } };
+        let app = App::with_base_env(a37.clone(), stand_in_t3(data)?, data.to_owned(), tx, TAG, Some(setup))?;
+        let saver = app.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    Event::Persist => saver.save(),
+                    Event::Notify { title, body } => println!("      notification: {title}: {body}"),
+                    Event::Changed => {}
+                }
+            }
+        });
+        let result = steps(&app, a37, made, &data.join(t337_lib::app::BASE_ENV_FILE)).await;
+        app.shutdown();
+        result
+    }
+
+    /// `saved`: the base env's file, read for a save's new template name.
+    async fn steps(app: &Arc<App>, a37: &Client, made: &Arc<Mutex<Made>>, saved: &std::path::Path) -> Result<()> {
+        let env = app.base_env().clone();
+        let t = Instant::now();
+        env.resume_on_launch().await?;
+        ensure!(env.view() == (None, None), "a base env or template before the run: {:?}", env.view());
+        step("resume on launch: no base env, no template", t);
+
+        // Start: the VM, then the tools.
+        let t = Instant::now();
+        let starting = tokio::spawn({
+            let env = env.clone();
+            async move { env.start(false).await }
+        });
+        while !starting.is_finished() {
+            if let Some(id) = env.instance_id()
+                && !made.lock().unwrap().instances.contains(&id)
+            {
+                made.lock().unwrap().instances.push(id);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        starting.await??;
+        let view = env.view().0.context("no base env")?;
+        ensure!(view.state == EnvState::Ready, "state {:?}: {}", view.state, view.detail);
+        let id = view.id.clone();
+        if !made.lock().unwrap().instances.contains(&id) {
+            made.lock().unwrap().instances.push(id.clone());
+        }
+        ensure!(view.steps.iter().all(|s| s.done == Some(false)), "steps {:?}", view.steps);
+        step(&format!("start_base_env: {id} ready, tools installed, nothing signed in"), t);
+        let vm = a37.instance(&id).await?.context("gone")?;
+        ensure!(vm.meta("role") == Some("baseenv") && vm.belongs_to(TAG) && !vm.auto_sleep, "the VM is {vm:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        app.refresh_costs().await;
+        let untracked = app.untracked();
+        ensure!(app.views().is_empty() && !untracked.iter().any(|u| u.id == id), "the base env shows as a machine or untracked: {untracked:?}");
+
+        // GitHub to its device code, cancelled.
+        let t = Instant::now();
+        let signing_in = tokio::spawn({
+            let env = env.clone();
+            async move { env.step(StepId::Github).await }
+        });
+        let login = loop {
+            if let Some(login) = env.view().0.and_then(|v| v.login)
+                && login.phase == LoginPhase::Browser
+                && login.code.is_some()
+            {
+                break login;
+            }
+            ensure!(!signing_in.is_finished() && t.elapsed() < Duration::from_secs(120), "no device code");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let code = login.code.unwrap_or_default();
+        ensure!(code.len() == 9 && code.as_bytes()[4] == b'-', "code {code:?}");
+        step(&format!("base_env_step github: device code {}…", &code[..2]), t);
+        ensure!(app.check_key_change().is_err(), "a key change allowed during the sign-in");
+        let t = Instant::now();
+        env.cancel_login();
+        let done = tokio::time::timeout(Duration::from_secs(60), signing_in).await???;
+        ensure!(!done, "the cancelled step said done");
+        let left = a37.exec_ok(&id, "pgrep -f '[g]h auth login' || true").await?;
+        ensure!(left.trim().is_empty(), "gh's login still runs: {left}");
+        step("cancel_base_env_login: step resolves false, gh gone", t);
+
+        // The user's setup, and what a save must drop.
+        let marker = format!("t337-p5-{}", random(10));
+        a37.exec_ok(
+            &id,
+            &format!(
+                "echo {marker} > /root/t337-p5-marker && mkdir -p /root/.t3 /root/.t337/jobs && echo x > /root/.t3/p5-marker && \
+                 echo x > /root/.t337/jobs/p5-old.log && echo secret > /root/.bash_history"
+            ),
+        )
+        .await?;
+
+        // Save.
+        let t = Instant::now();
+        let saving = tokio::spawn({
+            let env = env.clone();
+            async move { env.save().await }
+        });
+        while !saving.is_finished() {
+            let file = std::fs::read(saved).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let saving_name = file.as_ref().and_then(|v| v["baseEnv"]["saving"].as_str().map(str::to_owned));
+            if let Some(n) = saving_name
+                && !made.lock().unwrap().templates.contains(&n)
+            {
+                made.lock().unwrap().templates.push(n);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        saving.await??;
+        let record = app.template().context("no template recorded")?;
+        if !made.lock().unwrap().templates.contains(&record.name) {
+            made.lock().unwrap().templates.push(record.name.clone());
+        }
+        let (base, shown) = env.view();
+        ensure!(base.is_none() && shown.is_some(), "after the save: base env {base:?}, template {shown:?}");
+        let remote = a37.template(&record.name).await?.context("not on Agent37")?;
+        ensure!(remote.is_ready() && record.size_bytes > 0 && remote.entrypoint.is_none(), "template {remote:?}");
+        ensure!(record.name.starts_with(PREFIX), "named {}", record.name);
+        let shown = shown.unwrap_or_else(|| unreachable!());
+        println!(
+            "      {}: {} bytes ({:.3} GB), ${:.4}/month, disk {} GB, snapshot {}",
+            record.name, record.size_bytes, shown.size_gb, shown.monthly, record.disk_gb, record.snapshot_id
+        );
+        wait_for("the base env VM gone", Duration::from_secs(60), async || {
+            a37.instance(&id).await.ok().is_some_and(|i| i.is_none_or(|i| matches!(i.status, agent37::Status::Deleted | agent37::Status::Deleting)))
+        })
+        .await?;
+        step("save_base_env: snapshot ready, recorded, VM deleted", t);
+
+        // A machine from it, through the app's create.
+        let name = format!("{PREFIX}{}", random(6));
+        let t = Instant::now();
+        let creating = tokio::spawn({
+            let (app, name) = (app.clone(), name.clone());
+            async move { app.create_machine(&name, "small", true, Vec::new()).await }
+        });
+        let label = t337_lib::machine::provision::instance_name(&name);
+        wait_for("the VM", Duration::from_secs(60), async || {
+            let listed = a37.instances_of(TAG).await.unwrap_or_default();
+            if let Some(i) = listed.iter().find(|i| i.name.as_deref() == Some(label.as_str()))
+                && !made.lock().unwrap().instances.contains(&i.id)
+            {
+                made.lock().unwrap().instances.push(i.id.clone());
+            }
+            listed.iter().any(|i| i.name.as_deref() == Some(label.as_str())) || creating.is_finished()
+        })
+        .await?;
+        let m = creating.await??;
+        let mid = m.id();
+        if !made.lock().unwrap().instances.contains(&mid) {
+            made.lock().unwrap().instances.push(mid.clone());
+        }
+        a37.patch_instance(&mid, &InstancePatch { name: Some(name.clone()), ..Default::default() }).await?;
+        step(&format!("create_machine {{template: true}}: {mid} provisioned"), t);
+        let i = a37.instance(&mid).await?.context("gone")?;
+        ensure!(i.template == record.name && i.kind == "vm" && i.resources.disk == record.disk_gb.max(10), "made as {i:?}");
+        ensure!(m.record().from_template && app.views().iter().any(|v| v.id == mid && v.from_template), "not marked from the template");
+        let t = Instant::now();
+        let found = a37
+            .exec_ok(
+                &mid,
+                "cat /root/t337-p5-marker; for p in /root/.t3/p5-marker /root/.t337/jobs/p5-old.log /root/.bash_history; do [ -e $p ] && echo LEFT $p; done; \
+                 ls /root/.t337/jobs 2>/dev/null | grep -c . ; bash -lc 'command -v gh claude codex' | wc -l; true",
+            )
+            .await?;
+        let lines: Vec<&str> = found.lines().map(str::trim).collect();
+        println!("      on the machine: {}", lines.join(" | "));
+        ensure!(lines.first() == Some(&marker.as_str()), "the marker isn't there: {found}");
+        ensure!(!found.contains("LEFT"), "a file the save drops reached the machine: {found}");
+        ensure!(lines.last() == Some(&"3"), "the tools aren't on its PATH: {found}");
+        step("the marker from the base env is on the machine; T3 and job files aren't", t);
+
+        // T3 through the proxy on localhost.
+        let t = Instant::now();
+        let port = m.record().local_port;
+        let base = format!("http://localhost:{port}");
+        let http = reqwest::Client::new();
+        let descriptor: Value = http.get(format!("{base}/.well-known/t3/environment")).send().await?.json().await?;
+        ensure!(descriptor["environmentId"] == m.record().environment_id, "descriptor {descriptor}");
+        let code = m.auth.new_pairing_code();
+        let paired: Value = http.post(format!("{base}/oauth/token")).form(&[("subject_token", code.as_str())]).send().await?.json().await?;
+        let token = paired["access_token"].as_str().context("no access token")?.to_owned();
+        let mut ws = open_socket(port, &token).await?;
+        let config = rpc(&mut ws, "1", "server.getConfig").await?;
+        ensure!(config["exit"]["_tag"] == "Success", "getConfig {config}");
+        drop(ws);
+        ensure!(m.record().t3_version == T3_VERSION, "T3 {}", m.record().t3_version);
+        step("T3 through the proxy on localhost: descriptor, pairing, a WebSocket", t);
+        let pid = t3_pid(a37, &mid).await?;
+
+        // Drain to sleep, then a request through the proxy wakes it.
+        let t = Instant::now();
+        m.sleep_now().await?;
+        wait_for("asleep", Duration::from_secs(180), async || m.power() == Power::Stopped).await?;
+        ensure!(a37.instance(&mid).await?.context("gone")?.status == agent37::Status::Sleeping, "not sleeping on Agent37");
+        step("sleep_machine: drained, captured, slept", t);
+        let t = Instant::now();
+        let woke = http.post(format!("{base}/api/t337-e2e-wake")).bearer_auth(&token).body("{}").send().await?;
+        let wake_secs = t.elapsed().as_secs_f64();
+        ensure!(m.power() == Power::Running, "power {:?} after the request ({})", m.power(), woke.status());
+        let after = t3_pid(a37, &mid).await?;
+        ensure!(after == pid, "T3 restarted: pid {pid} -> {after}");
+        step(&format!("a request through the proxy woke it ({wake_secs:.2} s), T3 kept its pid"), t);
+
+        // Work due while it sleeps: the wake cron brings it back.
+        let t = Instant::now();
+        let due = chrono::Utc::now().timestamp_millis() + 8 * 60 * 1000;
+        a37.exec_ok(&mid, &format!("echo {due} > /root/.t337/test-next-due-at")).await?;
+        wait_for("the watchdog to see the work", Duration::from_secs(60), async || {
+            m.watchdog_status().is_some_and(|w| w.next_due_at == Some(due))
+        })
+        .await?;
+        m.sleep_now().await?;
+        // The status is dropped as the machine stops: its last word on the cron is read before.
+        let mut cron = String::new();
+        wait_for("asleep with work due", Duration::from_secs(180), async || {
+            if let Some(w) = m.watchdog_status() {
+                cron = w.wake_cron.state;
+            }
+            m.power() == Power::Stopped
+        })
+        .await?;
+        println!("      asleep {:.0} s after the hook; the watchdog's last status: wake cron {cron}", t.elapsed().as_secs_f64());
+        ensure!(cron == "scheduled", "the wake cron is {cron:?}");
+        let fires = (due - 2 * 60 * 1000) / 60_000 * 60_000;
+        let asleep_at = Instant::now();
+        wait_for("the cron wake", Duration::from_secs(9 * 60), async || {
+            a37.instance(&mid).await.ok().flatten().is_some_and(|i| i.status == agent37::Status::Running)
+        })
+        .await?;
+        let late = (chrono::Utc::now().timestamp_millis() - fires) as f64 / 1000.0;
+        wait_for("the watchdog active with work due", Duration::from_secs(120), async || {
+            m.watchdog_status().is_some_and(|w| w.phase == WatchdogPhase::Active && w.work_due)
+        })
+        .await?;
+        println!("      running again {late:.0} s into the cron's minute, {:.0} s after it slept", asleep_at.elapsed().as_secs_f64());
+        step("work due while asleep: the wake cron woke it, the watchdog waits for the work", t);
+        a37.exec_ok(&mid, "rm -f /root/.t337/test-next-due-at").await?;
+
+        // Delete the machine, then the template.
+        let t = Instant::now();
+        app.delete_machine(&m, true).await?;
+        wait_for("the machine deleted", Duration::from_secs(120), async || matches!(a37.instance(&mid).await, Ok(None))).await?;
+        step("delete_machine: Agent37 confirms it gone", t);
+        let t = Instant::now();
+        env.delete_template().await?;
+        ensure!(app.template().is_none() && env.view() == (None, None), "still recorded");
+        ensure!(a37.template(&record.name).await?.is_none(), "the template is still on Agent37");
+        step("delete_template: gone on Agent37 and here", t);
+        Ok(())
+    }
+
+    /// Deletes what is left of this run's VMs and templates (by id and name, and anything named
+    /// with this run's prefix made since it started), then this computer's SSH key for the run,
+    /// and checks nothing is left.
+    async fn cleanup(a37: &Client, ssh: &Ssh, made: &Arc<Mutex<Made>>, started: i64) -> Result<()> {
+        let (mut instances, mut templates) = {
+            let made = made.lock().unwrap();
+            (made.instances.clone(), made.templates.clone())
+        };
+        let named = |n: Option<&str>| n.is_some_and(|n| n.starts_with(PREFIX) || n.starts_with(&format!("t337: {PREFIX}")));
+        for i in a37.instances_of(TAG).await? {
+            if named(i.name.as_deref()) && i.created >= started - 60 && !instances.contains(&i.id) {
+                instances.push(i.id);
+            }
+        }
+        for t in a37.templates().await? {
+            if t.name.starts_with(PREFIX) && t.created.is_none_or(|c| c >= started - 60) && !templates.contains(&t.name) {
+                templates.push(t.name);
+            }
+        }
+        let mut left = Vec::new();
+        for id in &instances {
+            if a37.instance(id).await?.is_some_and(|i| !matches!(i.status, agent37::Status::Deleted | agent37::Status::Deleting)) {
+                println!("      cleaning up instance {id}");
+                if let Err(e) = a37.delete_instance(id).await {
+                    left.push(format!("instance {id}: {e:#}"));
+                }
+            }
+        }
+        for name in &templates {
+            if a37.template(name).await?.is_some() {
+                println!("      cleaning up template {name}");
+                if let Err(e) = a37.delete_template(name).await {
+                    left.push(format!("template {name}: {e:#}"));
+                }
+            }
+        }
+        // The key pair was made for this run, so its registration is this run's.
+        if ssh.key_path().is_file() {
+            let fp = t337_lib::ssh::fingerprint(&ssh.public_key().await?).context("unreadable key")?;
+            if let Some(key) = a37.ssh_key_by_fingerprint(&fp).await? {
+                a37.delete_ssh_key(&key.id).await?;
+            }
+            if a37.ssh_key_by_fingerprint(&fp).await?.is_some() {
+                left.push(format!("ssh key {fp}"));
+            }
+        }
+        for i in a37.instances().await? {
+            if instances.contains(&i.id) && !matches!(i.status, agent37::Status::Deleted | agent37::Status::Deleting) {
+                left.push(format!("instance {} ({})", i.id, i.status));
+            }
+        }
+        left.extend(a37.templates().await?.into_iter().filter(|t| templates.contains(&t.name)).map(|t| format!("template {}", t.name)));
+        if !left.is_empty() {
+            bail!("LEFT BEHIND: {left:?}");
+        }
+        println!("  ok  nothing of this run is left ({} VMs, {} templates, its SSH key)", instances.len(), templates.len());
+        Ok(())
     }
 }
