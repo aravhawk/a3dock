@@ -526,6 +526,23 @@ mod tests {
     }
 
     #[test]
+    fn reads_acks_ports_keys_and_a_saving_snapshot() {
+        let fixture = |name: &str| std::fs::read_to_string(format!("{}/tests/fixtures/agent37/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let slept: Ack = serde_json::from_str(&fixture("sleep-ack.json")).unwrap();
+        assert_eq!((slept.status, slept.resources), (Status::Sleeping, None));
+        let resized: Ack = serde_json::from_str(&fixture("resize-disk.json")).unwrap();
+        assert_eq!(resized.resources, Some(Resources { cpu: 2, memory: 4, disk: 12 }));
+        let port: PublicPort = serde_json::from_str(&fixture("public-port-create.json")).unwrap();
+        assert_eq!((port.port, port.label.as_deref(), port.prefix), (3775, Some("t337 keepalive"), None));
+        let key: SshKey = serde_json::from_str(&fixture("ssh-key-register.json")).unwrap();
+        assert_eq!((key.kind.as_str(), key.fingerprint.starts_with("SHA256:")), ("ssh-ed25519", true));
+        let saving: Template = serde_json::from_str(&fixture("snapshot-create.json")).unwrap();
+        assert_eq!((saving.status, saving.revision, saving.revisions.len()), (Some(TemplateStatus::Saving), Some(1), 0));
+        let started: serde_json::Value = serde_json::from_str(&fixture("exec-background.json")).unwrap();
+        assert_eq!(started["pid"], 640);
+    }
+
+    #[test]
     fn writes_only_what_is_set() {
         let mut new = NewInstance::vm("agent37-ubuntu", Resources { cpu: 2, memory: 4, disk: 10 });
         new.idle_timeout_seconds = Some(300);

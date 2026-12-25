@@ -1,8 +1,7 @@
-//! Writing a file on an instance through exec: base64 in the command, in chunks each well under
-//! the request body limit (1 MB) and the kernel's limit on one argument (128 KiB, as the command
-//! reaches the instance as `sh -c <command>`). Each chunk lands in a part file of its own, so a
-//! retried chunk can't corrupt the result; the last call joins the parts, checks the SHA-256,
-//! sets the mode and moves the file into place. The base64 of each chunk shows briefly in `ps` on
+//! Writing a file on an instance through exec: base64 in the command, in chunks well under the
+//! request body limit (1 MB: a 990 KiB command ran, 1100 KiB was refused `413`, verified). Each
+//! chunk lands in a part file of its own, so a retried chunk can't corrupt the result; the last
+//! call joins the parts, checks the SHA-256, sets the mode and moves the file into place. The base64 of each chunk shows briefly in `ps` on
 //! the instance (root-only there), never in this computer's process list.
 
 use super::exec::shell_quote;
@@ -12,8 +11,8 @@ use base64::Engine;
 use futures_util::{stream, StreamExt, TryStreamExt};
 use sha2::{Digest, Sha256};
 
-/// Bytes per chunk: 120 KB of base64 plus the command around it stays under 128 KiB.
-pub(crate) const CHUNK: usize = 90 * 1024;
+/// Bytes per chunk: about 700 KB of base64, leaving the 1 MB body limit a 30% margin.
+pub(crate) const CHUNK: usize = 512 * 1024;
 /// Chunks in flight at once; Agent37 runs up to 48 commands per instance.
 const PARALLEL: usize = 4;
 
