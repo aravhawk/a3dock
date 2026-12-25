@@ -77,19 +77,61 @@ pub async fn check_setup(keys: &KeyStore) -> (Setup, Option<Client>, Option<T3De
     (Setup::Ready, Some(a37), Some(t3))
 }
 
-/// Checks a pasted key with Agent37, then keeps it: the client for it.
-pub async fn set_api_key(keys: &KeyStore, key: &str) -> Result<Client> {
+/// How `set_api_key` refuses a key none of the tracked machines is in: the UI offers to use
+/// it anyway (`confirm`) on an error that starts so.
+pub const OTHER_WORKSPACE: &str = "None of your t337 machines are in this key's Agent37 workspace";
+/// At most this many tracked instances are looked up with a new key.
+const KEY_CHECKS: usize = 10;
+
+/// Identifies an Agent37 key in the state file without holding it: the truncated SHA-256.
+pub fn key_id(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("t337 agent37 key\0{}", key.trim()));
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The instances the state tracks, machines first: what a new key must reach.
+pub fn tracked_instances(state: &State) -> Vec<String> {
+    let machines = state.machines.iter().map(|m| m.id.clone());
+    machines.chain(state.doomed.iter().filter_map(|d| d.instance.clone())).collect()
+}
+
+/// Checks a pasted key with Agent37, then keeps it: the client for it. With machines tracked
+/// (`tracked`: instance ids), the key must reach one of them, unless `confirm`: a key for
+/// another workspace would show every machine deleted and leave its VMs billing unseen.
+pub async fn set_api_key(keys: &KeyStore, key: &str, tracked: &[String], confirm: bool) -> Result<Client> {
     let key = key.trim();
     if key.is_empty() {
         bail!("paste your Agent37 API key");
     }
     let a37 = Client::new(key)?;
+    check_new_key(&a37, tracked, confirm).await?;
+    keys.save(key)?;
+    Ok(a37)
+}
+
+/// `set_api_key`'s checks of a key: Agent37 takes it, and it reaches a tracked instance.
+pub async fn check_new_key(a37: &Client, tracked: &[String], confirm: bool) -> Result<()> {
     match a37.check_key().await {
         KeyCheck::Valid(_) => {}
         KeyCheck::Rejected(why) | KeyCheck::Unreachable(why) => bail!("{why}"),
     }
-    keys.save(key)?;
-    Ok(a37)
+    if !confirm && !tracked.is_empty() {
+        let mut reached = false;
+        for id in tracked.iter().take(KEY_CHECKS) {
+            if a37.instance(id).await.context("checking the key's workspace")?.is_some() {
+                reached = true;
+                break;
+            }
+        }
+        if !reached {
+            bail!(
+                "{OTHER_WORKSPACE}. Keep your current key to go on using them, or use this one anyway: \
+                 they stay listed, and come back with a key for their workspace."
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
@@ -255,6 +297,8 @@ pub struct App {
     terminals: RwLock<HashMap<String, String>>,
     /// Wakes the reaper for something just given up.
     reaper: Notify,
+    /// `key_id` of the key last seen to reach the tracked instances: saved with the state.
+    key_id: Mutex<Option<String>>,
     /// This app's instances it doesn't track, as last listed, and those the user was told of.
     untracked: Mutex<Vec<Untracked>>,
     untracked_told: Mutex<HashSet<String>>,
@@ -279,6 +323,11 @@ impl App {
             .into_iter()
             .filter(|d| !state.machines.iter().any(|m| d.instance.as_ref() == Some(&m.id)))
             .collect();
+        // A key that wrote this state, or one for a state with nothing to lose, reaches what it
+        // tracks. Another key must first be seen to reach one of its instances.
+        let current_key = key_id(a37.key());
+        let vouched = state.key_id.as_ref().is_none_or(|k| *k == current_key) || (state.machines.is_empty() && doomed.is_empty());
+        let key_id = if vouched { Some(current_key) } else { state.key_id.clone() };
         let ssh = Ssh::new(a37.clone(), &data_dir)?;
         let shared = Arc::new(Shared {
             a37,
@@ -290,6 +339,7 @@ impl App {
             http: Shared::edge_http()?,
             costs_stale: Notify::new(),
             power_poll: Notify::new(),
+            key_vouched: vouched.into(),
         });
         let app = Arc::new(Self {
             shared,
@@ -304,6 +354,7 @@ impl App {
             template: Mutex::new(state.template),
             terminals: RwLock::new(HashMap::new()),
             reaper: Notify::new(),
+            key_id: Mutex::new(key_id),
             untracked: Mutex::new(Vec::new()),
             untracked_told: Mutex::new(HashSet::new()),
             tasks: Mutex::new(Vec::new()),
@@ -318,6 +369,17 @@ impl App {
         ];
         app.tasks.lock().unwrap().extend(loops);
         Ok(app)
+    }
+
+    /// The key reaches this app's instances (it listed or made one): from now on Agent37 not
+    /// having one means it is gone.
+    fn vouch_for_key(&self) {
+        if self.shared.key_vouched.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tracing::info!("the Agent37 key reaches this app's instances");
+        *self.key_id.lock().unwrap() = Some(key_id(self.shared.a37.key()));
+        self.shared.persist();
     }
 
     /// Stops every loop and proxy of this app: the key it runs with was forgotten. Machines keep
@@ -350,7 +412,7 @@ impl App {
     fn poll_interval(&self) -> Duration {
         let changing = !self.creating.lock().unwrap().is_empty()
             || self.machines().iter().any(|m| {
-                m.power().in_transition()
+                (m.power().in_transition() && !m.not_in_workspace())
                     || m.is_waking()
                     || m.is_quiet()
                     || m.resizing().is_some()
@@ -365,6 +427,12 @@ impl App {
         let a37 = &self.shared.a37;
         // Listed with no machines too: it also finds what this app doesn't track.
         let listed = a37.instances_of(&self.shared.app_tag).await?;
+        if !self.shared.key_vouched() {
+            let doomed: HashSet<String> = self.doomed.lock().unwrap().iter().filter_map(|d| d.instance.clone()).collect();
+            if listed.iter().any(|i| machines.iter().any(|m| m.id() == i.id) || doomed.contains(&i.id)) {
+                self.vouch_for_key();
+            }
+        }
         self.note_untracked(&listed);
         for m in machines {
             match listed.iter().find(|i| i.id == m.id()) {
@@ -497,7 +565,18 @@ impl App {
         let mut confirmed = false;
         for d in doomed {
             let Some(id) = &d.instance else { continue };
-            let gone = async { matches!(a37.instance(id).await, Ok(None)) };
+            // Under a key not yet seen to reach this app's instances, a 404 may be another
+            // workspace's answer: deleted again on every pass, never taken for gone.
+            let gone = async {
+                match a37.instance(id).await {
+                    Ok(None) => self.shared.key_vouched(),
+                    Ok(Some(_)) => {
+                        self.vouch_for_key();
+                        false
+                    }
+                    Err(_) => false,
+                }
+            };
             if self.reap_one(reaping, id, gone, a37.delete_instance(id)).await {
                 confirmed = true;
                 self.doomed.lock().unwrap().retain(|x| x.instance.as_ref() != Some(id));
@@ -524,7 +603,8 @@ impl App {
         for tag in tags {
             let made: Vec<String> = listed.iter().filter(|i| i.meta("machine") == Some(tag.as_str())).map(|i| i.id.clone()).collect();
             let key = format!("tag:{tag}");
-            let looked = reaping.get(&key).is_some_and(|p| p.deleted);
+            // Not looked for under a key that may be another workspace's.
+            let looked = reaping.get(&key).is_some_and(|p| p.deleted) && self.shared.key_vouched();
             if made.is_empty() && !looked {
                 reaping.insert(key, Reaping { since: Instant::now(), told: false, deleted: true });
                 continue;
@@ -625,7 +705,8 @@ impl App {
         let machines = self.machines().iter().map(|m| m.record()).collect();
         let doomed = self.doomed.lock().unwrap().iter().cloned().chain(creating).collect();
         let template = self.template();
-        let state = State { machines, settings: self.settings(), spend, retired_ports, doomed, template };
+        let key_id = self.key_id.lock().unwrap().clone();
+        let state = State { machines, settings: self.settings(), spend, retired_ports, doomed, template, key_id };
         if let Err(e) = self.store.save(&state) {
             tracing::error!("saving state: {e:#}");
         }
@@ -721,6 +802,8 @@ impl App {
                 tracing::warn!("priming {}: {e:#}", machine.id());
             }
             self.spawn(machine.clone());
+            // Made with this key: it reaches this app's instances.
+            self.vouch_for_key();
             self.shared.power_poll.notify_one();
             Ok::<_, anyhow::Error>(machine)
         }
@@ -1133,6 +1216,7 @@ fn view(m: &MachineRuntime) -> MachineView {
             let why = m.instance().and_then(|i| i.status_reason).and_then(|r| r.message);
             (Unknown, why.map_or("Failed on Agent37 · Wake to retry".to_owned(), |w| format!("Failed on Agent37: {w}")))
         }
+        (Power::Unknown, _) if m.not_in_workspace() => (Unknown, "Not in this key's Agent37 workspace".to_owned()),
         (Power::Unknown, _) => (Unknown, "Checking".to_owned()),
     };
     let running_watchdog = watchdog.as_ref().filter(|_| m.power() == Power::Running && !m.watchdog_unanswered());

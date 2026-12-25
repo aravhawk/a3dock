@@ -242,6 +242,7 @@ pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str,
         http: Shared::edge_http().unwrap(),
         costs_stale: Notify::new(),
         power_poll: Notify::new(),
+        key_vouched: true.into(),
     });
     let record = Machine {
         id: instance.id.clone(),

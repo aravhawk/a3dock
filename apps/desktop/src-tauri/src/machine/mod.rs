@@ -255,9 +255,17 @@ pub struct Shared {
     pub costs_stale: Notify,
     /// A machine is changing state: Agent37 is asked about all of them soon.
     pub power_poll: Notify,
+    /// This key is known to reach this app's instances: it made or listed one of them, or wrote
+    /// the state. Until then a key for another workspace is possible, where every instance
+    /// answers 404: none is taken for gone from that alone.
+    pub key_vouched: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
+    pub fn key_vouched(&self) -> bool {
+        self.key_vouched.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn changed(&self) {
         let _ = self.events.send(Event::Changed);
     }
@@ -299,6 +307,9 @@ pub struct MachineRuntime {
     power: watch::Sender<Power>,
     /// When Agent37 put it to sleep, while it sleeps.
     slept_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Agent37 has no such instance, under a key not yet known to reach this app's instances:
+    /// maybe another workspace's key, so not taken for deleted.
+    not_in_workspace: std::sync::atomic::AtomicBool,
     /// As Agent37 last listed it.
     instance: Mutex<Option<Instance>>,
     watchdog: Mutex<Option<WatchdogStatus>>,
@@ -352,6 +363,7 @@ impl MachineRuntime {
             auth: Auth::default(),
             power: watch::channel(Power::Unknown).0,
             slept_at: Mutex::new(None),
+            not_in_workspace: std::sync::atomic::AtomicBool::new(false),
             instance: Mutex::new(None),
             watchdog: Mutex::new(None),
             watchdog_health: Mutex::new(WatchdogHealth::default()),
@@ -517,10 +529,22 @@ impl MachineRuntime {
 
     /// What Agent37 said of the instance; `None`: gone.
     pub fn observe(&self, instance: Option<&Instance>) -> Power {
+        use std::sync::atomic::Ordering;
         let Some(i) = instance else {
+            if !self.shared.key_vouched() {
+                // Another workspace's key, maybe: not gone for that.
+                if !self.not_in_workspace.swap(true, Ordering::SeqCst) {
+                    tracing::warn!("{} isn't in this key's Agent37 workspace", self.id());
+                    self.shared.changed();
+                }
+                return self.power();
+            }
             self.set_power(Power::Missing);
             return self.power();
         };
+        if self.not_in_workspace.swap(false, Ordering::SeqCst) {
+            self.shared.changed();
+        }
         let mut p = Power::of(&i.status);
         {
             // Agent37 leaves `slept_at` out for a moment after a sleep: then it slept about now,
@@ -542,6 +566,11 @@ impl MachineRuntime {
         }
         self.set_power(p);
         p
+    }
+
+    /// Agent37 has no such instance under a key that may be another workspace's.
+    pub fn not_in_workspace(&self) -> bool {
+        self.not_in_workspace.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// When Agent37 put it to sleep, while it sleeps.
@@ -709,6 +738,10 @@ impl MachineRuntime {
                     break;
                 }
                 Power::Missing => bail!("the machine no longer exists on Agent37"),
+                _ if self.not_in_workspace() => {
+                    self.set_power(Power::Unknown);
+                    bail!("the machine isn't in the Agent37 workspace of your current API key")
+                }
                 _ => {}
             }
             if started.elapsed() > READY_TIMEOUT {

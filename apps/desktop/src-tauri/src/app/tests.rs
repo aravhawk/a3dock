@@ -199,6 +199,69 @@ async fn untracked_instances_are_found_with_no_machines() {
     until("found by the launch's poll", || l.app.untracked().iter().any(|u| u.id == lost)).await;
 }
 
+/// A pasted key that reaches none of the tracked machines (another workspace's) is refused,
+/// unless the user confirms; one that reaches any of them, or with nothing tracked, is taken.
+#[tokio::test]
+async fn a_key_for_another_workspace_is_refused_unless_confirmed() {
+    let workspace_a = FakeAgent37::start().await;
+    let workspace_b = FakeAgent37::start().await;
+    let a_machine = vm(&workspace_a, json!({"app": "t337"}));
+    let tracked = vec!["deleted000".to_owned(), a_machine.clone()];
+    let e = check_new_key(&workspace_b.client(), &tracked, false).await.unwrap_err();
+    assert!(e.to_string().starts_with(OTHER_WORKSPACE), "{e}");
+    check_new_key(&workspace_b.client(), &tracked, true).await.unwrap();
+    check_new_key(&workspace_a.client(), &tracked, false).await.unwrap();
+    check_new_key(&workspace_b.client(), &[], false).await.unwrap();
+    assert_ne!(key_id("sk_live_a"), key_id("sk_live_b"));
+    assert!(!key_id("sk_live_a").contains("sk_live"));
+}
+
+/// Running on a key for another workspace than the one its state was made with: no machine is
+/// taken for deleted and no pending delete for done, on 404s alone. Switching back finds them.
+#[tokio::test]
+async fn another_workspaces_key_deletes_nothing_from_the_state() {
+    let fake = FakeAgent37::start().await;
+    let state = State {
+        machines: vec![record("inworkspa0", free())],
+        doomed: vec![instance("doomedina0")],
+        key_id: Some(key_id("sk_live_workspace_a")),
+        ..State::default()
+    };
+    let l = launch("other-workspace", fake, Some(state)).await;
+    for _ in 0..3 {
+        l.app.poll_power().await.unwrap();
+        l.app.reaper.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let m = l.app.machine("inworkspa0").unwrap();
+    assert_ne!(m.power(), Power::Missing);
+    assert!(m.not_in_workspace());
+    assert_eq!(l.app.views()[0].detail, "Not in this key's Agent37 workspace");
+    assert_eq!(l.app.doomed.lock().unwrap().clone(), [instance("doomedina0")], "still to delete");
+    l.app.save();
+    let saved = Store::new(&l.dir).load().unwrap();
+    assert_eq!(saved.key_id, Some(key_id("sk_live_workspace_a")), "still the state's own key");
+    assert_eq!(saved.machines.len(), 1);
+}
+
+/// A new key that lists one of the machines reaches them all: from then on Agent37 not having
+/// one means it is gone, and the state remembers the key.
+#[tokio::test]
+async fn a_key_that_lists_a_machine_is_trusted_from_then_on() {
+    let fake = FakeAgent37::start().await;
+    let listed = vm(&fake, json!({"app": "t337-test"}));
+    let state = State {
+        machines: vec![record(&listed, free()), record("deleted000", free())],
+        key_id: Some(key_id("sk_live_rotated_away")),
+        ..State::default()
+    };
+    let l = launch("key-vouched", fake, Some(state)).await;
+    l.app.poll_power().await.unwrap();
+    assert_eq!(l.app.machine("deleted000").unwrap().power(), Power::Missing);
+    l.app.save();
+    assert_eq!(Store::new(&l.dir).load().unwrap().key_id, Some(key_id(crate::agent37::fake::FAKE_KEY)));
+}
+
 /// A machine missing from the list is gone only once Agent37 says so of it.
 #[tokio::test]
 async fn a_machine_is_missing_only_on_agent37s_word() {

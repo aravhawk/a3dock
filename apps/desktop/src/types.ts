@@ -6,6 +6,9 @@
  */
 export type Setup = "starting" | "ready" | "apiKey" | "installT3";
 
+/** set_api_key rejects with a message starting so when the key reaches none of the machines t337 tracks (another Agent37 workspace's); `confirm: true` takes it anyway. */
+export const OTHER_WORKSPACE = "None of your t337 machines are in this key's Agent37 workspace";
+
 export type MachineState =
   | "working"
   | "idle"
@@ -183,8 +186,8 @@ export type SetupAction = "installT3" | "recheck";
 
 export interface Commands {
   get_state: [undefined, UiState];
-  /** Checks the key with Agent37, then keeps it in the OS keychain. Rejects with Agent37's reason. */
-  set_api_key: [{ key: string }, void];
+  /** Checks the key with Agent37, then keeps it in the OS keychain. Rejects with Agent37's reason, or OTHER_WORKSPACE… unless `confirm`. */
+  set_api_key: [{ key: string; confirm?: boolean }, void];
   /** Forgets the key (Settings → Sign out). Machines keep running on Agent37. */
   clear_api_key: [undefined, void];
   /** template: true = start from the user's template (the default when they have one) */
