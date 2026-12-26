@@ -213,11 +213,11 @@ cmd_login() {
 
 strip_ansi() { sed -E 's/\x1b\][^\x07\x1b]*(\x07|\x1b\\)//g; s/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g'; }
 
-# GitHub's device flow: no callback. admin:public_key so `tools.sh ssh-key` can add the key; git
-# then uses gh for HTTPS credentials.
+# GitHub's device flow: no callback. gh uses SSH for git (`tools.sh ssh-key` adds the key, so
+# admin:public_key); `setup-git` still makes gh git's credential helper for HTTPS remotes.
 login_gh() {
   command -v gh >/dev/null || die "GitHub CLI is not installed"
-  login_device gh "gh auth login --hostname github.com --git-protocol https --web --scopes admin:public_key" \
+  login_device gh "gh auth login --hostname github.com --git-protocol ssh --web --scopes admin:public_key" \
     'https://github\.com/login/device' 'one-time code: [A-Z0-9]{4}-[A-Z0-9]{4}'
   gh auth setup-git --hostname github.com
 }
