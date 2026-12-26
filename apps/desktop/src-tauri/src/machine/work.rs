@@ -1,4 +1,4 @@
-//! Work running on a machine: keeping it up for t3boat's own jobs, and guarding deletes.
+//! Work running on a machine: keeping it up for t337's own jobs, and guarding deletes.
 
 use super::{MachineRuntime, Power, HEARTBEAT_EVERY};
 use anyhow::{bail, Result};
@@ -21,7 +21,7 @@ impl MachineRuntime {
     /// nothing running, so it isn't woken just to ask.
     pub async fn check_idle_before_delete(&self) -> Result<()> {
         match self.settled_power().await {
-            Power::Stopped | Power::Missing => Ok(()),
+            Power::Stopped | Power::Failed | Power::Missing => Ok(()),
             Power::Running if self.watchdog_get("/status?fresh").await?.busy => {
                 bail!("work is still running on it (an agent or a build); wait for it to finish, or delete and discard")
             }

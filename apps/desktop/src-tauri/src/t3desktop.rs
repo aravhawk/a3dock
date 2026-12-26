@@ -12,6 +12,8 @@ use std::time::Duration;
 use crate::process::command;
 
 const BUNDLE_ID: &str = "com.t3tools.t3code";
+/// The CLI answers in about a second; a hung one must not hold up every wake behind it.
+const CLI_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 /// An environment linked into the desktop app's T3 server.
 #[derive(serde::Deserialize)]
@@ -29,15 +31,15 @@ fn home() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("no home directory"))
 }
 
-/// What t3boat may do on the desktop app's server: read its projects and their files.
+/// What t337 may do on the desktop app's server: read its projects and their files.
 const LOCAL_SCOPES: &[&str] = &["orchestration:read", "filesystem:read"];
 
 #[derive(Clone, Debug)]
 pub struct T3Desktop {
     /// The `t3` launcher the desktop app writes into `~/.t3/bin`; it runs the app's bundled CLI.
     cli: PathBuf,
-    /// Where t3boat keeps its session on the desktop app's server (T3 Code lists it under
-    /// Settings → Connections as "t3boat"). Set by the app before any API call.
+    /// Where t337 keeps its session on the desktop app's server (T3 Code lists it under
+    /// Settings → Connections as "t337"). Set by the app before any API call.
     token_file: Option<PathBuf>,
     /// Held across read-or-issue so overlapping calls share one session.
     token: Arc<tokio::sync::Mutex<Option<String>>>,
@@ -55,7 +57,7 @@ impl T3Desktop {
             .map(|cli| Self { cli, token_file: None, token: Arc::default() })
     }
 
-    #[cfg(test)]
+    /// The desktop app's CLI at `cli`: tests and the live check use a stand-in.
     pub fn at(cli: PathBuf) -> Self {
         Self { cli, token_file: None, token: Arc::default() }
     }
@@ -66,13 +68,20 @@ impl T3Desktop {
         self
     }
 
+    /// Runs the CLI with `args`, killed after `CLI_TIMEOUT`.
+    async fn run_cli(&self, args: &[&str]) -> Result<std::process::Output> {
+        let what = format!("t3 {}", args.first().copied().unwrap_or_default());
+        let mut cmd = command(&self.cli);
+        cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        tokio::time::timeout(CLI_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| anyhow!("{what} didn't answer within {}s", CLI_TIMEOUT.as_secs()))?
+            .with_context(|| format!("running {what}"))
+    }
+
     /// e.g. `0.1.10-nightly.20261114.4669`.
     pub async fn version(&self) -> Result<String> {
-        let out = command(&self.cli)
-            .arg("--version")
-            .output()
-            .await
-            .context("running t3 --version")?;
+        let out = self.run_cli(&["--version"]).await?;
         if !out.status.success() {
             bail!("t3 --version failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -86,12 +95,7 @@ impl T3Desktop {
     /// Runs the CLI's `environment` command: links live in the desktop app's database, which the
     /// CLI opens itself, so this works whether or not the app runs.
     async fn environment(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let out = command(&self.cli)
-            .arg("environment")
-            .args(args)
-            .output()
-            .await
-            .context("running t3 environment")?;
+        let out = self.run_cli(&[&["environment"], args].concat()).await?;
         if !out.status.success() {
             bail!("t3 environment {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -186,7 +190,8 @@ impl T3Desktop {
         self.authorized(|origin, token| {
             let payload = payload.clone();
             async move {
-                upstream::call(&origin, &token, tag, payload).await.map_err(|e| {
+                let local = upstream::Endpoint { url: origin, token, edge_key: None };
+                upstream::call(&local, tag, payload).await.map_err(|e| {
                     let rejected = e.chain().any(|c| {
                         matches!(c.downcast_ref(), Some(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 401)
                     });
@@ -197,7 +202,7 @@ impl T3Desktop {
         .await
     }
 
-    /// Runs `f` against the running desktop server with t3boat's session, issuing a new one
+    /// Runs `f` against the running desktop server with t337's session, issuing a new one
     /// when there is none or the server no longer knows it (the user revoked it).
     async fn authorized<T, F: Future<Output = Result<T>>>(&self, f: impl Fn(String, String) -> F) -> Result<T> {
         let origin = local_origin()?;
@@ -215,13 +220,13 @@ impl T3Desktop {
             return Ok(token.to_owned());
         }
         let mut cmd = command(&self.cli);
-        cmd.args(["auth", "session", "issue", "--token-only", "--ttl", "3650d", "--label", "t3boat"]);
+        cmd.args(["auth", "session", "issue", "--token-only", "--ttl", "3650d", "--label", "t337"]);
         for scope in LOCAL_SCOPES {
             cmd.args(["--scope", scope]);
         }
         let out = cmd.output().await.context("running t3 auth session issue")?;
         if !out.status.success() {
-            bail!("T3 Code refused t3boat a session: {}", String::from_utf8_lossy(&out.stderr).trim());
+            bail!("T3 Code refused t337 a session: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
         let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if let Some(path) = &self.token_file {
@@ -243,7 +248,7 @@ struct Unauthorized;
 
 impl std::fmt::Display for Unauthorized {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("T3 Code did not accept t3boat's session")
+        f.write_str("T3 Code did not accept t337's session")
     }
 }
 
@@ -260,12 +265,30 @@ fn local_origin() -> Result<String> {
 mod tests {
     use super::*;
 
-    /// Against the running desktop app, with t3boat's own session file:
+    /// A hung CLI (`t3 --version` stuck) fails after `CLI_TIMEOUT` instead of holding up every
+    /// wake behind it, and is killed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_cli_times_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("t337-hung-t3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("t3");
+        std::fs::write(&cli, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let e = T3Desktop::at(cli).version().await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(e.to_string().contains("didn't answer"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Against the running desktop app, with t337's own session file:
     /// `cargo test reads_the_desktop_projects -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
     async fn reads_the_desktop_projects() {
-        let dir = dirs::data_dir().unwrap().join("dev.t3boat.app");
+        let dir = dirs::data_dir().unwrap().join("dev.t337.app");
         let t3 = T3Desktop::locate().unwrap().with_token_file(dir.join("t3-token"));
         let projects = t3.projects().await.unwrap();
         assert!(!projects.is_empty());

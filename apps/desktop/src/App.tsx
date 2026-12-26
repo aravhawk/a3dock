@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { call, errorText, useUiState } from "./api";
-import type { LocalProject, McpClient, MachineView, SetupAction, UiState } from "./types";
+import type { BaseEnvStepId, LocalProject, McpClient, MachineView, SetupAction, UiState } from "./types";
 import { machineKey, type Action, type LoginAction } from "./machine";
-import { Ocean, type OceanBoat } from "./components/Ocean";
+import { BaseEnvCard, BaseEnvView, SetupBaseEnvCard } from "./components/BaseEnv";
 import { MachineRow } from "./components/MachineRow";
-import { NewMachine } from "./components/NewMachine";
+import { NewMachine, type NewMachineChoice } from "./components/NewMachine";
 import { SettingsView } from "./components/SettingsView";
 import { MachineDetails } from "./components/MachineDetails";
 import { SetupView } from "./components/SetupView";
+import { Header } from "./components/SubHeader";
 import { Costs } from "./components/Costs";
+import { Spinner, ToastContext, type ShowToast } from "./components/common";
 import { Icon } from "./components/Icons";
 
 /** "machine:<id>" = that machine's details */
-type View = "list" | "new" | "settings" | `machine:${string}`;
+type View = "list" | "new" | "settings" | "baseEnv" | `machine:${string}`;
 interface Toast {
   id: number;
   text: string;
@@ -26,42 +28,50 @@ function useToast() {
     const t = setTimeout(() => setToast(null), toast.tone === "error" ? 6000 : 4000);
     return () => clearTimeout(t);
   }, [toast]);
-  const show = useCallback((text: string, tone: Toast["tone"] = "error") => setToast({ id: Date.now(), text, tone }), []);
+  const show: ShowToast = useCallback((text, tone = "error") => setToast({ id: Date.now(), text, tone }), []);
   return { toast, show, dismiss: () => setToast(null) };
 }
 
 export default function App() {
   const { state, loadError, retry } = useUiState();
   const { toast, show, dismiss } = useToast();
+  // kept here so "dismiss" holds for as long as the app runs
+  const [hideBaseEnvHint, setHideBaseEnvHint] = useState(false);
+  const dismissBaseEnvHint = useCallback(() => setHideBaseEnvHint(true), []);
 
   let body;
   if (loadError) {
     body = (
-      <div className="view center">
-        <p className="lede">Couldn't reach t3boat: {loadError}</p>
-        <button className="btn btn-solid" onClick={retry}>
-          Try again
-        </button>
-      </div>
+      <>
+        <Header />
+        <div className="view">
+          <div className="view-body center">
+            <p className="lede">Couldn't reach t337: {loadError}</p>
+            <button className="btn btn-primary" onClick={retry}>
+              Try again
+            </button>
+          </div>
+        </div>
+      </>
     );
-  } else if (!state) {
-    body = <Ocean boats={[]} />;
-  } else if (state.setup !== "ready") {
+  } else if (!state || state.setup !== "ready") {
     body = <Setup state={state} onError={show} />;
   } else {
-    body = <Ready state={state} toast={show} />;
+    body = <Ready state={state} toast={show} baseEnvHint={!hideBaseEnvHint} onDismissBaseEnvHint={dismissBaseEnvHint} />;
   }
 
   return (
-    <div className="app">
-      {body}
-      {toast ? (
-        <div key={toast.id} className={`toast is-${toast.tone}`} role={toast.tone === "error" ? "alert" : "status"} onClick={dismiss}>
-          {toast.tone === "error" ? <Icon name="alert" size={12} /> : null}
-          <span>{toast.text}</span>
-        </div>
-      ) : null}
-    </div>
+    <ToastContext.Provider value={show}>
+      <div className="app">
+        {body}
+        {toast ? (
+          <div key={toast.id} className={`toast is-${toast.tone}`} role={toast.tone === "error" ? "alert" : "status"} onClick={dismiss}>
+            <Icon name={toast.tone === "error" ? "alert" : "check"} size={15} />
+            <span>{toast.text}</span>
+          </div>
+        ) : null}
+      </div>
+    </ToastContext.Provider>
   );
 }
 
@@ -70,33 +80,33 @@ function without<T>(record: Record<string, T>, key: string): Record<string, T> {
   return rest;
 }
 
-function Brand() {
-  return (
-    <div className="brand">
-      <span className="brand-name">t3boat</span>
-    </div>
-  );
-}
-
-function Setup({ state, onError }: { state: UiState; onError: (t: string) => void }) {
+function Setup({ state, onError }: { state: UiState | null; onError: ShowToast }) {
   const act = (action: SetupAction) => call("setup_action", { action }).catch((e) => onError(errorText(e)));
   return (
     <>
-      <Ocean boats={[{ key: "setup", name: "t3boat", state: "creating" }]}>
-        <Brand />
-      </Ocean>
-      <SetupView setup={state.setup} busy={state.setupBusy} signInCode={state.signInCode} onAction={act} />
+      <Header />
+      <SetupView setup={state?.setup ?? "starting"} busy={state?.setupBusy ?? false} onAction={act} />
     </>
   );
 }
 
-function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "error" | "info") => void }) {
+function Ready({
+  state,
+  toast,
+  baseEnvHint,
+  onDismissBaseEnvHint,
+}: {
+  state: UiState;
+  toast: ShowToast;
+  baseEnvHint: boolean;
+  onDismissBaseEnvHint: () => void;
+}) {
   const [view, setView] = useState<View>("list");
   const [pickProject, setPickProject] = useState(false); // details opened to add a project there
-  const [hover, setHover] = useState<string | null>(null);
-  const [draftName, setDraftName] = useState("");
   const [pending, setPending] = useState<Record<string, string>>({});
   const [deleteErrors, setDeleteErrors] = useState<Record<string, string>>({});
+  const [startingBaseEnv, setStartingBaseEnv] = useState(false);
+  const [basePending, setBasePending] = useState<BaseEnvStepId | "save" | "discard" | null>(null);
   const back = useCallback(() => setView("list"), []);
   const detailsError = useCallback((text: string) => toast(`Couldn't load details: ${text}`), [toast]);
 
@@ -109,16 +119,22 @@ function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "er
     if (detailsId && !selected) setView("list");
   }, [detailsId, selected]);
 
-  const boats: OceanBoat[] = useMemo(() => {
-    const list: OceanBoat[] = state.machines.map((m) => ({
-      key: machineKey(m),
-      name: m.name,
-      state: m.state,
-      pickable: canOpen(m),
-    }));
-    if (view === "new") list.push({ key: "__draft", name: draftName, state: "creating", label: draftName || "new" });
-    return list;
-  }, [state.machines, view, draftName]);
+  // Leave the base env view once it is gone (saved, discarded, or it never came up). A new one
+  // gets a moment to show up in the state.
+  const sawBaseEnv = useRef(false);
+  useEffect(() => {
+    if (view !== "baseEnv") {
+      sawBaseEnv.current = false;
+      return;
+    }
+    if (state.baseEnv) {
+      sawBaseEnv.current = true;
+      return;
+    }
+    if (startingBaseEnv) return;
+    const t = setTimeout(() => setView("list"), sawBaseEnv.current ? 0 : 1500);
+    return () => clearTimeout(t);
+  }, [view, state.baseEnv, startingBaseEnv]);
 
   const openDetails = (m: MachineView, pick = false) => {
     setPickProject(pick);
@@ -137,18 +153,15 @@ function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "er
     const [running, done] =
       l.cmd === "sign_in_agent"
         ? [call("sign_in_agent", { id: m.id, instanceId: l.agent.instanceId }), `${l.agent.name} is signed in on ${m.name}`]
-        : [call("turn_on_connect", { id: m.id }), `${m.name} is reachable from your other devices`];
+        : l.cmd === "sign_in_github"
+          ? [call("sign_in_github", { id: m.id }), `GitHub is signed in on ${m.name}`]
+          : [call("turn_on_connect", { id: m.id }), `${m.name} is reachable from your other devices`];
     running.then(
       (finished) => finished && toast(done, "info"),
       (e) => toast(`${m.name}: ${errorText(e)}`),
     );
   };
   const cancelLogin = (m: MachineView) => call("cancel_login", { id: m.id }).catch((e) => toast(`${m.name}: ${errorText(e)}`));
-
-  const pick = (key: string) => {
-    const m = state.machines.find((x) => machineKey(x) === key);
-    if (m && canOpen(m)) openDetails(m);
-  };
 
   /** Runs a machine command, showing `busy` on its row meanwhile. */
   const track = (m: MachineView, busy: string, job: () => Promise<void>) => {
@@ -191,44 +204,88 @@ function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "er
 
   const addMcp = (client: McpClient) => call("add_mcp", { client }).catch((e) => toast(errorText(e)));
 
-  const create = (name: string, size: string, projects: string[]) => {
+  const create = (choice: NewMachineChoice) => {
     setView("list");
-    call("create_machine", { name, size, projects }).catch((e) => toast(errorText(e)));
+    call("create_machine", choice).catch((e) => toast(errorText(e)));
   };
+
+  /** Opens the base env view, creating the VM unless there is one already. */
+  const openBaseEnv = (edit: boolean) => {
+    setView("baseEnv");
+    if (state.baseEnv || startingBaseEnv) return;
+    setStartingBaseEnv(true);
+    call("start_base_env", { edit })
+      .catch((e) => toast(`Couldn't start the base env: ${errorText(e)}`))
+      .finally(() => setStartingBaseEnv(false));
+  };
+
+  const baseStep = (step: BaseEnvStepId) => {
+    setBasePending(step);
+    call("base_env_step", { step })
+      .catch((e) => toast(errorText(e)))
+      // a discard may have started meanwhile
+      .finally(() => setBasePending((p) => (p === step ? null : p)));
+  };
+
+  const endBaseEnv = (how: "save" | "discard") => {
+    setBasePending(how);
+    call(how === "save" ? "save_base_env" : "discard_base_env", undefined)
+      .then(() => how === "save" && toast("Template saved", "info"))
+      .catch((e) => toast(`Couldn't ${how} the base env: ${errorText(e)}`))
+      .finally(() => setBasePending(null));
+  };
+
+  const run = (job: Promise<unknown>) => job.then(() => {}).catch((e) => toast(errorText(e)));
+
+  if (selected) {
+    return (
+      <MachineDetails
+        key={selected.id}
+        machine={selected}
+        state={state}
+        pending={pending[machineKey(selected)] ?? null}
+        deleteError={deleteErrors[machineKey(selected)] ?? null}
+        pickProject={pickProject}
+        onAction={(a) => act(selected, a)}
+        onLogin={(l) => login(selected, l)}
+        onCancelLogin={() => cancelLogin(selected)}
+        onAddProject={(p) => addProject(selected, p)}
+        onDismissDeleteError={() => setDeleteErrors((d) => without(d, machineKey(selected)))}
+        onError={detailsError}
+        onBack={back}
+      />
+    );
+  }
+
+  if (view === "baseEnv") {
+    return (
+      <BaseEnvView
+        baseEnv={state.baseEnv}
+        pending={basePending}
+        onStep={baseStep}
+        onCancelLogin={() => run(call("cancel_base_env_login", undefined))}
+        onTerminal={() => state.baseEnv && run(call("open_terminal", { id: state.baseEnv.id }))}
+        onSave={() => endBaseEnv("save")}
+        onDiscard={() => endBaseEnv("discard")}
+        onBack={back}
+      />
+    );
+  }
+
+  const baseEnvCard = state.baseEnv ? (
+    <BaseEnvCard baseEnv={state.baseEnv} onOpen={() => setView("baseEnv")} />
+  ) : startingBaseEnv ? (
+    <p className="busy card status-card">
+      <Spinner /> Starting your base env…
+    </p>
+  ) : !state.template && baseEnvHint ? (
+    <SetupBaseEnvCard onSetUp={() => openBaseEnv(false)} onDismiss={onDismissBaseEnvHint} />
+  ) : null;
 
   return (
     <>
-      <Ocean
-        boats={boats}
-        active={view === "new" ? "__draft" : selected ? machineKey(selected) : hover}
-        compact={view !== "list"}
-        onPick={view === "new" ? undefined : pick}
-      >
-        <Brand />
-        <button className="btn btn-icon btn-on-sea" onClick={() => setView("settings")} aria-label="Settings">
-          <Icon name="sliders" />
-        </button>
-      </Ocean>
-
-      {selected ? (
-        <MachineDetails
-          key={selected.id}
-          machine={selected}
-          sizes={state.sizes}
-          version={state}
-          pending={pending[machineKey(selected)] ?? null}
-          deleteError={deleteErrors[machineKey(selected)] ?? null}
-          pickProject={pickProject}
-          onAction={(a) => act(selected, a)}
-          onLogin={(l) => login(selected, l)}
-          onCancelLogin={() => cancelLogin(selected)}
-          onAddProject={(p) => addProject(selected, p)}
-          onDismissDeleteError={() => setDeleteErrors((d) => without(d, machineKey(selected)))}
-          onError={detailsError}
-          onBack={back}
-        />
-      ) : view === "new" ? (
-        <NewMachine state={state} onNameChange={setDraftName} onCreate={create} onBack={back} />
+      {view === "new" ? (
+        <NewMachine state={state} onCreate={create} onBack={back} />
       ) : view === "settings" ? (
         <SettingsView
           state={state}
@@ -239,55 +296,67 @@ function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "er
             })
           }
           onAddMcp={addMcp}
-          onQuit={() => call("quit_app", undefined).catch((e) => toast(errorText(e)))}
+          onBaseEnv={openBaseEnv}
+          onDeleteTemplate={() => run(call("delete_template", undefined))}
+          onSignOut={() => run(call("clear_api_key", undefined))}
+          onQuit={() => run(call("quit_app", undefined))}
           onBack={back}
         />
       ) : (
-        <div className="view">
-          {state.machines.length === 0 ? (
-            <div className="empty">
-              <h1 className="display">No machines yet</h1>
-              <p className="lede">
-                A machine is a cloud computer your T3 Code agents work on. It sleeps when nobody's working, and
-                sleeping is free.
-              </p>
-              <button className="btn btn-solid btn-lg" onClick={() => setView("new")}>
-                <Icon name="plus" /> New machine
-              </button>
+        <>
+          <Header>
+            <button className="btn btn-icon btn-ghost" onClick={() => setView("settings")} aria-label="Settings">
+              <Icon name="settings" />
+            </button>
+          </Header>
+          <div className="view">
+            <div className="view-body list-body">
+              {baseEnvCard}
+              {state.machines.length === 0 ? (
+                <div className="empty">
+                  <h1 className="title">No machines yet</h1>
+                  <p className="lede">
+                    A machine is a cloud computer your T3 Code agents work on. It sleeps when nobody is working, and then
+                    bills only its disk.
+                  </p>
+                  <button className="btn btn-primary btn-lg" onClick={() => setView("new")}>
+                    <Icon name="plus" /> New machine
+                  </button>
+                </div>
+              ) : (
+                <section className="section">
+                  <div className="list-head">
+                    <h2 className="section-title">
+                      Machines
+                      <span className="count">{state.machines.length}</span>
+                    </h2>
+                    <button className="btn btn-sm btn-outline" onClick={() => setView("new")}>
+                      <Icon name="plus" size={14} /> New machine
+                    </button>
+                  </div>
+                  <ul className="list">
+                    {state.machines.map((m) => (
+                      <MachineRow
+                        key={machineKey(m)}
+                        machine={m}
+                        sizes={state.sizes}
+                        pending={pending[machineKey(m)] ?? null}
+                        deleteError={deleteErrors[machineKey(m)] ?? null}
+                        onAction={(a) => act(m, a)}
+                        onLogin={(l) => login(m, l)}
+                        onCancelLogin={() => cancelLogin(m)}
+                        onDismissDeleteError={() => setDeleteErrors((d) => without(d, machineKey(m)))}
+                        onOpen={canOpen(m) ? (pick) => openDetails(m, pick) : undefined}
+                      />
+                    ))}
+                  </ul>
+                </section>
+              )}
             </div>
-          ) : (
-            <>
-              <div className="list-head">
-                <span className="caption">
-                  machines <span className="count">{state.machines.length}</span>
-                </span>
-                <button className="btn btn-sm btn-solid" onClick={() => setView("new")}>
-                  <Icon name="plus" size={12} /> New machine
-                </button>
-              </div>
-              <ul className="list">
-                {state.machines.map((m) => (
-                  <MachineRow
-                    key={machineKey(m)}
-                    machine={m}
-                    sizes={state.sizes}
-                    pending={pending[machineKey(m)] ?? null}
-                    deleteError={deleteErrors[machineKey(m)] ?? null}
-                    onAction={(a) => act(m, a)}
-                    onLogin={(l) => login(m, l)}
-                    onCancelLogin={() => cancelLogin(m)}
-                    onDismissDeleteError={() => setDeleteErrors((d) => without(d, machineKey(m)))}
-                    onHover={setHover}
-                    onOpen={canOpen(m) ? (pick) => openDetails(m, pick) : undefined}
-                  />
-                ))}
-              </ul>
-            </>
-          )}
-        </div>
+          </div>
+        </>
       )}
-
-      {selected ? null : <Costs costs={state.costs} />}
+      {view === "new" ? null : <Costs costs={state.costs} account={state.account} />}
     </>
   );
 }

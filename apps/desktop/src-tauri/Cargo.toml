@@ -1,14 +1,18 @@
 [package]
-name = "t3boat"
+name = "t337"
 version = "0.1.0"
-description = "Auto-sleeping T3 Code remote machines on your Boat subscription"
+description = "Auto-sleeping T3 Code remote machines on Agent37"
 license = "MIT"
 edition = "2024"
-default-run = "t3boat"
+default-run = "t337"
 
 [lib]
-name = "t3boat_lib"
+name = "t337_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# The in-process fake Agent37 server (`agent37::fake`) for tests outside this crate's own.
+test-util = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -37,9 +41,17 @@ url = "2"
 urlencoding = "2"
 bytes = "1"
 sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gdkx11 = "0.18"

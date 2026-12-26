@@ -1,23 +1,23 @@
-//! Signing an agent in on a machine with the vendor's own CLI login. The login runs on the
-//! machine and its localhost callback port is forwarded to this computer, so the browser's
-//! redirect after "Authorize" lands on the machine: no code to paste, and the credential is
-//! created on the machine and stays there. This computer's own logins are never touched.
+//! Signing an agent, or GitHub, in on a machine with the vendor's own CLI login (`tools.sh
+//! login`). The login runs on the machine: a device code shown here, or the browser's redirect
+//! after "Authorize" relayed to the CLI there. No code to paste, and the credential is created
+//! on the machine and stays there. This computer's own logins are never touched.
 
-use super::login::LoginStep;
-use super::MachineRuntime;
-use crate::boat::Attached;
+use super::login::{LoginStep, Timeouts};
+use super::{MachineRuntime, Power};
 use crate::proxy::cache::AgentProvider;
 use crate::proxy::upstream;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Result};
+use serde::Deserialize;
 use std::time::Duration;
 
 /// For the CLI to start its login and hand over the page.
-const URL_TIMEOUT: Duration = Duration::from_secs(30);
+const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Authorizing is a click, or a sign-in with a second factor, maybe after finding the tab later.
 /// Cancel ends it sooner.
-const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// On the machine: the page's address passes through a pipe here, and the CLI's output to a log.
-const LOGIN_DIR: &str = "/tmp/t3boat-login";
+const APPROVE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The id GitHub's sign-in shows under, beside the agents'.
+pub const GITHUB: &str = "github";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
@@ -47,20 +47,36 @@ impl Agent {
         }
     }
 
-    fn login(self) -> &'static str {
+    /// Its CLI, as `tools.sh` installs and signs it in.
+    fn tool(self) -> &'static str {
         match self {
-            Self::Claude => "claude auth login",
-            Self::Codex => "codex login",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
         }
     }
 }
 
-/// No agent there is signed in, and t3boat can sign one in: one is enough to work there, and one
+/// No agent there is signed in, and t337 can sign one in: one is enough to work there, and one
 /// whose status T3 can't tell may well be.
 pub fn needs_sign_in(agents: &[AgentProvider]) -> bool {
     agents.iter().all(|a| a.status == "unauthenticated")
         && agents.iter().any(|a| Agent::from_instance(&a.instance_id).is_some())
 }
+
+/// `tools.sh status`: what is installed and signed in there.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Tools {
+    gh: Gh,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Gh {
+    signed_in: bool,
+}
+
+const TIMEOUTS: Timeouts = Timeouts { page: PAGE_TIMEOUT, approve: APPROVE_TIMEOUT };
 
 impl MachineRuntime {
     pub async fn sign_in(&self, agent: Agent) -> Result<()> {
@@ -73,22 +89,15 @@ impl MachineRuntime {
             .into_iter()
             .find(|a| a.instance_id == agent.instance_id())
             .map_or_else(|| agent.name().to_owned(), |a| a.name);
-        self.run_login(Some(agent.instance_id()), &name, self.agent_login(agent)).await
+        self.run_login(Some(agent.instance_id()), &name, self.agent_login(agent, &name)).await
     }
 
-    async fn agent_login(&self, agent: Agent) -> Result<()> {
-        self.run_login_job(std::future::ready(Ok(login_script(agent))), |job| self.authorize(agent, job))
-            .await?;
+    async fn agent_login(&self, agent: Agent, name: &str) -> Result<()> {
+        self.run_login_job(agent.tool(), self.install(agent.tool()), name, TIMEOUTS).await?;
         self.set_login_step(LoginStep::Finishing);
         // T3 re-checks the provider and tells T3 Code; the sign-in nudge goes away with it, and
         // the recorded config learns it too.
-        let refreshed = upstream::call(
-            &self.upstream_url(),
-            &self.upstream_token(),
-            "server.refreshProviders",
-            serde_json::json!({}),
-        )
-        .await;
+        let refreshed = upstream::call(&self.upstream(), "server.refreshProviders", serde_json::json!({})).await;
         if let Ok(result) = refreshed {
             self.cache.lock().unwrap().fold_providers(&result["providers"]);
             self.save_cache();
@@ -96,69 +105,48 @@ impl MachineRuntime {
         Ok(())
     }
 
-    /// Opens the login's page, with its callback forwarded here, and waits for the approval.
-    async fn authorize(&self, agent: Agent, mut job: Attached) -> Result<()> {
-        let name = agent.name();
-        let failed = || format!("the {name} login failed");
-        let url = tokio::time::timeout(URL_TIMEOUT, job.next_url())
-            .await
-            .map_err(|_| anyhow!("the {name} login did not start on the machine"))??;
-        let Some(url) = url else {
-            job.wait().await.with_context(failed)?;
-            bail!("the {name} login ended without a sign-in page");
+    /// `gh auth login` there with a device code, then `gh auth setup-git`, so T3's clones and
+    /// pushes use the user's GitHub account.
+    pub async fn sign_in_github(&self) -> Result<()> {
+        let login = async {
+            self.run_login_job("gh", self.install("gh"), "GitHub", TIMEOUTS).await?;
+            self.set_login_step(LoginStep::Finishing);
+            self.refresh_github().await;
+            match self.record().github {
+                Some(true) => Ok(()),
+                _ => Err(anyhow!("GitHub's sign-in finished, but gh on the machine still isn't signed in")),
+            }
         };
-        let port = callback_port(&url).ok_or_else(|| anyhow!("the {name} login has no local callback"))?;
-        let _forward = self
-            .shared
-            .boat
-            .forward(&self.sandbox_id(), port)
-            .await
-            .with_context(|| format!("forwarding port {port} for the {name} login"))?;
-        self.open_login_page(&url)?;
-        tokio::time::timeout(AUTHORIZE_TIMEOUT, job.wait())
-            .await
-            .map_err(|_| anyhow!("the {name} sign-in was not finished in the browser"))?
-            .with_context(failed)
+        self.run_login(Some(GITHUB), "GitHub", login).await
     }
-}
 
-/// Runs `agent`'s login on the machine: prints its page's address once the CLI hands it to
-/// $BROWSER, then ends as the login does. Its terminal output goes to a log, whose end, less
-/// `script`'s own start and done lines, is the job's stderr when it fails; the address is never printed after it.
-fn login_script(agent: Agent) -> String {
-    format!(
-        "d={LOGIN_DIR}; rm -rf $d; mkdir -p $d; mkfifo $d/url; \
-         printf '#!/bin/sh\\necho \"$1\" > {LOGIN_DIR}/url\\n' > $d/browser; chmod +x $d/browser; \
-         BROWSER=$d/browser script -qfec '{}' $d/log >/dev/null 2>&1 & cli=$!; \
-         exec 3<>$d/url; until read -r -t 1 -u 3 url; do kill -0 $cli 2>/dev/null || break; done; \
-         [ -n \"$url\" ] && echo \"$url\"; \
-         wait $cli || {{ tail -n 5 $d/log | sed 's/\\x1b\\[[0-9;?]*[A-Za-z]//g; s/\\r$//; s/.*\\r//; /^Script \\(started\\|done\\) on /d' >&2; exit 1; }}",
-        agent.login()
-    )
-}
+    /// A machine made from plain Ubuntu has none of the CLIs: installed first, quickly when there.
+    async fn install(&self, tool: &str) -> Result<()> {
+        self.shared.a37.exec_ok(&self.id(), &format!("/root/.t337/tools.sh install {tool}")).await.map(drop)
+    }
 
-/// The port of a `redirect_uri=http://localhost:<port>/...` (or 127.0.0.1) parameter.
-fn callback_port(url: &str) -> Option<u16> {
-    let url = url::Url::parse(url).ok()?;
-    let redirect = url.query_pairs().find(|(k, _)| k == "redirect_uri")?.1;
-    let redirect = url::Url::parse(&redirect).ok()?;
-    matches!(redirect.host_str()?, "localhost" | "127.0.0.1").then_some(())?;
-    redirect.port()
+    /// Reads whether gh is signed in there. Only while it runs: an exec would wake it.
+    pub(super) async fn refresh_github(&self) {
+        if self.power() != Power::Running {
+            return;
+        }
+        let status = self.shared.a37.exec_ok(&self.id(), "/root/.t337/tools.sh status").await;
+        let tools = status.and_then(|out| {
+            let line = out.lines().rev().find(|l| l.starts_with('{')).ok_or_else(|| anyhow!("no status"))?;
+            Ok(serde_json::from_str::<Tools>(line)?)
+        });
+        match tools {
+            Ok(t) if self.record().github != Some(t.gh.signed_in) => self.update_record(|r| r.github = Some(t.gh.signed_in)),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("reading the tools on {}: {e:#}", self.id()),
+        }
+    }
+
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{callback_port, needs_sign_in, Agent, AgentProvider};
-
-    #[test]
-    fn finds_the_local_callback_port() {
-        let claude = "https://claude.com/cai/oauth/authorize?code=true&redirect_uri=http%3A%2F%2Flocalhost%3A43327%2Fcallback&state=x";
-        let codex = "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback";
-        let manual = "https://claude.com/cai/oauth/authorize?redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback";
-        assert_eq!(callback_port(claude), Some(43327));
-        assert_eq!(callback_port(codex), Some(1455));
-        assert_eq!(callback_port(manual), None);
-    }
+    use super::{needs_sign_in, Agent, AgentProvider, Tools};
 
     #[test]
     fn needs_a_sign_in_only_while_no_agent_is_signed_in() {
@@ -174,15 +162,22 @@ mod tests {
         let needs = |list: &[(&str, &str)]| needs_sign_in(&agents(list));
         // Claude alone is enough: Codex is no nag.
         assert!(!needs(&[("claudeAgent", "authenticated"), ("codex", "unauthenticated")]));
-        // An agent t3boat can't sign in counts as signed in, and one T3 can't tell may be.
+        // An agent t337 can't sign in counts as signed in, and one T3 can't tell may be.
         assert!(!needs(&[("opencode", "authenticated"), ("codex", "unauthenticated")]));
         assert!(!needs(&[("claudeAgent", "unknown"), ("codex", "unauthenticated")]));
-        // None signed in, and only an agent t3boat can't sign in: nothing to offer.
+        // None signed in, and only an agent t337 can't sign in: nothing to offer.
         assert!(!needs(&[("claude_work", "unauthenticated")]));
         assert!(needs(&[("claudeAgent", "unauthenticated"), ("claude_work", "unauthenticated"), ("codex", "unauthenticated")]));
         assert!(!needs(&[]));
-        // Only the default instances t3boat signs in.
+        // Only the default instances t337 signs in.
         assert_eq!(Agent::from_instance("claudeAgent"), Some(Agent::Claude));
         assert_eq!(Agent::from_instance("claude_work"), None);
+    }
+
+    #[test]
+    fn reads_tools_status() {
+        let line = r#"{"gh":{"installed":true,"signedIn":true,"account":"me","scopes":[]},"ssh":{"installed":false}}"#;
+        assert!(serde_json::from_str::<Tools>(line).unwrap().gh.signed_in);
+        assert!(!serde_json::from_str::<Tools>(r#"{"gh":{"installed":false}}"#).unwrap().gh.signed_in);
     }
 }

@@ -1,6 +1,7 @@
-//! MCP server so coding agents on this computer (Claude Code, Codex) can drive t3boat:
+//! MCP server so coding agents on this computer (Claude Code, Codex) can drive t337:
 //! streamable HTTP on loopback, one JSON response per request. Local processes are trusted
-//! (they could run the Boat CLI anyway); Host and Origin checks keep web pages out.
+//! (they run as the user, who holds the Agent37 key anyway); Host and Origin checks keep web
+//! pages out.
 
 use crate::app::App;
 use crate::machine::login::Cancelled;
@@ -23,15 +24,16 @@ use crate::process::command;
 use tokio::sync::OnceCell;
 
 pub const MCP_PORT: u16 = 47730;
-const NAME: &str = "t3boat";
+const NAME: &str = "t337";
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Longer calls answer early and finish in the background, staying under clients' tool
 /// timeouts (Codex: 60 s).
 const WAIT: Duration = Duration::from_secs(40);
 
-const INSTRUCTIONS: &str = "t3boat runs remote T3 Code machines (Boat sandboxes) for the user. \
-Machines sleep on their own when no agent works and wake when used; the user pays per minute awake. \
+const INSTRUCTIONS: &str = "t337 runs remote T3 Code machines (Agent37 VMs) for the user. \
+Machines sleep on their own when no agent works and wake when used, in about a second; the user pays per minute awake, \
+and for their disks while asleep. \
 Address a machine by its name or id from list_machines. \
 add_project puts one of the user's projects on a machine, as T3 Code's own \"Add to another machine\" \
 does. Each machine is also a linked environment of the user's T3 Code (t3_environment_links lists it): \
@@ -62,6 +64,7 @@ enum Call {
     CreateMachine {
         name: String,
         size: Option<String>,
+        template: Option<bool>,
         #[serde(default)]
         projects: Vec<String>,
     },
@@ -72,6 +75,8 @@ enum Call {
     ResizeMachine { machine: String, size: String },
     KeepAwake { machine: String, minutes: u32 },
     SignInAgent { machine: String, agent: String },
+    SignInGithub { machine: String },
+    OpenTerminal { machine: String },
     TurnOnConnect { machine: String },
     MachineDetails { machine: String },
     SetAutoSleep { machine: String, on: bool },
@@ -163,10 +168,10 @@ fn content(text: String, is_error: bool) -> Value {
 
 fn tool_list() -> Value {
     let machine = json!({ "type": "string", "description": "Machine name or id" });
-    let sizes = crate::machine::provision::SIZES;
+    let sizes = crate::machine::provision::sizes();
     let size = |description: &str| {
         let ids: Vec<&str> = sizes.iter().map(|s| s.id).collect();
-        let specs: Vec<String> = sizes.iter().map(|s| format!("{}: {}, ${}/h", s.id, s.spec, s.hourly)).collect();
+        let specs: Vec<String> = sizes.iter().map(|s| format!("{}: {}, ${:.4}/h awake", s.id, s.spec, s.hourly)).collect();
         json!({ "type": "string", "enum": ids, "description": format!("{description} ({})", specs.join("; ")) })
     };
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -179,23 +184,29 @@ fn tool_list() -> Value {
     json!([
         tool(
             "list_machines",
-            "Lists the user's t3boat machines with id, size, state (working | idle | asleep | waking | \
+            "Lists the user's t337 machines with id, size, state (working | idle | asleep | waking | \
              sleeping | creating | missing | unknown (still checking)) and a detail line, why its last wake failed (wakeError), its agents \
              by instanceId and whether each is signed in there (agents), whether it needs a sign-in, as no agent there is \
              (needsSignIn), a sign-in running there (login), its T3 version (t3Version), its T3 projects (with progress while one \
-             is being added), whether T3 Connect is on (connect), plus Boat costs today and this month and machine starts used \
-             today against the daily limit.",
+             is being added), whether T3 Connect is on (connect), its disk (usedGb, sizeGb, maxGb, warning), whether GitHub is \
+             signed in there (github), whether it was made from the user's base env template (fromTemplate), plus Agent37 costs \
+             today and this month (UTC days). `untracked` lists VMs that carry t337's tag on Agent37 but aren't machines \
+             here (id, name, status, created): they bill for their disk until deleted; t337 never deletes them on its own. \
+             `template` is the user's base env template new machines start from (savedAt, sizeGb, monthly, diskGb), or null; \
+             `baseEnv` the setup VM the user signs in on in t337's panel to make it (state, its checklist's steps, a sign-in \
+             running there), or null. The base env is set up and saved in t337's panel, not here.",
             json!({}),
             &[],
         ),
         tool(
             "create_machine",
-            "Creates a new remote machine with T3 Code on it. Takes about a minute. When it is ready, \
+            "Creates a new remote machine with T3 Code on it. Takes about half a minute. When it is ready, \
              T3 Code shows the user a dialog to add it as a backend; tell the user to confirm it there. \
              `projects` (ids from list_projects) are then added to it as add_project does.",
             json!({
                 "name": { "type": "string", "description": "Unique machine name" },
-                "size": size("Defaults to default"),
+                "size": size("Defaults to small"),
+                "template": { "type": "boolean", "description": "Start from the user's base env template (their sign-ins and tools). Defaults to true when they have one" },
                 "projects": { "type": "array", "items": { "type": "string" }, "description": "Project ids from list_projects" },
             }),
             &["name"],
@@ -212,8 +223,8 @@ fn tool_list() -> Value {
             "add_project",
             "Adds one of the user's T3 Code projects to a machine as T3 Code's own \"Add to another \
              machine\" does: clones it from its git remote there, registers it as a T3 project and \
-             copies its env files. Returns once cloned. A clone the git host refuses needs the user \
-             to sign in to it on that machine in T3 Code (Settings → Source control).",
+             copies its env files. Returns once cloned. A clone GitHub refuses needs GitHub signed in on \
+             that machine with an account that has access (sign_in_github).",
             json!({
                 "machine": machine,
                 "project": { "type": "string", "description": "Project id, title or path from list_projects" },
@@ -246,9 +257,9 @@ fn tool_list() -> Value {
         ),
         tool(
             "resize_machine",
-            "Changes a machine's size. An asleep machine applies it on its next wake; an idle one \
-             sleeps and wakes onto it now (unavailable meanwhile); a working one (agent or build), or one where \
-             an agent waits on the user, applies it after it next sleeps.",
+            "Changes a machine's size. An idle or asleep machine is resized now (woken if asleep; the VM reboots, \
+             so T3 there is unavailable for about 10 seconds); a working one (agent or build), or one where an agent \
+             waits on the user, is resized once it next goes idle.",
             json!({ "machine": machine, "size": size("New size") }),
             &["machine", "size"],
         ),
@@ -268,12 +279,26 @@ fn tool_list() -> Value {
             &["machine", "agent"],
         ),
         tool(
+            "sign_in_github",
+            "Signs GitHub in on a machine with `gh auth login`, so clones and pushes there use the user's GitHub \
+             account. Opens GitHub's device page in the user's browser on this computer and shows the code to \
+             type in t337's panel (list_machines' login.code has it too); the user must enter it and approve, so tell them to.",
+            json!({ "machine": machine }),
+            &["machine"],
+        ),
+        tool(
+            "open_terminal",
+            "Opens a terminal window on this computer with a shell on the machine (SSH as root), for the user.",
+            json!({ "machine": machine }),
+            &["machine"],
+        ),
+        tool(
             "turn_on_connect",
             "Turns on T3 Connect on a machine, so the user's other devices (the T3 Code phone app, a \
              browser) reach it with their T3 account. Opens T3's sign-in page in the user's browser on \
              this computer; the user must approve it there, so tell them to. Restarts T3 on the \
              machine, so it refuses while an agent works there or waits on the user. A sleeping machine still wakes only \
-             through t3boat on this computer.",
+             through t337 on this computer (or for its own scheduled work).",
             json!({ "machine": machine }),
             &["machine"],
         ),
@@ -320,8 +345,12 @@ impl Call {
     fn pending(&self) -> String {
         match self {
             Self::CreateMachine { name, .. } => format!(
-                "Creating {name}, about a minute. list_machines shows its progress. When it is ready, \
+                "Creating {name}, about half a minute. list_machines shows its progress. When it is ready, \
                  T3 Code asks the user to add it as a backend."
+            ),
+            Self::SignInGithub { machine } => format!(
+                "GitHub's sign-in for {machine} is open in the browser; the user must enter the code t337 shows and \
+                 approve. list_machines shows github: true once done."
             ),
             Self::SignInAgent { machine, agent } => format!(
                 "The {agent} sign-in for {machine} is open in the browser; the user must click Authorize. \
@@ -350,7 +379,7 @@ impl Tools for App {
                 && !e.is::<Cancelled>()
             {
                 tracing::warn!("tool call the client stopped waiting for: {e:#}");
-                self.shared.notify(NAME, crate::boat::plain(&e));
+                self.shared.notify(NAME, crate::agent37::plain(&e));
             }
         });
         match tokio::time::timeout(WAIT, rx).await {
@@ -362,9 +391,14 @@ impl Tools for App {
 
 async fn run(app: &Arc<App>, call: Call) -> Result<String> {
     Ok(match call {
-        Call::ListMachines {} => json!({ "machines": app.views(), "costs": app.costs() }).to_string(),
-        Call::CreateMachine { name, size, projects } => {
-            let m = app.create_machine(&name, size.as_deref().unwrap_or("default"), projects).await?;
+        Call::ListMachines {} => {
+            let (base_env, template) = app.base_env().view();
+            json!({ "machines": app.views(), "costs": app.costs(), "untracked": app.untracked(), "template": template, "baseEnv": base_env })
+                .to_string()
+        }
+        Call::CreateMachine { name, size, template, projects } => {
+            let template = template.unwrap_or(app.template().is_some());
+            let m = app.create_machine(&name, size.as_deref().unwrap_or("small"), template, projects).await?;
             format!(
                 "Created {} ({}). T3 Code now asks the user to add it as a backend; tell them to confirm.",
                 m.record().name,
@@ -399,7 +433,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
         Call::ResizeMachine { machine, size } => {
             let m = app.machine(&machine)?;
             m.resize(&size).await?;
-            format!("{} is set to {size}; it applies when it next wakes (right away if it was idle and no agent waited on the user).", m.record().name)
+            format!("{} is set to {size}; it is resized now if it was idle (T3 there restarts), else once it next goes idle.", m.record().name)
         }
         Call::SignInAgent { machine, agent } => {
             let Some(agent) = Agent::from_instance(&agent) else {
@@ -408,6 +442,15 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             let m = app.machine(&machine)?;
             m.sign_in(agent).await?;
             format!("{} is signed in on {}.", agent.name(), m.record().name)
+        }
+        Call::SignInGithub { machine } => {
+            let m = app.machine(&machine)?;
+            m.sign_in_github().await?;
+            format!("GitHub is signed in on {}.", m.record().name)
+        }
+        Call::OpenTerminal { machine } => {
+            app.open_terminal(&machine)?;
+            format!("Opened a terminal on {machine}.")
         }
         Call::TurnOnConnect { machine } => {
             let m = app.machine(&machine)?;
@@ -557,7 +600,7 @@ mod tests {
         let r = rpc("initialize", json!({ "protocolVersion": "2025-03-26" })).await;
         assert_eq!(r["id"], 7);
         assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(r["result"]["serverInfo"]["name"], "t3boat");
+        assert_eq!(r["result"]["serverInfo"]["name"], "t337");
         assert_eq!(r["result"]["capabilities"], json!({ "tools": {} }));
         let r = rpc("initialize", json!({ "protocolVersion": "1999-01-01" })).await;
         assert_eq!(r["result"]["protocolVersion"], DEFAULT_PROTOCOL_VERSION);
@@ -567,7 +610,8 @@ mod tests {
     async fn lists_tools_and_rejects_unknown_methods() {
         let tools = rpc("tools/list", json!({})).await["result"]["tools"].clone();
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 17);
+        assert!(names.contains(&"sign_in_github") && names.contains(&"open_terminal"));
         assert!(names.contains(&"sign_in_agent") && names.contains(&"delete_machine"));
         assert_eq!(rpc("ping", json!({})).await["result"], json!({}));
         assert_eq!(rpc("resources/list", json!({})).await["error"]["code"], -32601);
@@ -578,11 +622,15 @@ mod tests {
         let r = rpc("tools/call", json!({ "name": "list_machines" })).await;
         assert_eq!(r["result"], content("ListMachines".into(), false));
         let r = rpc("tools/call", json!({ "name": "create_machine", "arguments": { "name": "dev" } })).await;
-        assert_eq!(r["result"]["content"][0]["text"], r#"CreateMachine { name: "dev", size: None, projects: [] }"#);
+        assert_eq!(r["result"]["content"][0]["text"], r#"CreateMachine { name: "dev", size: None, template: None, projects: [] }"#);
+        let r = rpc("tools/call", json!({ "name": "create_machine", "arguments": { "name": "dev", "size": "large", "template": false } })).await;
+        assert_eq!(r["result"]["content"][0]["text"], r#"CreateMachine { name: "dev", size: Some("large"), template: Some(false), projects: [] }"#);
         let r = rpc("tools/call", json!({ "name": "sleep_machine", "arguments": { "machine": "dev" } })).await;
         assert_eq!(r["result"], content("an agent is working".into(), true));
         let r = rpc("tools/call", json!({ "name": "resize_machine", "arguments": { "machine": "dev", "size": "huge" } })).await;
-        assert_eq!(r["result"], content("unknown size huge".into(), true));
+        assert_eq!(r["result"], content("unknown size huge; t337 offers small and large".into(), true));
+        let r = rpc("tools/call", json!({ "name": "resize_machine", "arguments": { "machine": "dev", "size": "large" } })).await;
+        assert_eq!(r["result"], content("large".into(), false));
         for bad in [
             json!({ "name": "format_disk", "arguments": { "machine": "dev" } }),
             json!({ "name": "wake_machine", "arguments": {} }),

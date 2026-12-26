@@ -1,58 +1,72 @@
-// t3boat watchdog. Runs on the Boat sandbox next to the T3 server and stops the sandbox once no
-// agent works and nobody used it for `sleepAfterSecs`. It lives here, not on the laptop, so
-// machines finish their work and then sleep even when the laptop is closed.
+// t337 watchdog. Runs on the Agent37 VM next to the T3 server and lets the VM sleep once no agent
+// works and nobody used it for `sleepAfterSecs`. It lives here, not on the laptop, so machines
+// finish their work and then sleep even when the laptop is closed.
 //
-// To sleep it "drains": it publishes a manifest of the final orchestration state so the laptop
+// The VM cannot sleep itself (its own token can't call Agent37's API), but Agent37 sleeps an idle
+// VM on its own: `auto_sleep`, after `idleTimeoutSecs` (300 at least) without traffic through
+// its edge. Work on the VM is not traffic, so while the machine must stay up this watchdog sends
+// some: a request to the VM's own keepalive URL (an unauthenticated public port, answered by a
+// 204 on KEEPALIVE_PORT) every minute. To sleep, it stops.
+//
+// Before that it "drains": it publishes a manifest of the final orchestration state so the laptop
 // proxy can keep answering T3 Code truthfully while the machine sleeps. The proxy captures it
-// and acks, and the watchdog stops on its next tick, after its usual checks.
+// and acks; on the ack (or after a grace period, laptop gone) the machine is "drained": pings
+// stop, the laptop (if running) sleeps it at once with Agent37's API, else auto-sleep does within
+// idleTimeoutSecs + ~60 s. Any use meanwhile makes it active again. Memory survives a sleep, so a
+// wake resumes this process where it was: a long gap between ticks says it slept.
 //
-// The disk is saved as a Boat snapshot at every sleep: Boat deletes a stopped sandbox's disk
-// after 14 days, the saved snapshot stays, and t3boat restores the machine from it. An ack hands
-// the save to the laptop app, which makes it from the stopped sandbox and bills nothing. Without
-// one by the end of a grace period (laptop gone, its capture failed) the watchdog saves it
-// first, awake, then stops on a later tick. Only one save of its own runs at a time, and none
-// stops the machine while it runs: one called off by use runs on, and could finish after the app's.
+// Work T3 runs at a set time (automations, ...) needs the VM awake: when it drains with some due,
+// it asks Agent37 for a one-shot cron shortly before, which wakes the VM (only VMs made from a
+// workspace template accept crons; the status says so, and the laptop then wakes it itself).
 
 import { createServer } from "node:http";
-import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { execFile } from "node:child_process";
+import { readdirSync, readFileSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { availableParallelism, homedir, userInfo } from "node:os";
+import { availableParallelism, homedir } from "node:os";
 import { join } from "node:path";
 
 const HOME = homedir();
-const CONFIG_PATH = join(HOME, ".t3boat", "config.json");
-// On disk, so it survives watchdog restarts (upgrades); a stop ends it (see BOOT_ID).
-const KEEP_AWAKE_PATH = join(HOME, ".t3boat", "keep-awake-until");
+const DIR = join(HOME, ".t337");
+const CONFIG_PATH = join(DIR, "config.json");
+// On disk, so it survives watchdog restarts (upgrades); a sleep ends it (see BOOT_ID).
+const KEEP_AWAKE_PATH = join(DIR, "keep-awake-until");
 const MAX_KEEP_AWAKE_MINUTES = 24 * 60;
+// The wake cron this watchdog made, so a restarted one deletes it.
+const CRON_PATH = join(DIR, "cron.json");
+// boot.sh's copy of the AGENT37_* variables, for a watchdog started without them.
+const AGENT37_ENV_PATH = join(DIR, "agent37.env");
+// Test hook (tests/vm): a due time, ms since epoch, taken as if T3 had work due then.
+const TEST_DUE_PATH = join(DIR, "test-next-due-at");
 const DB_PATH = join(HOME, ".t3", "userdata", "statev2.sqlite");
 const T3_ORIGIN = "http://127.0.0.1:3773";
-const SETTINGS_PATH = join(HOME, ".t3", "userdata", "settings.json");
-// provision.sh's: Claude with Boat's Claude credential.
-const CLAUDE_LAUNCHER = join(HOME, ".t3boat", "claude");
-// Boat changes the credential whenever the account's changes, and on every resume.
-const CLAUDE_ROUTE_EVERY_MS = 60_000;
-const PORT = 3774;
+// Overridable for running it off a VM (tests) only.
+const PORT = Number(process.env.T337_WATCHDOG_PORT) || 3774;
+// Reachable without credentials through the VM's public port: it must serve nothing but GET /keepalive.
+const KEEPALIVE_PORT = Number(process.env.T337_KEEPALIVE_PORT) || 3775;
 const TICK_MS = 5_000;
-// The app's ack can take a poll, a capture of up to 12 s and the post. A miss costs a ~2 min save
-// while awake.
+// Agent37 counts a VM idle after idleTimeoutSecs without edge traffic; a ping a minute keeps it
+// well inside the minimum of 300 s, a missed one or two included.
+const PING_EVERY_MS = 60_000;
+// The app's ack can take a poll, a capture of up to 12 s and the post. A miss only delays the
+// sleep: drained without it, the app recaptures if it comes back meanwhile.
 const DRAIN_GRACE_MS = 45_000;
-// A tick that arrives this late means the VM was frozen: a warm resume after a stop.
+// A tick that arrives this late means the VM was frozen: it slept and woke.
 const RESUMED_GAP_MS = 30_000;
-// Still running this long after asking Boat to stop: the stop failed or a fast resume undid it.
-const STOP_SETTLE_MS = 90_000;
-// A save makes a fresh capture of the disk: about 2 min on a new small machine, more with a
-// fuller disk. One that hangs must not keep the machine up.
-const SNAPSHOT_TIMEOUT_MS = 10 * 60_000;
+// The wake cron fires this long before work is due: a wake takes seconds, T3 needs a few more.
+const CRON_LEAD_MS = 2 * 60_000;
+// Agent37 refused crons for this VM (made from agent37-ubuntu itself): asked again only this rarely.
+const CRON_UNSUPPORTED_RETRY_MS = 6 * 60 * 60_000;
+const CRON_RETRY_MS = 60_000;
+const STARTER_ORIGIN = (process.env.AGENT37_STARTER_API_ORIGIN || "https://www.agent37.com").replace(/\/+$/, "");
 
 const config = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
 const log = (...args) => console.log(new Date().toISOString(), ...args);
 
 /**
- * draining: the manifest is published, waiting for the app's ack or the grace period, or after a
- * failed stop for the app's stop or its own retry. saving: this watchdog saves the snapshot after
- * an unacked drain, manifest still published.
- * @type {"active" | "draining" | "saving" | "stopping"}
+ * draining: the manifest is published, waiting for the app's ack or the grace period; pings go on.
+ * drained: pings stopped, the VM may sleep any moment; manifest still published.
+ * @type {"active" | "draining" | "drained"}
  */
 let phase = "active";
 /** Last time anything held the machine up, CPU load included: the idle countdown starts here. */
@@ -120,25 +134,16 @@ function sampleCpu() {
 }
 let manifest = null;
 let drainStartedAt = 0;
-/**
- * This sleep's snapshot is seen to: the laptop app acked the drain (it saves the snapshot once
- * the machine has stopped), or this watchdog saved it. The next tick that finds the machine idle
- * stops it. Only hold() clears it.
- */
-let snapshotCovered = false;
-/** A `boat snapshot` this watchdog started still runs, whether or not its sleep was called off. */
-let saveRunning = false;
+/** When it was last drained; null while active or draining. */
+let drainedAt = null;
+/** The app acked this drain's manifest: no need to wait out the grace period. Only hold() clears it. */
+let acked = false;
 let lastTickAt = Date.now();
-let stopRequestedAt = 0;
-/** This watchdog's own last stop: within sleepAfterSecs of it the app gets the first try. */
-let selfStopAt = 0;
-/** Its last stop failed, and nobody used it since: it drains on, manifest kept, and retries. */
-let stopFailed = false;
-/** The latest tick found it idle right after a failed stop: the laptop app stops it. */
-let sleepBroken = false;
+/** The last wake from a sleep this watchdog noticed, ms since epoch. */
+let resumedAt = null;
 /** "Keep awake": no sleeping before this (ms since epoch), working or not; Infinity = until stopped. */
-// A stop ends any hold: after a cold resume (new boot) the stored one is void. A warm resume
-// keeps the boot, so the resume check in tick() ends it there.
+// A sleep ends any hold: after a cold boot the stored one is void (new boot id), and the resume
+// check in tick() ends it after a warm one.
 const BOOT_ID = readFileSafe("/proc/sys/kernel/random/boot_id").trim();
 const [storedUntil, storedBoot] = readFileSafe(KEEP_AWAKE_PATH).split(" ");
 let keepAwakeUntil = storedBoot === BOOT_ID ? Number(storedUntil) || 0 : 0;
@@ -164,12 +169,12 @@ function setKeepAwake(minutes) {
 // time stays behind in T3's rows after it ran.
 const DUE_SOON_MS = 5 * 60_000;
 const OVERDUE_MS = 2 * 60_000;
-/** When T3 next starts work on its own, ms since epoch; null for never. t3boat wakes the machine for it. */
+/** When T3 next starts work on its own, ms since epoch; null for never. A cron or t337 wakes the machine for it. */
 let nextDueAt = null;
 const dueSoon = () => nextDueAt !== null && nextDueAt - Date.now() < DUE_SOON_MS;
 
-// Events only a person causes, from any client: T3 Code through t3boat, but also a phone or
-// another computer through T3 Connect, which t3boat never sees.
+// Events only a person causes, from any client: T3 Code through t337, but also a phone or
+// another computer through T3 Connect, which t337 never sees.
 const PERSON_EVENTS = [
   "thread.created",
   "thread.visit-recorded",
@@ -214,6 +219,7 @@ function readT3State() {
       ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending'`),
       ...times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`),
       ...times(`SELECT json_extract(payload_json, '$.snoozedUntil') AS t ${recovering}`),
+      Number(readFileSafe(TEST_DUE_PATH).trim() || NaN),
     ].filter((t) => Number.isFinite(t) && Date.now() - t < OVERDUE_MS);
     nextDueAt = due.length > 0 ? Math.min(...due) : null;
 
@@ -394,23 +400,6 @@ function readManifest() {
   }
 }
 
-/**
- * Saves the snapshot awake after an unacked drain, then drains on with it seen to: the next tick
- * that finds the machine idle stops it. Any use meanwhile calls the sleep off; the save runs on
- * and covers nothing. The drain's manifest stays: events since it call the stop off too.
- */
-async function save() {
-  phase = "saving";
-  saveRunning = true;
-  log("saving snapshot", config.snapshot);
-  // A machine that cannot save still sleeps: it must not bill on, and Boat keeps its disk 14 days.
-  await boat(["snapshot", config.sandbox, config.snapshot], SNAPSHOT_TIMEOUT_MS).catch((e) => log("snapshot failed", e.message));
-  saveRunning = false;
-  // Called off: it covers nothing. Still saving, it is this sleep's own: none starts beside one.
-  if (phase !== "saving") return;
-  snapshotCovered = true;
-  phase = "draining";
-}
 
 /** Publishes the manifest. Only right after a fresh check found no agent working. */
 function drain() {
@@ -425,157 +414,6 @@ function drain() {
   log("draining", manifest?.sequence);
 }
 
-/** Someone uses the machine: it stays up, and CPU load may hold it up again. */
-function touch(reason) {
-  lastUsedAt = Date.now();
-  stopFailed = false;
-  hold(reason);
-}
-
-/** Keeps the machine up and restarts the idle countdown, calling off a sleep in progress. */
-function hold(reason) {
-  sleepRequested = false;
-  lastActivityAt = Date.now();
-  if (phase !== "active") log(`back to active: ${reason}`);
-  phase = "active";
-  manifest = null;
-  snapshotCovered = false;
-  sleepBroken = false;
-}
-
-/** Runs the Boat CLI, in a login shell for its PATH. */
-function boat(args, timeout) {
-  return new Promise((resolve, reject) => {
-    execFile("bash", ["-lc", 'boat "$@" --json', "boat", ...args], { timeout }, (err, stdout, stderr) =>
-      err ? reject(new Error(stderr.trim() || stdout.trim() || err.message)) : resolve(stdout),
-    );
-  });
-}
-
-/** Use is turned away from here on; still running STOP_SETTLE_MS later, the stop failed. */
-function markStopping(how) {
-  phase = "stopping";
-  stopRequestedAt = Date.now();
-  sleepBroken = false;
-  log(how);
-}
-
-function stopSelf() {
-  markStopping("stopping sandbox");
-  selfStopAt = stopRequestedAt;
-  const started = stopRequestedAt;
-  boat(["stop", config.sandbox], STOP_SETTLE_MS).catch((e) => {
-    log("boat stop failed", e.message);
-    // An error from an older attempt (one a warm resume woke) says nothing about this machine.
-    if (phase === "stopping" && stopRequestedAt === started) stopFailedNow();
-  });
-}
-
-/**
- * Not use, so no hold(): it drains on with its manifest, which keeps the laptop app's capture
- * confirmed, and the next tick that finds it idle reports its sleep broken (see finishDrain).
- */
-function stopFailedNow() {
-  stopFailed = true;
-  phase = "draining";
-}
-
-let claudeRoutedAt = 0;
-let claudeRouting = false;
-/**
- * T3 starts Claude through the launcher only while a clean login shell gets a Claude credential
- * from Boat (Boat's loader leaves none when Claude has its own login on the machine): T3 offers
- * its Update button only for Claude's own binary. Set as the default Claude instance's binary
- * path in T3's settings, which T3 reloads as they change; a path set otherwise stays.
- */
-function routeClaude() {
-  if (claudeRouting) return;
-  claudeRouting = true;
-  claudeRoutedAt = Date.now();
-  const user = userInfo().username;
-  const probe =
-    'for n in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; do [ -z "${!n-}" ] || exit 0; done; exit 3';
-  const env = [`HOME=${HOME}`, `USER=${user}`, `LOGNAME=${user}`, "SHELL=/bin/bash", "PATH=/usr/local/bin:/usr/bin:/bin"];
-  execFile("env", ["-i", ...env, "bash", "-lc", probe], { timeout: 10_000 }, (err) => {
-    claudeRouting = false;
-    // A login shell that failed or hung tells nothing: left as it is.
-    if (err && err.code !== 3) return log("Claude credential check failed", err.message);
-    try {
-      setClaudeBinary(!err);
-    } catch (e) {
-      log("Claude binary path not set", e.message);
-    }
-  });
-}
-
-function setClaudeBinary(launcher) {
-  let settings = {};
-  let mode = 0o600;
-  try {
-    settings = JSON.parse(readFileSync(SETTINGS_PATH, "utf8"));
-    mode = statSync(SETTINGS_PATH).mode & 0o777;
-  } catch (e) {
-    if (e.code !== "ENOENT") throw e;
-  }
-  const instances = settings.providerInstances ?? {};
-  const claude = instances.claudeAgent ?? { driver: "claudeAgent" };
-  const { binaryPath, ...config } = claude.config ?? {};
-  if (launcher ? binaryPath : binaryPath !== CLAUDE_LAUNCHER) return;
-  instances.claudeAgent = { ...claude, config: launcher ? { ...config, binaryPath: CLAUDE_LAUNCHER } : config };
-  settings.providerInstances = instances;
-  // Renamed into place: T3 never reads it half written.
-  writeFileSync(`${SETTINGS_PATH}.t3boat`, JSON.stringify(settings, null, 2), { mode });
-  renameSync(`${SETTINGS_PATH}.t3boat`, SETTINGS_PATH);
-  log(launcher ? "Claude starts with Boat's credential" : "Claude starts on its own");
-}
-
-async function tick() {
-  const now = Date.now();
-  // A drain begun during this tick's checks (by "Sleep now") waits for the next tick's.
-  const drainBefore = drainStartedAt;
-  const resumed = now - lastTickAt > RESUMED_GAP_MS;
-  if (resumed) {
-    setKeepAwake(0);
-    touch("resumed");
-  }
-  lastTickAt = now;
-  if (resumed || now - claudeRoutedAt >= CLAUDE_ROUTE_EVERY_MS) routeClaude();
-  if (phase === "stopping") {
-    if (now - stopRequestedAt > STOP_SETTLE_MS) stopFailedNow();
-    return;
-  }
-
-  sampleCpu();
-  await refreshWorking();
-  // The app was granted a stop during the check: it wins, and the event cursor stays for a retry.
-  if (phase === "stopping") return;
-  let personActed = false;
-  try {
-    personActed = readT3State();
-  } catch (e) {
-    log("T3 state unavailable", e.message);
-  }
-  if (agentsWorking()) return touch("agent working");
-  if (personActed) return touch("used in T3");
-  if (keptAwake()) return touch("kept awake");
-  if (cpuBusy()) return hold("cpu busy");
-  if (dueSoon()) return hold("work due");
-  // Can't tell: don't sleep, but it isn't activity either, so flaky checks can't hold it up forever.
-  if (unknownBusy()) return;
-
-  const idleMs = now - lastActivityAt;
-  if (phase === "active" && idleMs >= config.sleepAfterSecs * 1000) drain();
-  // Only here, past every check above, or on /overdue-stop's own fresh check, does a drain end in
-  // a stop. Not while a save of its own runs: one called off could finish after the app's.
-  else if (
-    phase === "draining" &&
-    drainStartedAt === drainBefore &&
-    !saveRunning &&
-    (snapshotCovered || now - drainStartedAt >= DRAIN_GRACE_MS)
-  )
-    finishDrain();
-}
-
 /** Anything happened since the manifest: someone uses the machine after all. */
 function newEvents() {
   let current = null;
@@ -585,16 +423,262 @@ function newEvents() {
   return manifest !== null && current !== null && current.sequence !== manifest.sequence;
 }
 
-/** Stops once the snapshot is seen to, else saves it first. */
+/** Stops the pings: the VM sleeps unless something calls it off first. */
 function finishDrain() {
   if (newEvents()) return touch("new events");
-  // Right after a failed stop the laptop app stops it. Later, or with no app to, it retries:
-  // counted from its own stop, so the app's retries can't put that off.
-  sleepBroken = stopFailed && Date.now() - selfStopAt < config.sleepAfterSecs * 1000;
-  if (sleepBroken) return;
-  if (snapshotCovered) stopSelf();
-  // Not awaited: ticks go on during a save, so an agent starting to work calls it off.
-  else save();
+  phase = "drained";
+  drainedAt = Date.now();
+  log("drained: keepalive pings stopped");
+}
+
+/** Someone uses the machine: it stays up, and CPU load may hold it up again. */
+function touch(reason) {
+  lastUsedAt = Date.now();
+  hold(reason);
+}
+
+/** Keeps the machine up and restarts the idle countdown, calling off a sleep in progress. */
+function hold(reason) {
+  sleepRequested = false;
+  lastActivityAt = Date.now();
+  const wasDrained = phase === "drained";
+  if (phase !== "active") log(`back to active: ${reason}`);
+  phase = "active";
+  manifest = null;
+  acked = false;
+  drainedAt = null;
+  // At once: Agent37 may be about to sleep it.
+  if (wasDrained) ping();
+}
+
+/**
+ * Whatever holds the machine up, after a fresh refreshWorking(): true if anything does. A person's
+ * event counts once, so only one caller may look at a time (ticks and /sleep-check are serial).
+ */
+function held() {
+  let personActed = false;
+  try {
+    personActed = readT3State();
+  } catch (e) {
+    log("T3 state unavailable", e.message);
+  }
+  if (agentsWorking()) return touch("agent working"), true;
+  if (personActed) return touch("used in T3"), true;
+  if (keptAwake()) return touch("kept awake"), true;
+  if (cpuBusy()) return hold("cpu busy"), true;
+  if (dueSoon()) return hold("work due"), true;
+  // Can't tell: don't sleep, but it isn't activity either, so flaky checks can't hold it up
+  // forever (unknownBusy ends after UNKNOWN_BUSY_MS).
+  if (unknownBusy()) {
+    if (phase !== "active") hold("T3 not answering");
+    return true;
+  }
+  return false;
+}
+
+/**
+ * A long gap between ticks: the VM slept and woke. A sleep ends a keep-awake. Drained, it stays
+ * drained: whoever woke it says why (the app with /activity, a cron with the work now due, which
+ * holds it up); a stray request lets it sleep again after idleTimeoutSecs.
+ */
+function onResumed(gapMs) {
+  resumedAt = Date.now();
+  log(`resumed after ${Math.round(gapMs / 1000)}s`);
+  if (keepAwakeUntil !== 0) setKeepAwake(0);
+  if (phase === "active") touch("resumed");
+}
+
+// --- keepalive ----------------------------------------------------------------------------
+
+const keepalive = { lastPingAt: null, lastOkAt: null, failures: 0, lastError: null };
+let pinging = false;
+
+/** One request to the VM's own public URL: edge traffic, which Agent37 counts as use. */
+async function ping() {
+  if (pinging) return;
+  pinging = true;
+  keepalive.lastPingAt = Date.now();
+  try {
+    const res = await fetch(`${config.keepaliveUrl.replace(/\/+$/, "")}/keepalive`, {
+      signal: AbortSignal.timeout(20_000),
+    });
+    await res.arrayBuffer();
+    if (res.status !== 204) throw new Error(`HTTP ${res.status}`);
+    keepalive.lastOkAt = Date.now();
+    keepalive.failures = 0;
+    keepalive.lastError = null;
+  } catch (e) {
+    keepalive.failures++;
+    keepalive.lastError = e.message;
+    log("keepalive ping failed", e.message);
+  } finally {
+    pinging = false;
+  }
+}
+
+function pingIfDue() {
+  if (phase !== "drained" && Date.now() - (keepalive.lastPingAt ?? 0) >= PING_EVERY_MS) ping();
+}
+
+// --- wake cron ----------------------------------------------------------------------------
+
+/** The cron this watchdog made: { id, at (ms, the minute it fires), schedule }, or null. */
+let cron = parseJson(readFileSafe(CRON_PATH));
+/** none | scheduled | unsupported (Agent37 refused: 400) | failed (anything else; retried). */
+const wakeCron = { state: cron ? "scheduled" : "none", error: null, since: 0 };
+let cronSync = null;
+
+function parseJson(s) {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
+
+function managedToken() {
+  const fromFile = readFileSafe(AGENT37_ENV_PATH)
+    .split("\n")
+    .find((l) => l.startsWith("AGENT37_MANAGED_TOKEN="));
+  return (process.env.AGENT37_MANAGED_TOKEN || fromFile?.slice("AGENT37_MANAGED_TOKEN=".length) || "").trim();
+}
+
+/** Agent37's in-VM API, with the VM's own token. */
+async function starter(method, path, body) {
+  const token = managedToken();
+  if (!token) throw new Error("no AGENT37_MANAGED_TOKEN");
+  const res = await fetch(`${STARTER_ORIGIN}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(15_000),
+  });
+  const json = parseJson(await res.text());
+  return { status: res.status, json, message: json?.error?.message ?? json?.message ?? `HTTP ${res.status}` };
+}
+
+/** Cron fields for the UTC minute of `ms`: "M H D Mon *". Fires again a year later: deleted before. */
+function cronSchedule(ms) {
+  const d = new Date(ms);
+  return `${d.getUTCMinutes()} ${d.getUTCHours()} ${d.getUTCDate()} ${d.getUTCMonth() + 1} *`;
+}
+
+/** The minute the cron should fire, or null for none: going to sleep with work due later. */
+function wantedCron() {
+  if (phase === "active" || nextDueAt === null) return null;
+  const at = Math.floor((nextDueAt - CRON_LEAD_MS) / 60_000) * 60_000;
+  // Due sooner, it holds the machine up instead (dueSoon).
+  return at > Date.now() + 60_000 ? at : null;
+}
+
+/** Makes the cron match wantedCron(): one at a time. */
+function syncCron() {
+  cronSync ??= reconcileCron()
+    .catch((e) => {
+      wakeCron.state = "failed";
+      wakeCron.error = e.message;
+      wakeCron.since = Date.now();
+      log("wake cron", e.message);
+    })
+    .finally(() => (cronSync = null));
+  return cronSync;
+}
+
+async function reconcileCron() {
+  const want = wantedCron();
+  // Fired already (its minute passed), no longer wanted, or for another time.
+  if (cron && (cron.at !== want || cron.at < Date.now() - 60_000)) await deleteCron(cron.id);
+  if (cron || want === null) return;
+  const retryAfter = wakeCron.state === "unsupported" ? CRON_UNSUPPORTED_RETRY_MS : wakeCron.state === "failed" ? CRON_RETRY_MS : 0;
+  if (Date.now() - wakeCron.since < retryAfter) return;
+  const schedule = cronSchedule(want);
+  const res = await starter("POST", "/api/starter/crons", { schedule, prompt: "t337 wake", name: "t337-wake" });
+  wakeCron.since = Date.now();
+  if (res.status === 200 || res.status === 201) {
+    cron = { id: res.json.id, at: want, schedule };
+    writeFileSync(CRON_PATH, JSON.stringify(cron));
+    wakeCron.state = "scheduled";
+    wakeCron.error = null;
+    log(`wake cron ${cron.id} at ${new Date(want).toISOString()} (${schedule})`);
+  } else {
+    // 400: this VM takes no crons (made from agent37-ubuntu itself). The app wakes it instead.
+    wakeCron.state = res.status === 400 ? "unsupported" : "failed";
+    wakeCron.error = res.message;
+    log(`wake cron refused: ${res.status} ${res.message}`);
+  }
+}
+
+async function deleteCron(id) {
+  const res = await starter("DELETE", `/api/starter/crons/${encodeURIComponent(id)}`);
+  if (res.status !== 200 && res.status !== 404) throw new Error(`deleting cron ${id}: ${res.status} ${res.message}`);
+  if (cron?.id === id) {
+    cron = null;
+    rmSync(CRON_PATH, { force: true });
+    if (wakeCron.state === "scheduled") wakeCron.state = "none";
+  }
+  log(`wake cron ${id} deleted`);
+}
+
+/** At start: any t337 wake cron left by an earlier watchdog (one killed mid-way) goes. */
+async function deleteLeftoverCrons() {
+  try {
+    const res = await starter("GET", "/api/starter/crons");
+    if (res.status !== 200) return;
+    for (const c of res.json?.data ?? []) if (c.name === "t337-wake") await deleteCron(c.id);
+  } catch (e) {
+    log("listing crons", e.message);
+  }
+}
+
+// --- loop and API -------------------------------------------------------------------------
+
+async function tick() {
+  const now = Date.now();
+  // A drain begun during this tick's checks (by "Sleep now") waits for the next tick's.
+  const drainBefore = drainStartedAt;
+  if (now - lastTickAt > RESUMED_GAP_MS) onResumed(now - lastTickAt);
+  lastTickAt = now;
+  // While the machine must stay up, the ping comes first: nothing below may delay it.
+  pingIfDue();
+  sampleCpu();
+  await refreshWorking();
+  if (!held()) {
+    const idleMs = now - lastActivityAt;
+    if (phase === "active" && idleMs >= config.sleepAfterSecs * 1000) drain();
+    else if (phase === "draining" && drainStartedAt === drainBefore && (acked || now - drainStartedAt >= DRAIN_GRACE_MS)) {
+      // The cron goes in before the pings stop: the app may sleep the VM as soon as it reads "drained".
+      await syncCron();
+      finishDrain();
+    } else if (phase === "drained" && newEvents()) touch("new events");
+  }
+  await syncCron();
+  pingIfDue();
+}
+
+// The billed disk (the home folder): the app grows it while the machine is idle once it is over
+// 80% full. Null if it can't be read.
+function disk() {
+  try {
+    const s = statfsSync(HOME);
+    return { usedBytes: (s.blocks - s.bfree) * s.bsize, availBytes: s.bavail * s.bsize, sizeBytes: s.blocks * s.bsize };
+  } catch {
+    return null;
+  }
+}
+
+// SSH sessions open on the VM (a shell from t337's "Open terminal", scp, a port forward): sshd
+// names each session's process `sshd: user@tty` (`sshd-session: ...` from OpenSSH 9.8). A person
+// may be in one, so t337 doesn't grow the disk (a cold boot) under it. Null if /proc can't be read.
+function sshSessions() {
+  try {
+    let n = 0;
+    for (const pid of readdirSync("/proc")) {
+      if (/^\d+$/.test(pid) && /^sshd(-session)?: \S+@/.test(readFileSafe(`/proc/${pid}/cmdline`).split("\0")[0])) n++;
+    }
+    return n;
+  } catch {
+    return null;
+  }
 }
 
 function status() {
@@ -610,16 +694,19 @@ function status() {
     keepAwakeForever: keepAwakeUntil === Infinity,
     keepAwakeSecs: Number.isFinite(keepAwakeUntil) ? Math.max(0, Math.ceil((keepAwakeUntil - Date.now()) / 1000)) : 0,
     idleSecs: Math.floor((Date.now() - lastActivityAt) / 1000),
-    // Its own stop failed and it is still idle: the laptop app stops it.
-    sleepBroken,
-    // A snapshot save still runs, maybe called off: restarting this watchdog would kill it.
-    saving: saveRunning,
     sleepAfterSecs: config.sleepAfterSecs,
+    idleTimeoutSecs: config.idleTimeoutSecs,
     nextDueAt,
     workDue: dueSoon(),
-    // While stopping, it names the sequence the machine stops at: the proxy trusts its
-    // capture only when they match.
+    // While draining or drained, the sequence the machine sleeps at: the proxy trusts its capture
+    // only when they match.
     manifest: phase === "active" ? null : manifest,
+    drainedAt,
+    resumedAt,
+    keepalive,
+    wakeCron: { state: wakeCron.state, at: cron?.at ?? null, error: wakeCron.error },
+    disk: disk(),
+    sshSessions: sshSessions(),
   };
 }
 
@@ -635,12 +722,18 @@ function readBody(req) {
   });
 }
 
+function authorized(req) {
+  const given = Buffer.from(req.headers.authorization ?? "");
+  const expected = Buffer.from(`Bearer ${config.secret}`);
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
 const server = createServer(async (req, res) => {
   const reply = (code, value) => {
     res.writeHead(code, { "content-type": "application/json" });
     res.end(value === undefined ? "" : JSON.stringify(value));
   };
-  if (req.headers.authorization !== `Bearer ${config.secret}`) return reply(401, { error: "unauthorized" });
+  if (!authorized(req)) return reply(401, { error: "unauthorized" });
   try {
     if (req.method === "GET" && req.url === "/status") return reply(200, status());
     if (req.method === "GET" && req.url === "/status?fresh") {
@@ -649,23 +742,20 @@ const server = createServer(async (req, res) => {
       return reply(200, status());
     }
     if (req.method === "POST" && req.url === "/activity") {
-      // { resumed }: the proxy just resumed the sandbox, so the stop asked for here is over. A
-      // tick only notices a freeze of RESUMED_GAP_MS or more.
+      // { resumed }: the app just woke the VM from a sleep. A tick only notices a freeze of
+      // RESUMED_GAP_MS or more.
       const { resumed } = JSON.parse((await readBody(req)) || "{}");
       if (resumed) {
+        resumedAt = Date.now();
         setKeepAwake(0);
-        touch("resumed");
-        routeClaude();
-        return reply(200, status());
       }
-      // Too late to call off a stop: the proxy waits for it and resumes the machine.
-      if (phase === "stopping") return reply(409, { error: "stopping", ...status() });
-      touch("user activity");
+      touch(resumed ? "woken by the app" : "user activity");
+      pingIfDue();
       return reply(200, status());
     }
     if (req.method === "POST" && req.url === "/drain") {
       // "Sleep now" from the tray. Never mid-turn; it does end a keep-awake. Drains on this fresh
-      // check; the tick decides the stop as usual.
+      // check; the tick decides the rest as usual.
       await refreshWorking();
       // A busy CPU alone doesn't refuse: "Sleep now" is the user's explicit call.
       if (agentsBusy()) {
@@ -680,47 +770,35 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && req.url === "/keep-awake") {
       // { minutes }: null = until stopped, 0 ends it. Counted on this machine's clock, never the laptop's.
       const { minutes } = JSON.parse((await readBody(req)) || "{}");
-      // Too late during a stop (checked after the body: a stop can begin meanwhile): the proxy
-      // waits for it, resumes the machine and asks again.
-      if (phase === "stopping") return reply(409, { error: "stopping", ...status() });
       const valid = minutes === null || (Number.isInteger(minutes) && minutes >= 0 && minutes <= MAX_KEEP_AWAKE_MINUTES);
       if (!valid) return reply(400, { error: "minutes must be null (until stopped) or 0 to " + MAX_KEEP_AWAKE_MINUTES });
       setKeepAwake(minutes);
       if (minutes !== 0) touch("keep awake");
+      pingIfDue();
       return reply(200, status());
     }
     if (req.method === "POST" && req.url === "/sleep-ack") {
-      // The proxy captured this state and saves the snapshot once stopped: no need to wait out
-      // the grace period. The next tick decides the stop, after its usual checks.
+      // The proxy captured this state: no need to wait out the grace period. The next tick
+      // decides, after its usual checks.
       const { sequence } = JSON.parse((await readBody(req)) || "{}");
-      if (phase === "draining" && manifest && sequence === manifest.sequence) snapshotCovered = true;
+      if (phase === "draining" && manifest && sequence === manifest.sequence) acked = true;
       return reply(200, status());
     }
-    if (req.method === "POST" && req.url === "/overdue-stop") {
-      // The app stops a machine whose own stop failed, but only on this fresh check: use since the
-      // tick that found it idle wins. 200 says go; the app's stop then settles like this
-      // watchdog's own.
-      const { failed } = JSON.parse((await readBody(req)) || "{}");
-      // The app's stop failed: drains on as after its own; the watchdog retries once its window ends.
-      if (failed) {
-        // Only the app's own stop: a report that comes late must not call off this watchdog's retry.
-        if (phase === "stopping" && stopRequestedAt !== selfStopAt) stopFailedNow();
-        return reply(200, status());
-      }
-      const notNow = () => reply(409, { error: "not now", ...status() });
-      if (!sleepBroken) return notNow();
-      await refreshWorking();
-      // A tick may have stopped or held it meanwhile.
-      if (!sleepBroken) return notNow();
-      // Refreshes nextDueAt, and moves the event cursor: a person's event is handled here.
-      let personActed = false;
-      try {
-        personActed = readT3State();
-      } catch {}
-      if (personActed) touch("used in T3");
-      if (!sleepBroken || isBusy() || dueSoon() || newEvents()) return notNow();
-      markStopping("stopping sandbox from the app");
-      return reply(200, status());
+    if (req.method === "POST" && req.url === "/sleep-check") {
+      // The app is about to sleep the VM with Agent37's API: only if, checked now, it is still
+      // drained and nothing holds it up. 200 says go. Checked with the tick's own checks, and
+      // never beside a tick, so a person's event is seen by one of them.
+      const go = await serially(async () => {
+        if (phase !== "drained") return false;
+        await refreshWorking();
+        if (held() || newEvents()) {
+          if (phase === "drained") touch("new events");
+          return false;
+        }
+        await syncCron();
+        return phase === "drained";
+      });
+      return go ? reply(200, status()) : reply(409, { error: "not drained", ...status() });
     }
     reply(404, { error: "not found" });
   } catch (e) {
@@ -728,10 +806,27 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, "127.0.0.1", () => log(`watchdog on ${PORT}, sleep after ${config.sleepAfterSecs}s`));
-// One tick at a time: a slow T3 check must never finish after a newer tick started a stop.
+// Only GET /keepalive, with no credentials: this port has an unauthenticated public URL.
+const keepaliveServer = createServer((req, res) => {
+  res.writeHead(req.method === "GET" && req.url === "/keepalive" ? 204 : 404);
+  res.end();
+});
+
+let running = Promise.resolve();
+/** Runs `f` after the tick or check before it: one at a time. */
+function serially(f) {
+  const result = running.then(f);
+  running = result.catch(() => {});
+  return result;
+}
+
+// One tick at a time: a slow T3 check must never finish after a newer tick decided otherwise.
 async function loop() {
-  await tick().catch((e) => log("tick failed", e.message));
+  await serially(tick).catch((e) => log("tick failed", e.message));
   setTimeout(loop, TICK_MS);
 }
+
+server.listen(PORT, "0.0.0.0", () => log(`watchdog on ${PORT}, sleep after ${config.sleepAfterSecs}s`));
+keepaliveServer.listen(KEEPALIVE_PORT, "0.0.0.0");
+deleteLeftoverCrons();
 loop();

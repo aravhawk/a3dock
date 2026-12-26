@@ -1,24 +1,26 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useMachineDetails, useLatestThread } from "../api";
-import type { MachineDetails as Details, LocalProject, MachineLogin, MachineView, Size } from "../types";
+import type { MachineDetails as Details, LocalProject, MachineLogin, MachineView, UiState } from "../types";
 import {
   ACTIONS,
   autoSleep,
   duration,
+  gb,
+  GITHUB_LOGIN,
   hourly,
   STAY_AWAKE,
   keepAwake,
   canCancelLogin,
   loginStep,
-  machineKey,
   money,
   powerAction,
   openIn,
   primaryAction,
   resizeHint,
   resizeTo,
-  seedOf,
   shortDate,
+  SIGN_IN_GITHUB,
+  STATE_LABELS,
   signInTo,
   sizeOf,
   timeLeft,
@@ -27,17 +29,15 @@ import {
   type LoginAction,
 } from "../machine";
 import { AgentName } from "./AgentLogos";
-import { BoatIcon } from "./BoatIcon";
-import { DeleteErrorNote, Dots, useArmed, useDetail, useEscape, useSecsLeft } from "./common";
+import { DeleteErrorNote, DeviceCode, Spinner, StatusDot, useArmed, useDetail, useEscape, useSecsLeft } from "./common";
 import { Icon } from "./Icons";
 import { ProjectPicker } from "./ProjectPicker";
 import { SubHeader } from "./SubHeader";
 
 interface Props {
   machine: MachineView;
-  sizes: Size[];
   /** latest UiState; every new one triggers a details refetch */
-  version: unknown;
+  state: UiState;
   pending: string | null;
   deleteError: string | null;
   /** opened from the row's "Add a project…" or "Add one": start with the project picker open */
@@ -53,8 +53,7 @@ interface Props {
 
 export function MachineDetails({
   machine: m,
-  sizes,
-  version,
+  state,
   pending,
   deleteError,
   pickProject,
@@ -66,7 +65,7 @@ export function MachineDetails({
   onError,
   onBack,
 }: Props) {
-  const d = useMachineDetails(m.id, version, onError);
+  const d = useMachineDetails(m.id, state, onError);
   const busy = !!pending;
   const gone = m.state === "missing";
   const latestThread = useLatestThread(m.id);
@@ -79,31 +78,32 @@ export function MachineDetails({
   return (
     <div className={`view details state-${m.state}`}>
       <SubHeader title={m.name} onBack={onBack} />
-      <div className="view-body details-body">
-        <Glance m={m} size={sizeOf(sizes, m.size)} d={d} />
+      <div className="view-body">
+        <Glance m={m} state={state} d={d} />
         {gone ? null : <Power m={m} busy={busy} onAction={onAction} />}
-        <Agents m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
-        <Connect m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
+        {gone ? null : (
+          <>
+            <SignIns m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
+            <Connect m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
+          </>
+        )}
         <Projects m={m} pickProject={pickProject} onAddProject={onAddProject} />
-        <MachineMore
-          m={m}
-          sizes={sizes}
-          busy={busy}
-          deleteError={deleteError}
-          onAction={onAction}
-          onDismissDeleteError={onDismissDeleteError}
-        />
+        {gone ? null : (
+          <MachineMore
+            m={m}
+            state={state}
+            busy={busy}
+            deleteError={deleteError}
+            onAction={onAction}
+            onDismissDeleteError={onDismissDeleteError}
+          />
+        )}
         <p className="details-meta">
           {d ? (
             <>
-              {m.t3Version && (
-                <>
-                  <span>T3 {m.t3Version}</span>
-                  <span className="sep">·</span>
-                </>
-              )}
-              <span>created {shortDate(d.createdAt)}</span>
-              <span className="sep">·</span>
+              {m.t3Version ? <span>T3 {m.t3Version}</span> : null}
+              <span>Created {shortDate(d.createdAt * 1000)}</span>
+              {m.fromTemplate ? <span>From base env</span> : null}
               <span className="selectable details-id">{m.id}</span>
             </>
           ) : (
@@ -111,24 +111,27 @@ export function MachineDetails({
           )}
         </p>
       </div>
-      <div className="view-foot details-foot">
+      <div className="view-foot is-row">
+        {gone ? null : (
+          <button className="btn btn-lg btn-outline" disabled={busy} onClick={() => onAction(ACTIONS.terminal)}>
+            <Icon name="terminal" size={15} />
+            {ACTIONS.terminal.label}
+          </button>
+        )}
         <button
-          className={`btn btn-lg ${primaryArmed ? "btn-danger" : primary.solid ? "btn-solid" : "btn-outline"}`}
+          className={`btn btn-lg grow ${primaryArmed || gone ? "btn-danger" : "btn-primary"}`}
           disabled={busy}
           aria-busy={busy}
           onClick={runPrimary}
         >
           {pending ? (
             <>
-              <Dots /> {pending}
+              <Spinner /> {pending}
             </>
           ) : primaryArmed ? (
             "Confirm"
           ) : (
-            <>
-              {primary.label}
-              {primary.cmd === "open_machine" && !primary.solid ? <Icon name="open" size={10} /> : null}
-            </>
+            primary.label
           )}
         </button>
       </div>
@@ -136,64 +139,105 @@ export function MachineDetails({
   );
 }
 
-/** What a user scans for first: is it working, what is it, what does it cost. */
-function Glance({ m, size, d }: { m: MachineView; size: Size | undefined; d: Details | null }) {
-  // "Working · 2 threads · 3 subagents" → headline "Working", the rest underneath
+/** What a user scans for first: is it working, what is it, what does it cost, is the disk fine. */
+function Glance({ m, state, d }: { m: MachineView; state: UiState; d: Details | null }) {
+  // "Working · 2 threads · 3 subagents" → the pill says "Working", the rest goes beside it
   const detail = useDetail(m);
-  const [headline, ...rest] = detail.split(" · ");
+  const rest = detail.split(" · ");
+  if (rest[0] === STATE_LABELS[m.state]) rest.shift();
+  const size = sizeOf(state.sizes, m.size);
   return (
-    <section className="glance" aria-label={`${m.name}: ${detail}`}>
-      <div className="glance-top">
-        <div className="glance-boat">
-          <BoatIcon state={m.state} seed={seedOf(machineKey(m))} />
-        </div>
-        <div className="glance-text">
-          <span className="glance-state">
-            <i className="state-dot" aria-hidden />
-            {headline}
-          </span>
-          {rest.length ? <span className="glance-detail">{rest.join(" · ")}</span> : null}
-          <span className="glance-spec">
-            <span className="chip">{m.size}</span>
-            {size ? (
-              <>
-                <span>{size.spec}</span>
-                <span className="glance-rate">{hourly(size.hourly)}</span>
-              </>
-            ) : null}
-          </span>
-        </div>
+    <section className="card glance" aria-label={`${m.name}: ${detail}`}>
+      <div className="glance-state">
+        <StatusDot state={m.state} label />
+        <span className="glance-detail">{rest.join(" · ")}</span>
       </div>
-      <div className="glance-costs">
-        <Stat label="today" value={d && money(d.costToday)} />
-        <Stat label="this month" value={d && money(d.costMonth)} />
-        <Stat label="awake today" value={d && duration(d.awakeSecsToday)} />
+      <p className="glance-spec">
+        <span className="badge">{m.size}</span>
+        {size ? (
+          <span>
+            {size.spec} · {hourly(size.hourly)} awake
+          </span>
+        ) : null}
+      </p>
+      <div className="stats">
+        <Stat label="Today" value={d && money(d.costToday)} />
+        <Stat label="This month" value={d && money(d.costMonth)} />
+        <Stat label="Awake today" value={d && duration(d.awakeSecsToday)} />
       </div>
+      {m.state === "missing" ? null : <DiskMeter m={m} perGb={state.diskMonthlyPerGb} />}
     </section>
   );
 }
 
 function Stat({ label, value }: { label: string; value: string | null }) {
   return (
-    <div className="cost">
-      <span className="caption">{label}</span>
-      <span className="cost-value">{value ?? <span className="skel skel-value" />}</span>
+    <div className="stat">
+      <span className="stat-label">{label}</span>
+      <span className="stat-value">{value ?? <span className="skel skel-value" />}</span>
     </div>
   );
 }
 
-function Section({ title, count, extra, children }: { title: string; count?: number; extra?: ReactNode; children: ReactNode }) {
+const DISK_WARNINGS = {
+  nearlyFull: "Almost full. t337 grows it once nobody is using it.",
+  atMax: "At the 30 GB maximum. Free up space.",
+  growing: "Growing disk, restarting…",
+} as const;
+
+function DiskMeter({ m, perGb }: { m: MachineView; perGb: number }) {
+  const disk = m.disk;
+  if (!disk) {
+    return (
+      <div className="disk">
+        <div className="disk-top">
+          <span>Disk</span>
+          <span className="muted">Size not known yet</span>
+        </div>
+      </div>
+    );
+  }
+  const full = Math.min(1, disk.sizeGb ? disk.usedGb / disk.sizeGb : 0);
+  return (
+    <div className={`disk${disk.warning ? ` is-${disk.warning}` : ""}`}>
+      <div className="disk-top">
+        <span>Disk</span>
+        <span className="disk-size">
+          {gb(disk.usedGb)} of {gb(disk.sizeGb)} GB
+        </span>
+      </div>
+      <div
+        className="meter"
+        role="meter"
+        aria-label="Disk used"
+        aria-valuemin={0}
+        aria-valuemax={disk.sizeGb}
+        aria-valuenow={disk.usedGb}
+      >
+        <span style={{ width: `${full * 100}%` }} />
+      </div>
+      {disk.warning ? (
+        <p className="disk-note" role="status">
+          {disk.warning === "growing" ? <Spinner /> : <Icon name="alert" size={13} />}
+          {DISK_WARNINGS[disk.warning]}
+        </p>
+      ) : null}
+      <p className="hint">
+        {money(disk.sizeGb * perGb)} a month, also while asleep
+        {disk.sizeGb < disk.maxGb ? ` · grows up to ${gb(disk.maxGb)} GB` : ""}
+      </p>
+    </div>
+  );
+}
+
+function Section({ title, count, children }: { title: string; count?: number; children: ReactNode }) {
   return (
     <section className="section">
-      <div className="section-head">
-        <span className="caption">
-          {title}
-          {count ? <span className="count">{count}</span> : null}
-        </span>
-        <span className="section-rule" />
-        {extra}
-      </div>
-      {children}
+      <h2 className="section-title">
+        {title}
+        {count ? <span className="count">{count}</span> : null}
+      </h2>
+      <div className="card group">{children}</div>
     </section>
   );
 }
@@ -208,12 +252,12 @@ function Power({ m, busy, onAction }: { m: MachineView; busy: boolean; onAction:
   const on = want ?? !m.keepAwakeForever;
 
   return (
-    <Section title="power">
-      <label className="toggle">
-        <span className="toggle-text">
-          <span className="toggle-name">Auto sleep</span>
+    <Section title="Power">
+      <label className="line is-toggle">
+        <span className="line-text">
+          <span className="line-title">Auto sleep</span>
           <span className="hint">
-            {on ? "Sleeps 3 min after agents finish; asleep is free" : "Stays up and bills until you turn this back on"}
+            {on ? "Sleeps 3 min after agents finish. Asleep bills only the disk." : "Stays up and bills until you turn this on."}
           </span>
         </span>
         <input
@@ -228,21 +272,25 @@ function Power({ m, busy, onAction }: { m: MachineView; busy: boolean; onAction:
           }}
         />
       </label>
-      <div className="power-row">
+      <div className="line power-row">
         {/* the wake-failure note below has the same action as "Try again" */}
         {m.wakeError && power === ACTIONS.wake ? null : (
-          <button className="btn btn-sm btn-quiet" disabled={busy || !power} onClick={() => power && onAction(power)}>
+          <button className="btn btn-sm btn-outline" disabled={busy || !power} onClick={() => power && onAction(power)}>
             {(power ?? ACTIONS.sleep).label}
           </button>
         )}
         {on ? <StayAwake m={m} busy={busy} onAction={onAction} /> : null}
       </div>
       {m.wakeError ? (
-        <div className="row-note is-danger" role="alert">
-          <span className="row-note-text">Couldn't wake: {m.wakeError}</span>
-          <button className="btn btn-link" disabled={busy} onClick={() => onAction(ACTIONS.retry)}>
-            {ACTIONS.retry.label}
-          </button>
+        <div className="line">
+          <div className="note is-danger is-block" role="alert">
+            <span className="note-text">Couldn't wake: {m.wakeError}</span>
+            <div className="note-actions">
+              <button className="btn btn-xs btn-outline" disabled={busy} onClick={() => onAction(ACTIONS.retry)}>
+                {ACTIONS.retry.label}
+              </button>
+            </div>
+          </div>
         </div>
       ) : null}
     </Section>
@@ -259,8 +307,7 @@ function StayAwake({ m, busy, onAction }: { m: MachineView; busy: boolean; onAct
   if (m.keepAwakeUntil !== null) {
     return (
       <div className="stay-awake is-on" role="status">
-        <i className="state-dot" aria-hidden />
-        <span className="stay-awake-left">Awake · {timeLeft(left)} left</span>
+        <span>Awake · {timeLeft(left)} left</span>
         <button className="btn btn-link" disabled={busy} onClick={() => onAction(keepAwake(0))}>
           Stop
         </button>
@@ -270,16 +317,16 @@ function StayAwake({ m, busy, onAction }: { m: MachineView; busy: boolean; onAct
   return (
     <div className="stay-awake">
       <button
-        className={`btn btn-sm btn-quiet stay-awake-btn${open ? " is-open" : ""}`}
+        className={`btn btn-sm btn-ghost stay-awake-btn${open ? " is-open" : ""}`}
         aria-expanded={open}
         disabled={busy}
         onClick={() => setOpen((o) => !o)}
       >
         Stay awake for…
-        <Icon name="chevron" size={8} />
+        <Icon name="chevron" size={13} />
       </button>
       {open ? (
-        <div className="segmented stay-awake-options" role="menu">
+        <div className="segmented" role="menu">
           {STAY_AWAKE.map((min) => (
             <button
               key={min}
@@ -309,8 +356,8 @@ interface LoginProps {
 /** Where a sign-in is, with a way out: it can wait on a browser tab that was left. */
 function LoginRunning({ login, onCancel }: { login: MachineLogin; onCancel: () => void }) {
   return (
-    <span className="line-status caption">
-      <Dots /> <span className="line-status-text">{loginStep(login)}</span>
+    <span className="line-status">
+      <Spinner /> <span className="line-status-text">{loginStep(login)}</span>
       {canCancelLogin(login) ? (
         <button className="btn btn-link" onClick={onCancel}>
           Cancel
@@ -320,42 +367,58 @@ function LoginRunning({ login, onCancel }: { login: MachineLogin; onCancel: () =
   );
 }
 
-function Agents({ m, busy, onLogin, onCancelLogin }: LoginProps) {
+const SignedIn = ({ text = "Signed in" }: { text?: string }) => (
+  <span className="line-ok">
+    <Icon name="check" size={13} /> {text}
+  </span>
+);
+
+/** Its agents' accounts and GitHub. */
+function SignIns({ m, busy, onLogin, onCancelLogin }: LoginProps) {
   const login = m.login;
+  const agentLogin = login?.instanceId != null && login.instanceId !== GITHUB_LOGIN ? login : null;
   // A running sign-in keeps its row even when the list was cleared meanwhile (T3 upgraded during the wake).
   const agents =
-    login?.instanceId != null && !m.agents.some((a) => a.instanceId === login.instanceId)
-      ? [...m.agents, { instanceId: login.instanceId, name: login.name, signedIn: false, canSignIn: false }]
+    agentLogin && !m.agents.some((a) => a.instanceId === agentLogin.instanceId)
+      ? [...m.agents, { instanceId: agentLogin.instanceId!, name: agentLogin.name, signedIn: false, canSignIn: false }]
       : m.agents;
-  if (!agents.length) return null;
+  const githubLogin = login?.instanceId === GITHUB_LOGIN ? login : null;
   return (
-    <Section title="agents">
-      <ul className="lines">
-        {agents.map((a) => (
-          <li key={a.instanceId} className="line">
-            <span className="line-main">
-              <AgentName name={a.name} />
-            </span>
-            {login?.instanceId === a.instanceId ? (
-              <LoginRunning login={login} onCancel={onCancelLogin} />
-            ) : a.signedIn ? (
-              <span className="line-ok">
-                <Icon name="check" size={10} /> signed in
-              </span>
-            ) : a.canSignIn ? (
-              <button
-                className="btn btn-sm btn-outline"
-                disabled={busy || !!login || m.state === "missing"}
-                onClick={() => onLogin(signInTo(a))}
-              >
-                Sign in
-              </button>
-            ) : (
-              <span className="caption">signed out</span>
-            )}
-          </li>
-        ))}
-      </ul>
+    <Section title="Sign-ins">
+      {agents.map((a) => (
+        <div key={a.instanceId} className="line">
+          <span className="line-main">
+            <AgentName name={a.name} />
+          </span>
+          {login?.instanceId === a.instanceId ? (
+            <LoginRunning login={login} onCancel={onCancelLogin} />
+          ) : a.signedIn ? (
+            <SignedIn />
+          ) : a.canSignIn ? (
+            <button className="btn btn-sm btn-outline" disabled={busy || !!login} onClick={() => onLogin(signInTo(a))}>
+              Sign in
+            </button>
+          ) : (
+            <span className="muted">Signed out</span>
+          )}
+          {login?.instanceId === a.instanceId && login.code ? <DeviceCode code={login.code} /> : null}
+        </div>
+      ))}
+      <div className="line">
+        <span className="line-main">GitHub</span>
+        {githubLogin ? (
+          <LoginRunning login={githubLogin} onCancel={onCancelLogin} />
+        ) : m.github ? (
+          <SignedIn />
+        ) : m.github === false ? (
+          <button className="btn btn-sm btn-outline" disabled={busy || !!login} onClick={() => onLogin(SIGN_IN_GITHUB)}>
+            Sign in
+          </button>
+        ) : (
+          <span className="muted">Not known yet</span>
+        )}
+        {githubLogin?.code ? <DeviceCode code={githubLogin.code} /> : null}
+      </div>
     </Section>
   );
 }
@@ -363,32 +426,27 @@ function Agents({ m, busy, onLogin, onCancelLogin }: LoginProps) {
 /** T3 Connect: the user's phone or a browser reach the machine with their T3 account. */
 function Connect({ m, busy, onLogin, onCancelLogin }: LoginProps) {
   return (
-    <Section title="other devices">
-      <ul className="lines">
-        <li className="line">
-          <span className="line-main">T3 Connect</span>
-          {m.connect ? (
-            <span className="line-ok">
-              <Icon name="check" size={10} /> on
-            </span>
-          ) : m.login && m.login.instanceId === null ? (
-            <LoginRunning login={m.login} onCancel={onCancelLogin} />
-          ) : (
-            <button
-              className="btn btn-sm btn-outline"
-              disabled={busy || !!m.login || m.state === "missing"}
-              onClick={() => onLogin(TURN_ON_CONNECT)}
-            >
-              Turn on
-            </button>
-          )}
-        </li>
-        {m.connect ? null : (
-          <li className="line">
-            <span className="line-main line-dim">T3 Code on your phone or in a browser, with your T3 account</span>
-          </li>
+    <Section title="Other devices">
+      <div className="line">
+        <span className="line-text">
+          <span className="line-title">T3 Connect</span>
+          {m.connect ? null : <span className="hint">T3 Code on your phone or in a browser</span>}
+        </span>
+        {m.connect ? (
+          <SignedIn text="On" />
+        ) : m.login && m.login.instanceId === null ? (
+          <LoginRunning login={m.login} onCancel={onCancelLogin} />
+        ) : (
+          <button
+            className="btn btn-sm btn-outline"
+            disabled={busy || !!m.login}
+            onClick={() => onLogin(TURN_ON_CONNECT)}
+          >
+            Turn on
+          </button>
         )}
-      </ul>
+        {m.login && m.login.instanceId === null && m.login.code ? <DeviceCode code={m.login.code} /> : null}
+      </div>
     </Section>
   );
 }
@@ -406,47 +464,44 @@ function Projects({
   const gone = m.state === "missing";
   if (gone && !m.projects.length) return null;
   return (
-    <Section title="projects" count={m.projects.length}>
-      <ul className="lines">
-        {m.projects.map((p) => (
-          <li key={p.id} className="line">
-            <span className="line-main" title={p.title}>
-              {p.title}
+    <Section title="Projects" count={m.projects.length}>
+      {m.projects.map((p) => (
+        <div key={p.id} className="line">
+          <span className="line-main" title={p.title}>
+            {p.title}
+          </span>
+          {p.status ? (
+            <span className="line-status" title={p.status}>
+              <Spinner /> <span className="line-status-text">{p.status}</span>
             </span>
-            {p.status ? (
-              <span className="line-status caption" title={p.status}>
-                <Dots /> {p.status}
-              </span>
-            ) : null}
-          </li>
-        ))}
-        {!m.projects.length && !gone ? (
-          <li className="line">
-            <span className="line-main line-dim">Cloned from its git remote, .env files included</span>
-          </li>
-        ) : null}
-        {gone ? null : (
-          <li className="line line-send">
-            <ProjectPicker m={m} initialOpen={pickProject} onAdd={onAddProject} />
-          </li>
-        )}
-      </ul>
+          ) : null}
+        </div>
+      ))}
+      {!m.projects.length && !gone ? (
+        <div className="line">
+          <span className="hint">Cloned from its git remote, .env files included.</span>
+        </div>
+      ) : null}
+      {gone ? null : (
+        <div className="line is-stacked">
+          <ProjectPicker m={m} initialOpen={pickProject} onAdd={onAddProject} />
+        </div>
+      )}
     </Section>
   );
 }
 
-
 /** The rare stuff: size and delete, folded away. */
 function MachineMore({
   m,
-  sizes,
+  state,
   busy,
   deleteError,
   onAction,
   onDismissDeleteError,
 }: {
   m: MachineView;
-  sizes: Size[];
+  state: UiState;
   busy: boolean;
   deleteError: string | null;
   onAction: (a: Action) => void;
@@ -454,8 +509,7 @@ function MachineMore({
 }) {
   const ref = useRef<HTMLDetailsElement>(null);
   const [deleteArmed, armDelete] = useArmed();
-  const size = sizeOf(sizes, m.size);
-  const gone = m.state === "missing";
+  const size = sizeOf(state.sizes, m.size);
 
   // a refused delete (from here or the list) must be visible
   useEffect(() => {
@@ -463,55 +517,51 @@ function MachineMore({
   }, [deleteError]);
 
   return (
-    <details ref={ref} className="section more">
-      <summary className="section-head">
-        <span className="caption">machine</span>
-        <span className="section-rule" />
-        <span className="caption more-peek">
-          {gone ? "gone" : size ? `${m.size} · ${hourly(size.hourly)}` : m.size}
-        </span>
-        <Icon name="chevron" size={8} />
+    <details
+      ref={ref}
+      className="card more"
+      onToggle={(e) => e.currentTarget.open && e.currentTarget.scrollIntoView({ block: "nearest" })}
+    >
+      <summary className="line">
+        <span className="line-main line-title">Size and delete</span>
+        <span className="muted">{size ? `${m.size} · ${hourly(size.hourly)}` : m.size}</span>
+        <Icon name="chevron" size={14} />
       </summary>
-      <div className="more-body">
-        {gone ? null : (
-          <div className="more-group">
-            <span className="toggle-name">Size</span>
-            <div className="segmented" role="radiogroup" aria-label="Size">
-              {sizes.map((s) => (
-                <button
-                  key={s.id}
-                  role="radio"
-                  aria-checked={s.id === m.size}
-                  className={s.id === m.size ? "is-on" : undefined}
-                  disabled={busy}
-                  onClick={() => s.id !== m.size && onAction(resizeTo(s.id))}
-                >
-                  {s.id}
-                  <small>{s.spec}</small>
-                  <small>{hourly(s.hourly)}</small>
-                </button>
-              ))}
-            </div>
-            <span className="hint">{resizeHint(m)}</span>
-          </div>
-        )}
-        <div className="more-group">
-          <button
-            className={`btn btn-sm ${deleteArmed ? "btn-danger" : "btn-quiet is-danger"} delete-btn`}
-            disabled={busy}
-            onClick={() => armDelete(() => onAction(ACTIONS.del))}
-          >
-            {deleteArmed ? "Click again to delete forever" : "Delete machine…"}
-          </button>
-          {deleteError ? (
-            <DeleteErrorNote
-              error={deleteError}
-              busy={busy}
-              onDeleteAnyway={() => onAction(ACTIONS.deleteAnyway)}
-              onKeep={onDismissDeleteError}
-            />
-          ) : null}
+      <div className="line is-stacked">
+        <div className="segmented is-tall" role="radiogroup" aria-label="Size">
+          {state.sizes.map((s) => (
+            <button
+              key={s.id}
+              role="radio"
+              aria-checked={s.id === m.size}
+              className={s.id === m.size ? "is-on" : undefined}
+              disabled={busy}
+              onClick={() => s.id !== m.size && onAction(resizeTo(s.id))}
+            >
+              <span className="capitalize">{s.id}</span>
+              <small>{s.spec}</small>
+              <small>{hourly(s.hourly)}</small>
+            </button>
+          ))}
         </div>
+        <span className="hint">{resizeHint(m)}</span>
+      </div>
+      <div className="line is-stacked">
+        <button
+          className={`btn btn-sm self-start ${deleteArmed ? "btn-danger" : "btn-danger-outline"}`}
+          disabled={busy}
+          onClick={() => armDelete(() => onAction(ACTIONS.del))}
+        >
+          {deleteArmed ? "Click again to delete forever" : "Delete machine…"}
+        </button>
+        {deleteError ? (
+          <DeleteErrorNote
+            error={deleteError}
+            busy={busy}
+            onDeleteAnyway={() => onAction(ACTIONS.deleteAnyway)}
+            onKeep={onDismissDeleteError}
+          />
+        ) : null}
       </div>
     </details>
   );

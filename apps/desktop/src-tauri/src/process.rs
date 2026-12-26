@@ -1,5 +1,5 @@
-//! Child processes. On Windows t3boat is a windowed app, so each console program it runs (boat,
-//! the `t3` launcher, PowerShell) would open a console window of its own; they start without one.
+//! Child processes. On Windows t337 is a windowed app, so each console program it runs (ssh,
+//! the `t3` launcher, the coding agents' CLIs) would open a console window of its own; they start without one.
 
 use std::ffi::OsStr;
 use tokio::process::Command;

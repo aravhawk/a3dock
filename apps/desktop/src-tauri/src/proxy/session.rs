@@ -1,8 +1,9 @@
-//! One T3 Code WebSocket. While the machine runs, frames pass through to its server. While it
-//! sleeps, the proxy answers what it truthfully can (nothing changes on a stopped machine) and
-//! wakes the machine for everything else, bar the side information a chat shows: that waits
-//! for the next wake. After a wake it closes the socket once the calls in flight are answered,
-//! so T3 Code reconnects and resyncs on its own.
+//! One T3 Code WebSocket. While the machine runs, frames pass through to its server. As it goes
+//! to sleep the upstream socket closes: Agent37 keeps a socket open across a sleep, and its
+//! pings would keep the VM awake. While it sleeps, the proxy answers what it truthfully can
+//! (nothing changes on a sleeping machine) and wakes the machine for everything else, bar the
+//! side information a chat shows: that waits for the next wake. After a wake it closes the
+//! socket once the calls in flight are answered, so T3 Code reconnects and resyncs on its own.
 
 use super::cache::{Shell, refresh_server_time, request_key, sanitize_server_config};
 use super::classify::{self, recorded_stream, recorded_unary};
@@ -86,7 +87,7 @@ pub async fn run(machine: Arc<MachineRuntime>, socket: WebSocket, client_query: 
         let step = tokio::select! {
             Ok(()) = power.changed() => {
                 let now = *power.borrow_and_update();
-                s.on_power(now)
+                s.on_power(now).await
             }
             msg = down_rx.next() => match msg {
                 Some(Ok(DownMsg::Text(text))) => s.on_down(text.as_str()).await,
@@ -390,8 +391,8 @@ impl Session {
         });
     }
 
-    /// Asks Boat how the machine is, off the loop, and waits out a stop: the power known here may
-    /// be stale (the app just started, the machine stopped since).
+    /// Asks Agent37 how the machine is, off the loop, and waits out a sleep: the power known here
+    /// may be stale (the app just started, the machine slept since).
     fn recheck_power(&mut self, then: fn(Power) -> Internal) {
         self.phase = Phase::Settling;
         let m = self.m.clone();
@@ -405,20 +406,31 @@ impl Session {
 
     fn connect(&mut self) {
         self.phase = Phase::Connecting;
-        let (url, token, query) = (self.m.upstream_url(), self.m.upstream_token(), self.query.clone());
+        let (to, query) = (self.m.upstream(), self.query.clone());
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let _ = tx.send(Internal::Connected(upstream::connect(&url, &token, &upstream::rpc_target(&query)).await));
+            let _ = tx.send(Internal::Connected(upstream::connect(&to, &upstream::rpc_target(&query)).await));
         });
     }
 
-    /// The machine was deleted: the socket closes. It woke for someone else: a socket parked on
+    /// The machine was deleted: the socket closes. It goes to sleep: the upstream closes, and the
+    /// socket stays on the capture if that holds. It woke for someone else: a socket parked on
     /// cached answers goes live, once what it holds went upstream.
-    fn on_power(&mut self, power: Power) -> Step {
+    async fn on_power(&mut self, power: Power) -> Step {
         if power == Power::Missing {
             return Ok(Some("machine deleted".into()));
         }
+        if matches!(power, Power::Stopping | Power::Stopped) && self.phase == Phase::Live {
+            // A frame on it would never wake the VM, and its pings would keep it up.
+            self.fail_upstream().await?;
+            self.recheck_power(Internal::UpstreamLost);
+            return Ok(None);
+        }
         if power != Power::Running || self.phase != Phase::Asleep {
+            return Ok(None);
+        }
+        // Up because a sleep call failed: still drained, so it stays parked.
+        if self.m.is_quiet() {
             return Ok(None);
         }
         if self.held.is_empty() && !self.cached.is_empty() {
@@ -430,19 +442,22 @@ impl Session {
 
     async fn on_internal(&mut self, ev: Internal) -> Step {
         match ev {
-            // Boat may have reported it stopped during the flush.
+            // Drained, about to sleep: no new upstream, whose pings would keep the VM up. Parked
+            // as if asleep; what needs the machine calls the sleep off and wakes it.
+            Internal::Settled(Power::Running) if self.m.is_quiet() => self.go_asleep().await?,
+            // Agent37 may have reported it asleep during the flush.
             Internal::Settled(Power::Running) if self.m.power() == Power::Running => self.connect(),
             Internal::Settled(_) => self.go_asleep().await?,
             Internal::Undelivered => return Ok(self.unreached()),
             Internal::Woke(Ok(())) => self.settle(),
             Internal::Woke(Err(e)) => {
-                let msg = format!("The machine could not wake: {}", crate::boat::plain(&e));
+                let msg = format!("The machine could not wake: {}", crate::agent37::plain(&e));
                 for req in std::mem::take(&mut self.held) {
                     self.send(&exit_die(&req["id"], &msg)).await?;
                 }
                 self.phase = Phase::Asleep;
                 // T3 may answer by now, and its Running came while this socket was waking.
-                return self.on_power(self.m.power());
+                return self.on_power(self.m.power()).await;
             }
             Internal::Connected(Ok(ws)) => {
                 self.connect_attempts = 0;
@@ -454,10 +469,9 @@ impl Session {
                 tracing::warn!("upstream connect for {}: {e:#}", self.m.id());
                 return Ok(self.unreached());
             }
-            // Not ready yet, or Boat moved its address: a wake sorts out both, and returns at
-            // once if neither.
+            // Not ready yet (booting): a wake waits for T3, and returns at once if it answers.
             Internal::Unreached(Power::Running) => self.wake("a T3 Code connection".into()),
-            // Boat didn't answer either: T3 Code reconnects, and the new session looks again.
+            // Agent37 didn't answer either: T3 Code reconnects, and the new session looks again.
             // Taken for asleep, it would answer from the cache while the machine runs.
             Internal::Unreached(Power::Unknown) => return Ok(Some("machine unreachable".into())),
             // Running again by now, its update come while this settled: settled anew.
@@ -474,7 +488,7 @@ impl Session {
     }
 
     /// Connecting to T3 failed, or it did not take the messages accepted while the machine slept:
-    /// counted, then Boat says how the machine is. It may have stopped since last seen running.
+    /// counted, then Agent37 says how the machine is. It may have slept since last seen running.
     fn unreached(&mut self) -> Option<String> {
         self.connect_attempts += 1;
         if self.connect_attempts >= MAX_CONNECT_ATTEMPTS {
@@ -634,9 +648,18 @@ impl Session {
     }
 
     async fn after_upstream_lost(&mut self, power: Power) -> Step {
+        // This app's sleep call failed and the machine is still drained: nothing changed since,
+        // so the client's view holds. Parked rather than reconnected, which would keep the VM up
+        // while Agent37 is about to sleep it on its own.
+        if power == Power::Running && self.m.is_quiet() {
+            tracing::info!("{} stays up after a failed sleep: its client is parked", self.m.id());
+            self.go_asleep().await?;
+            return Ok(None);
+        }
         // A network blip, or a sleep the client may have missed the end of (the laptop slept
-        // too): let T3 Code reconnect and resync.
-        if power != Power::Stopped || self.m.fresh_capture().is_none() {
+        // too): let T3 Code reconnect and resync. Put to sleep by this app without a watchdog
+        // (no capture), the client was live through the drop: its view holds, as with a capture.
+        if power != Power::Stopped || (self.m.fresh_capture().is_none() && !self.m.slept_unwatched()) {
             return Ok(Some("upstream lost".into()));
         }
         // The machine went to sleep under an open socket, the way the proxy saw it: the

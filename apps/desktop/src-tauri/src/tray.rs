@@ -1,9 +1,11 @@
 //! The tray app: tray icon, the popover window, and the commands the UI calls.
 //! Contract with the UI: docs/ui-contract.md.
 
+use crate::agent37::{pricing, Client};
 use crate::app::{self, App, Costs, MachineState, MachineView, Setup};
-use crate::boat::Boat;
-use crate::machine::provision::{SizeInfo, SIZES};
+use crate::baseenv::{BaseEnv, BaseEnvView, StepId, TemplateView};
+use crate::keychain::KeyStore;
+use crate::machine::provision::{self, SizeInfo};
 use crate::machine::Event;
 use crate::mcp;
 use crate::store::Settings;
@@ -19,6 +21,8 @@ use tauri_plugin_notification::NotificationExt;
 
 const PANEL: &str = "panel";
 const ACCOUNT_EVERY: Duration = Duration::from_secs(300);
+/// How often the base env's checklist is read again while the panel is shown.
+const BASE_ENV_EVERY: Duration = Duration::from_secs(20);
 /// macOS tints the black template icon to its menu bar; other trays show it as is, and their
 /// panels are often dark, so they get the app icon.
 const TRAY_ICON: &[u8] = if cfg!(target_os = "macos") {
@@ -30,6 +34,10 @@ const TRAY_ICON: &[u8] = if cfg!(target_os = "macos") {
 #[derive(Default)]
 struct Ui {
     app: Mutex<Option<Arc<App>>>,
+    /// The app's MCP server: stopped with the app when the key is forgotten.
+    mcp_server: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// The base env's launch check and refresh loop: stopped with the app.
+    base_env_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     setup: Mutex<SetupState>,
     account: Mutex<Option<Account>>,
     mcp: Mutex<McpStatus>,
@@ -41,7 +49,7 @@ struct Ui {
     sent: Mutex<Option<UiState>>,
 }
 
-/// Whether each coding agent CLI has t3boat's MCP server; `None`: that CLI is not installed.
+/// Whether each coding agent CLI has t337's MCP server; `None`: that CLI is not installed.
 #[derive(Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct McpStatus {
@@ -67,49 +75,58 @@ async fn refresh_mcp(handle: &AppHandle) {
 struct SetupState {
     setup: Setup,
     busy: bool,
-    /// The code Boat's sign-in page may ask for, while a sign-in is pending.
-    sign_in_code: Option<String>,
 }
 
+/// The Agent37 wallet.
 #[derive(Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Account {
-    identifier: Option<String>,
-    plan: Option<String>,
+    /// Agent37's billing answer names no workspace.
+    workspace: Option<String>,
+    balance: f64,
+    auto_top_up: bool,
 }
-
 
 #[derive(Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct UiState {
     setup: Setup,
     setup_busy: bool,
-    sign_in_code: Option<String>,
     account: Option<Account>,
     machines: Vec<MachineView>,
     costs: Costs,
     settings: Settings,
-    sizes: &'static [SizeInfo],
+    sizes: Vec<SizeInfo>,
+    disk_monthly_per_gb: f64,
+    template: Option<TemplateView>,
+    base_env: Option<BaseEnvView>,
     mcp: McpStatus,
 }
 
 impl Ui {
     fn app(&self) -> Result<Arc<App>, String> {
-        self.app.lock().unwrap().clone().ok_or_else(|| "t3boat is not set up yet".to_owned())
+        self.app.lock().unwrap().clone().ok_or_else(|| "t337 is not set up yet".to_owned())
+    }
+
+    fn base_env(&self) -> Result<BaseEnv, String> {
+        Ok(self.app()?.base_env().clone())
     }
 
     fn state(&self) -> UiState {
         let setup = self.setup.lock().unwrap().clone();
         let app = self.app.lock().unwrap().clone();
+        let (base_env, template) = app.as_ref().map(|a| a.base_env().view()).unwrap_or_default();
         UiState {
             setup: setup.setup,
             setup_busy: setup.busy,
-            sign_in_code: setup.sign_in_code,
             account: self.account.lock().unwrap().clone(),
             machines: app.as_ref().map(|a| a.views()).unwrap_or_default(),
             costs: app.as_ref().map(|a| a.costs()).unwrap_or_default(),
             settings: app.as_ref().map(|a| a.settings()).unwrap_or_default(),
-            sizes: SIZES,
+            sizes: provision::sizes(),
+            disk_monthly_per_gb: pricing::DISK_USD_PER_GB_MONTH,
+            template,
+            base_env,
             mcp: self.mcp.lock().unwrap().clone(),
         }
     }
@@ -145,57 +162,83 @@ fn update_tray(handle: &AppHandle, state: &UiState) {
         .filter(|m| matches!(m.state, MachineState::Idle | MachineState::Working | MachineState::Waking))
         .count();
     let tip = match (working, awake) {
-        (0, 0) => "t3boat · all machines asleep".to_owned(),
-        (0, n) => format!("t3boat · {n} awake"),
-        (w, _) => format!("t3boat · {w} working"),
+        (0, 0) => "t337 · all machines asleep".to_owned(),
+        (0, n) => format!("t337 · {n} awake"),
+        (w, _) => format!("t337 · {w} working"),
     };
     let _ = tray.set_tooltip(Some(tip));
 }
 
-/// Checks the user's Boat and T3 Code installs; starts the app model once both are there.
+fn keys(handle: &AppHandle) -> KeyStore {
+    KeyStore::new(&handle.path().app_data_dir().expect("app data dir"))
+}
+
+/// Checks the user's Agent37 key and T3 Code install; starts the app model once both are there.
 async fn init(handle: AppHandle) {
     let ui = handle.state::<Ui>();
     let _init = ui.init_lock.lock().await;
     if ui.app.lock().unwrap().is_some() {
         return;
     }
-    let (setup, boat, t3) = app::check_setup().await;
+    let (setup, a37, t3) = app::check_setup(&keys(&handle)).await;
     ui.setup.lock().unwrap().setup = setup;
-    if let Some(boat) = &boat {
-        refresh_account(&handle, boat).await;
+    if let Some(a37) = &a37 {
+        refresh_account(&handle, a37).await;
     }
-    if let (Setup::Ready, Some(boat), Some(t3)) = (setup, boat, t3) {
-        let data_dir = handle.path().app_data_dir().expect("app data dir");
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        match App::new(boat, t3, data_dir, tx) {
-            Ok(app) => {
-                *ui.app.lock().unwrap() = Some(app.clone());
-                if let Err(e) = apply_autostart(&handle, app.settings().start_at_login) {
-                    tracing::warn!("start at login: {e}");
-                }
-                tauri::async_runtime::spawn(events(handle.clone(), app.clone(), rx));
-                tauri::async_runtime::spawn(background(handle.clone(), app.clone()));
-                let mcp_handle = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = mcp::serve(app).await {
-                        notify(&mcp_handle, "t3boat", &format!("Coding agents cannot reach t3boat: {e:#}"));
-                    }
-                });
-                tauri::async_runtime::spawn({
-                    let handle = handle.clone();
-                    async move { refresh_mcp(&handle).await }
-                });
-            }
-            Err(e) => notify(&handle, "t3boat could not start", &format!("{e:#}")),
-        }
+    if let (Setup::Ready, Some(a37), Some(t3)) = (setup, a37, t3) {
+        start(&handle, a37, t3);
     }
     emit_state(&handle);
 }
 
-async fn refresh_account(handle: &AppHandle, boat: &Boat) {
+fn start(handle: &AppHandle, a37: Client, t3: crate::t3desktop::T3Desktop) {
     let ui = handle.state::<Ui>();
-    if let Ok(a) = boat.account().await {
-        *ui.account.lock().unwrap() = Some(Account { identifier: a.identifier, plan: a.plan });
+    let data_dir = handle.path().app_data_dir().expect("app data dir");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = match App::new(a37, t3, data_dir, tx, app::APP_TAG) {
+        Ok(app) => app,
+        Err(e) => return notify(handle, "t337 could not start", &format!("{e:#}")),
+    };
+    *ui.app.lock().unwrap() = Some(app.clone());
+    if let Err(e) = apply_autostart(handle, app.settings().start_at_login) {
+        tracing::warn!("start at login: {e}");
+    }
+    tauri::async_runtime::spawn(events(handle.clone(), app.clone(), rx));
+    tauri::async_runtime::spawn(background(handle.clone(), app.clone()));
+    let env = app.base_env().clone();
+    let resuming = tauri::async_runtime::spawn(async move {
+        if let Err(e) = env.resume_on_launch().await {
+            tracing::warn!("resuming the base env: {e:#}");
+        }
+    });
+    let refreshing = tauri::async_runtime::spawn(refresh_base_env(handle.clone(), app.base_env().clone()));
+    ui.base_env_tasks.lock().unwrap().extend([resuming, refreshing]);
+    let (mcp_handle, mcp_app) = (handle.clone(), app.clone());
+    *ui.mcp_server.lock().unwrap() = Some(tauri::async_runtime::spawn(async move {
+        if let Err(e) = mcp::serve(mcp_app).await {
+            notify(&mcp_handle, "t337", &format!("Coding agents cannot reach t337: {e:#}"));
+        }
+    }));
+    tauri::async_runtime::spawn({
+        let handle = handle.clone();
+        async move { refresh_mcp(&handle).await }
+    });
+    // Registered once; a new key reaches running VMs a minute or two later, so it goes in now.
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = app.ssh().ensure_key().await {
+            tracing::warn!("registering this computer's SSH key with Agent37: {e:#}");
+        }
+    });
+}
+
+async fn refresh_account(handle: &AppHandle, a37: &Client) {
+    let ui = handle.state::<Ui>();
+    match a37.billing().await {
+        Ok(b) => {
+            let auto_top_up = b.auto_top_up.is_some_and(|t| t.enabled);
+            *ui.account.lock().unwrap() = Some(Account { workspace: None, balance: b.balance_usd, auto_top_up });
+        }
+        Err(e) => tracing::warn!("reading the Agent37 wallet: {e:#}"),
     }
 }
 
@@ -209,12 +252,30 @@ async fn events(handle: AppHandle, app: Arc<App>, mut rx: tokio::sync::mpsc::Unb
     }
 }
 
-/// The account changes slowly; refreshed on a timer.
+/// The wallet changes slowly; refreshed on a timer, while this app runs on its key.
 async fn background(handle: AppHandle, app: Arc<App>) {
     loop {
-        refresh_account(&handle, &app.shared.boat).await;
+        let current = handle.state::<Ui>().app.lock().unwrap().as_ref().is_some_and(|a| Arc::ptr_eq(a, &app));
+        if !current {
+            return;
+        }
+        refresh_account(&handle, app.a37()).await;
         emit_state(&handle);
         tokio::time::sleep(ACCOUNT_EVERY).await;
+    }
+}
+
+/// Reads the base env's checklist again every 20 s while the panel is shown: a sign-in made in
+/// its terminal shows up. Ends with the app (`stop`).
+async fn refresh_base_env(handle: AppHandle, env: BaseEnv) {
+    let mut tick = tokio::time::interval(BASE_ENV_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let shown = handle.get_webview_window(PANEL).is_some_and(|p| p.is_visible().unwrap_or(false));
+        if shown && let Err(e) = env.refresh().await {
+            tracing::debug!("checking the base env: {e:#}");
+        }
     }
 }
 
@@ -266,7 +327,7 @@ fn place_under_tray(handle: &AppHandle, panel: &tauri::WebviewWindow, anchor: Op
     let anchor = anchor.or_else(|| {
         let cursor = handle.cursor_position().ok()?;
         // Linux trays don't say where their icon is; there the panel opens from the tray
-        // menu, so the cursor that just picked "Open t3boat" stands in for the icon.
+        // menu, so the cursor that just picked "Open t337" stands in for the icon.
         let icon = handle.tray_by_id("main")?.rect().ok().flatten().unwrap_or(tauri::Rect {
             position: cursor.into(),
             size: tauri::PhysicalSize::new(0, 0).into(),
@@ -278,11 +339,11 @@ fn place_under_tray(handle: &AppHandle, panel: &tauri::WebviewWindow, anchor: Op
     }
 }
 
-/// Follows whether a tray can show t3boat's icon. Linux desktops may have none (GNOME without
+/// Follows whether a tray can show t337's icon. Linux desktops may have none (GNOME without
 /// the AppIndicator extension): there the panel becomes an ordinary window, shown at once and
-/// reopened by launching t3boat again. Trays find icons through the StatusNotifierWatcher on
+/// reopened by launching t337 again. Trays find icons through the StatusNotifierWatcher on
 /// the session bus, so its owner coming and going switches modes, also when the tray starts
-/// after t3boat at login.
+/// after t337 at login.
 #[cfg(target_os = "linux")]
 fn follow_tray_host(handle: &AppHandle) {
     use gtk::gio;
@@ -405,7 +466,7 @@ type Res<T = ()> = Result<T, String>;
 
 fn err(e: anyhow::Error) -> String {
     tracing::info!("command failed: {e:#}");
-    crate::boat::plain(&e)
+    crate::agent37::plain(&e)
 }
 
 #[tauri::command]
@@ -413,9 +474,83 @@ fn get_state(ui: State<'_, Ui>) -> UiState {
     ui.state()
 }
 
+/// Checks the key with Agent37, keeps it in the OS keychain, and starts the app on it. A key
+/// that reaches none of the machines t337 tracks (another workspace's) is refused unless
+/// `confirm`.
 #[tauri::command]
-async fn create_machine(ui: State<'_, Ui>, name: String, size: String, projects: Option<Vec<String>>) -> Res {
-    ui.app()?.create_machine(&name, &size, projects.unwrap_or_default()).await.map(drop).map_err(err)
+async fn set_api_key(handle: AppHandle, ui: State<'_, Ui>, key: String, confirm: Option<bool>) -> Res {
+    // Asked now and again right before the key is kept: the check with Agent37 takes a moment.
+    let may_change = || ui.app().map_or(Ok(()), |app| app.check_key_change());
+    may_change().map_err(err)?;
+    let set_busy = |busy: bool| {
+        handle.state::<Ui>().setup.lock().unwrap().busy = busy;
+        emit_state(&handle);
+    };
+    let data_dir = handle.path().app_data_dir().map_err(|e| e.to_string())?;
+    // As last saved: the app runs on no key while one is being set.
+    let tracked = crate::store::Store::new(&data_dir).load().map(|s| app::tracked_instances(&s)).unwrap_or_default();
+    set_busy(true);
+    let saved = app::set_api_key(&keys(&handle), &key, &tracked, confirm.unwrap_or(false), may_change).await;
+    set_busy(false);
+    let a37 = saved.map_err(err)?;
+    stop(&ui);
+    match app::set_aside_other_workspaces_base_env(&data_dir, &a37).await {
+        Ok(Some(t)) => notify(
+            &handle,
+            "Your template isn't in this workspace",
+            &format!(
+                "This key's Agent37 workspace doesn't have your base env template {}, so t337 starts without one. If it \
+                 is in your other workspace, it bills for its storage there until you delete it in that workspace's \
+                 Agent37 dashboard.",
+                t.name
+            ),
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("checking the base env against the new key: {e:#}"),
+    }
+    init(handle.clone()).await;
+    Ok(())
+}
+
+/// Stops the app running on the old key, its MCP server and base env loops with it.
+fn stop(ui: &Ui) {
+    for task in ui.base_env_tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
+    if let Some(app) = ui.app.lock().unwrap().take() {
+        app.shutdown();
+    }
+    if let Some(server) = ui.mcp_server.lock().unwrap().take() {
+        server.abort();
+    }
+}
+
+/// Forgets the key: the app stops until a key is set again. Machines keep existing on Agent37.
+#[tauri::command]
+async fn clear_api_key(handle: AppHandle, ui: State<'_, Ui>) -> Res {
+    if let Ok(app) = ui.app() {
+        app.check_key_change().map_err(err)?;
+    }
+    keys(&handle).delete().map_err(err)?;
+    stop(&ui);
+    *ui.account.lock().unwrap() = None;
+    ui.setup.lock().unwrap().setup = Setup::ApiKey;
+    emit_state(&handle);
+    Ok(())
+}
+
+/// `template`: from the user's template; by default when there is one.
+#[tauri::command]
+async fn create_machine(
+    ui: State<'_, Ui>,
+    name: String,
+    size: String,
+    template: Option<bool>,
+    projects: Option<Vec<String>>,
+) -> Res {
+    let app = ui.app()?;
+    let template = template.unwrap_or(app.template().is_some());
+    app.create_machine(&name, &size, template, projects.unwrap_or_default()).await.map(drop).map_err(err)
 }
 
 /// This computer's T3 projects that can go to a machine.
@@ -476,6 +611,60 @@ async fn sign_in_agent(ui: State<'_, Ui>, id: String, instance_id: String) -> Re
     finished(ui.app()?.machine(&id).map_err(err)?.sign_in(agent).await)
 }
 
+/// `gh auth login` on the machine, with a device code in the browser. False when cancelled.
+#[tauri::command]
+async fn sign_in_github(ui: State<'_, Ui>, id: String) -> Res<bool> {
+    finished(ui.app()?.machine(&id).map_err(err)?.sign_in_github().await)
+}
+
+/// A shell on a machine, or the base env, in the system terminal.
+#[tauri::command]
+fn open_terminal(ui: State<'_, Ui>, id: String) -> Res {
+    ui.app()?.open_terminal(&id).map_err(err)
+}
+
+/// The webview follows no links: the UI opens https pages with this.
+#[tauri::command]
+fn open_url(url: String) -> Res {
+    app::open_web_page(&url).map_err(err)
+}
+
+/// Creates the base env VM (from the template if `edit`) and installs the tools; resolves once
+/// it is ready.
+#[tauri::command]
+async fn start_base_env(ui: State<'_, Ui>, edit: bool) -> Res {
+    ui.base_env()?.start(edit).await.map_err(err)
+}
+
+/// A checklist step on the base env: true when done, false when cancelled.
+#[tauri::command]
+async fn base_env_step(ui: State<'_, Ui>, step: StepId) -> Res<bool> {
+    ui.base_env()?.step(step).await.map_err(err)
+}
+
+#[tauri::command]
+fn cancel_base_env_login(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.cancel_login();
+    Ok(())
+}
+
+/// Saves the base env as the template, then deletes the old template and the VM.
+#[tauri::command]
+async fn save_base_env(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.save().await.map_err(err)
+}
+
+#[tauri::command]
+async fn discard_base_env(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.discard().await.map_err(err)
+}
+
+/// Machines made from it keep running.
+#[tauri::command]
+async fn delete_template(ui: State<'_, Ui>) -> Res {
+    ui.base_env()?.delete_template().await.map_err(err)
+}
+
 /// Turns on T3 Connect there; resolves once other devices can reach it, after the user signed in
 /// to their T3 account in the browser. False when the user cancelled it.
 #[tauri::command]
@@ -530,65 +719,23 @@ async fn update_settings(handle: AppHandle, ui: State<'_, Ui>, settings: Setting
 
 #[tauri::command]
 async fn setup_action(handle: AppHandle, ui: State<'_, Ui>, action: String) -> Res {
-    let set_busy = |busy: bool| {
-        handle.state::<Ui>().setup.lock().unwrap().busy = busy;
-        emit_state(&handle);
-    };
     match action.as_str() {
-        "installBoat" => {
-            set_busy(true);
-            let result = install_boat().await;
-            set_busy(false);
-            result.map_err(err)?;
-        }
-        "signInBoat" => {
-            let boat = Boat::locate().ok_or("Boat CLI not found")?;
-            set_busy(true);
-            let result = sign_in_boat(&handle, &boat).await;
-            handle.state::<Ui>().setup.lock().unwrap().sign_in_code = None;
-            set_busy(false);
-            result.map_err(err)?;
-        }
         "installT3" => app::open_url("https://t3.codes").map_err(err)?,
         "recheck" => {}
         other => return Err(format!("unknown setup action {other}")),
     }
-    if ui.app.lock().unwrap().is_none() {
-        init(handle.clone()).await;
-    } else if let Ok(app) = ui.app() {
-        refresh_account(&handle, &app.shared.boat).await;
-        emit_state(&handle);
+    let app = ui.app.lock().unwrap().clone();
+    match app {
+        None => init(handle.clone()).await,
+        Some(app) => {
+            refresh_account(&handle, app.a37()).await;
+            emit_state(&handle);
+        }
     }
     Ok(())
 }
 
-/// Boat's browser sign-in: opens its page, shows the code the page may ask for, and waits.
-async fn sign_in_boat(handle: &AppHandle, boat: &Boat) -> anyhow::Result<()> {
-    let sign_in = boat.start_sign_in().await?;
-    handle.state::<Ui>().setup.lock().unwrap().sign_in_code = sign_in.code;
-    emit_state(handle);
-    app::open_url(&sign_in.url)?;
-    boat.finish_sign_in().await
-}
-
-/// Boat's own installer, as its docs give it.
-async fn install_boat() -> anyhow::Result<()> {
-    let status = if cfg!(windows) {
-        crate::process::command("powershell")
-            .args(["-NoProfile", "-Command", "irm https://boat.dev/install.ps1 | iex"])
-            .status()
-            .await?
-    } else {
-        crate::process::command("sh")
-            .args(["-c", "curl -fsSL https://boat.dev/install | sh"])
-            .status()
-            .await?
-    };
-    anyhow::ensure!(status.success(), "the Boat installer failed");
-    Ok(())
-}
-
-/// Lets a coding agent CLI control t3boat (registers the MCP server in its user config).
+/// Lets a coding agent CLI control t337 (registers the MCP server in its user config).
 #[tauri::command]
 async fn add_mcp(handle: AppHandle, client: mcp::Client) -> Res {
     let result = mcp::register(client).await.map_err(err);
@@ -606,13 +753,15 @@ pub fn run() {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
     tauri::Builder::default()
-        // Launching t3boat again, from an app launcher say, shows it.
+        // Launching t337 again, from an app launcher say, shows it.
         .plugin(tauri_plugin_single_instance::init(|handle, _, _| open_panel(handle, None)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_notification::init())
         .manage(Ui::default())
         .invoke_handler(tauri::generate_handler![
             get_state,
+            set_api_key,
+            clear_api_key,
             create_machine,
             local_projects,
             add_project,
@@ -624,6 +773,15 @@ pub fn run() {
             resize_machine,
             keep_awake,
             sign_in_agent,
+            sign_in_github,
+            open_terminal,
+            open_url,
+            start_base_env,
+            base_env_step,
+            cancel_base_env_login,
+            save_base_env,
+            discard_base_env,
+            delete_template,
             turn_on_connect,
             cancel_login,
             get_machine_details,
@@ -637,13 +795,13 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let open = MenuItem::with_id(app, "open", "Open t3boat", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit t3boat", true, None::<&str>)?;
+            let open = MenuItem::with_id(app, "open", "Open t337", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit t337", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
             TrayIconBuilder::with_id("main")
                 .icon(tauri::image::Image::from_bytes(TRAY_ICON)?)
                 .icon_as_template(true)
-                .tooltip("t3boat")
+                .tooltip("t337")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -669,7 +827,7 @@ pub fn run() {
                 let hide = panel.clone();
                 let handle = app.handle().clone();
                 // For screen recordings: keep the card up while clicking around other apps.
-                let keep_open = std::env::var_os("T3BOAT_KEEP_PANEL_OPEN").is_some();
+                let keep_open = std::env::var_os("T337_KEEP_PANEL_OPEN").is_some();
                 panel.on_window_event(move |e| match e {
                     WindowEvent::Focused(false) if !keep_open && !windowed(&handle) => {
                         let _ = hide.hide();
@@ -688,7 +846,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building t3boat")
+        .expect("error while building t337")
         .run(|_, event| {
             // A tray app keeps running with its window closed.
             if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event {

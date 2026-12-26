@@ -4,19 +4,16 @@ import {
   ACTIONS,
   canCancelLogin,
   loginStep,
-  machineKey,
   menuActions,
   needsProject,
   primaryAction,
-  seedOf,
   signInTo,
   type Action,
   type LoginAction,
   type MenuItem,
 } from "../machine";
 import { AgentName } from "./AgentLogos";
-import { BoatIcon } from "./BoatIcon";
-import { DeleteErrorNote, Dots, useArmed, useDetail } from "./common";
+import { DeleteErrorNote, DeviceCode, Spinner, StatusDot, useArmed, useDetail } from "./common";
 import { Icon } from "./Icons";
 
 interface Props {
@@ -30,7 +27,6 @@ interface Props {
   onLogin: (l: LoginAction) => void;
   onCancelLogin: () => void;
   onDismissDeleteError: () => void;
-  onHover: (key: string | null) => void;
   /** open this machine's details (`pickProject`: with the project picker open); omitted while it can't have any */
   onOpen?: (pickProject?: boolean) => void;
 }
@@ -44,14 +40,12 @@ export function MachineRow({
   onLogin,
   onCancelLogin,
   onDismissDeleteError,
-  onHover,
   onOpen,
 }: Props) {
-  const key = machineKey(m);
   const primary = primaryAction(m);
   const detail = useDetail(m);
   const extra = menuActions(m, sizes);
-  // no agent is signed in there: those t3boat can sign in
+  // no agent is signed in there: those t337 can sign in
   const toSignIn = m.needsSignIn ? m.agents.filter((a) => a.canSignIn) : [];
   const [armed, arm] = useArmed(); // two-step confirm for the primary "Remove"
   // "Add a project…" picks from T3 Code's projects in the details view
@@ -65,46 +59,44 @@ export function MachineRow({
 
   return (
     <li
-      className={`row state-${m.state}${onOpen ? " is-openable" : ""}`}
+      className={`card row state-${m.state}${onOpen ? " is-openable" : ""}`}
       onClick={(e) => {
         // anywhere on the row except its own controls (buttons, menu)
-        if (onOpen && !(e.target as Element).closest("button:not(.row-name), [role=menu]")) onOpen();
+        if (onOpen && !(e.target as Element).closest("button:not(.row-name), a, [role=menu], .code")) onOpen();
       }}
-      onMouseEnter={() => onHover(key)}
-      onMouseLeave={() => onHover(null)}
-      onFocus={() => onHover(key)}
-      onBlur={() => onHover(null)}
     >
-      <BoatIcon state={m.state} seed={seedOf(key)} />
-      <div className="row-text">
-        <div className="row-title">
-          {onOpen ? (
-            <button className="row-name" aria-label={`Details for ${m.name}`}>
-              {m.name}
+      <div className="row-main">
+        <StatusDot state={m.state} />
+        <div className="row-text">
+          <div className="row-title">
+            {onOpen ? (
+              <button className="row-name" aria-label={`Details for ${m.name}`}>
+                {m.name}
+              </button>
+            ) : (
+              <span className="row-name">{m.name}</span>
+            )}
+            <span className="badge">{m.size}</span>
+          </div>
+          <div className="row-detail" title={detail}>
+            {detail}
+          </div>
+        </div>
+        <div className="row-actions">
+          {pending ? (
+            <span className="busy">
+              <Spinner /> {pending}
+            </span>
+          ) : primary ? (
+            <button
+              className={`btn btn-sm ${armed ? "btn-danger" : primary.solid ? "btn-primary" : "btn-outline"}`}
+              onClick={runPrimary}
+            >
+              {armed ? "Confirm" : primary.label}
             </button>
-          ) : (
-            <span className="row-name">{m.name}</span>
-          )}
-          <span className="chip">{m.size}</span>
+          ) : null}
+          {m.id && !pending ? <RowMenu machine={m} actions={extra} onAction={menuAction} /> : null}
         </div>
-        <div className="row-detail" title={detail}>
-          {detail}
-        </div>
-      </div>
-      <div className="row-actions">
-        {pending ? (
-          <span className="row-busy">
-            <Dots /> {pending}
-          </span>
-        ) : primary ? (
-          <button
-            className={`btn btn-sm ${armed ? "btn-danger" : primary.solid ? "btn-solid" : "btn-outline"}`}
-            onClick={runPrimary}
-          >
-            {armed ? "Confirm" : primary.label}
-          </button>
-        ) : null}
-        {m.id && !pending ? <RowMenu machine={m} actions={extra} onAction={menuAction} /> : null}
       </div>
       {deleteError ? (
         <DeleteErrorNote
@@ -115,28 +107,33 @@ export function MachineRow({
         />
       ) : null}
       {m.wakeError ? (
-        <div className="row-note is-danger" role="alert">
-          <span className="row-note-text">Couldn't wake: {m.wakeError}</span>
-          <button className="btn btn-link" disabled={!!pending} onClick={() => onAction(ACTIONS.retry)}>
-            {ACTIONS.retry.label}
-          </button>
+        <div className="note is-danger is-block" role="alert">
+          <span className="note-text">Couldn't wake: {m.wakeError}</span>
+          <div className="note-actions">
+            <button className="btn btn-xs btn-outline" disabled={!!pending} onClick={() => onAction(ACTIONS.retry)}>
+              {ACTIONS.retry.label}
+            </button>
+          </div>
         </div>
       ) : null}
       {m.login ? (
-        <div className="row-note">
-          <Dots />
-          <span className="row-note-text">
-            <AgentName name={m.login.name} /> sign-in · {loginStep(m.login)}
-          </span>
-          {canCancelLogin(m.login) ? (
-            <button className="btn btn-link" onClick={onCancelLogin}>
-              Cancel
-            </button>
-          ) : null}
-        </div>
+        <>
+          <div className="note">
+            <Spinner />
+            <span className="note-text">
+              <AgentName name={m.login.name} /> sign-in · {loginStep(m.login)}
+            </span>
+            {canCancelLogin(m.login) ? (
+              <button className="btn btn-link" onClick={onCancelLogin}>
+                Cancel
+              </button>
+            ) : null}
+          </div>
+          {m.login.code ? <DeviceCode code={m.login.code} /> : null}
+        </>
       ) : m.id && m.state !== "missing" && toSignIn.length ? (
-        <div className="row-note">
-          <span className="row-note-text">
+        <div className="note">
+          <span className="note-text">
             {toSignIn.length === 1 ? (
               <>
                 <AgentName name={toSignIn[0].name} /> needs a sign-in
@@ -153,8 +150,8 @@ export function MachineRow({
         </div>
       ) : null}
       {needsProject(m) && onOpen ? (
-        <div className="row-note">
-          <span className="row-note-text">No projects yet</span>
+        <div className="note">
+          <span className="note-text">No projects yet</span>
           <button className="btn btn-link" onClick={() => onOpen(true)}>
             Add one
           </button>
@@ -163,9 +160,9 @@ export function MachineRow({
       {m.projects
         .filter((p) => p.status)
         .map((p) => (
-          <div key={p.id} className="row-note">
-            <Dots />
-            <span className="row-note-text" title={`${p.title} · ${p.status}`}>
+          <div key={p.id} className="note">
+            <Spinner />
+            <span className="note-text" title={`${p.title} · ${p.status}`}>
               {p.title} · {p.status}
             </span>
           </div>
@@ -222,7 +219,7 @@ function RowMenu({ machine, actions, onAction }: { machine: MachineView; actions
   }, [open]);
 
   useEffect(() => {
-    if (open && pos) menu.current?.querySelector("button")?.focus();
+    if (open && pos) menu.current?.querySelector("button")?.focus({ preventScroll: true });
   }, [open, pos]);
 
   const choose = (a: MenuItem) => {
@@ -235,7 +232,7 @@ function RowMenu({ machine, actions, onAction }: { machine: MachineView; actions
     <>
       <button
         ref={button}
-        className={`btn btn-icon${open ? " is-open" : ""}`}
+        className={`btn btn-icon btn-sm btn-ghost${open ? " is-open" : ""}`}
         aria-label={`More for ${machine.name}`}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -254,7 +251,6 @@ function RowMenu({ machine, actions, onAction }: { machine: MachineView; actions
               : { visibility: "hidden" }
           }
         >
-          <div className="menu-label">{machine.name}</div>
           {actions.map((a) => (
             <button key={a.label} role="menuitem" className="menu-item" onClick={() => choose(a)}>
               {a.label}
@@ -264,9 +260,7 @@ function RowMenu({ machine, actions, onAction }: { machine: MachineView; actions
           <button
             role="menuitem"
             className={`menu-item danger${confirm ? " is-armed" : ""}`}
-            onClick={() =>
-              confirm ? choose(ACTIONS.del) : setConfirm(true)
-            }
+            onClick={() => (confirm ? choose(ACTIONS.del) : setConfirm(true))}
           >
             {confirm ? "Click again to delete forever" : "Delete machine…"}
           </button>

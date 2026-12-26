@@ -12,28 +12,30 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// Second check on a confirmed capture: Boat's stop time must follow the latest confirmation
-/// closely (allowing for clock skew between this computer and Boat).
-/// The watchdog stops on its next tick after an accepted ack (5 s), after its usual checks, and
-/// gives up on a stop after 90 s. A stop retried later at that sequence counts only if this app
-/// sees it and confirms again.
-const CAPTURE_TO_STOP_MAX: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
+/// Second check on a confirmed capture: Agent37's sleep time must follow the latest confirmation
+/// closely (allowing for clock skew between this computer and Agent37). This app sleeps a
+/// drained machine within seconds; left alone (its sleep call failing, the laptop closed),
+/// Agent37 does 300-420 s after the pings stop (411 s seen). For a later sleep the machine would
+/// have had to go active and drain again: 180 s idle, 45 s grace and 300 s more, past this.
+const CAPTURE_TO_STOP_MAX: chrono::TimeDelta = chrono::TimeDelta::minutes(8);
 /// Time for a capture, shell and chats. The watchdog waits 45 s into a drain for the ack before
-/// saving the snapshot itself, awake, and this app may learn of the drain 5 s late.
+/// draining anyway, and this app may learn of the drain 5 s late.
 const CAPTURE_BUDGET: Duration = Duration::from_secs(12);
 const THREAD_FETCHES: usize = 4;
 const CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
 impl MachineRuntime {
     /// The capture stands in for the server only if it was confirmed, by an accepted ack or by
-    /// seeing the watchdog stopping at its sequence, and the stop followed closely.
+    /// seeing the watchdog drained at its sequence, and the sleep followed closely. The capture
+    /// is dated by this computer's clock and the sleep by Agent37's: compared on Agent37's,
+    /// through the offset its answers' `Date` gives.
     pub fn fresh_capture(&self) -> Option<Capture> {
         if self.power() != Power::Stopped {
             return None;
         }
-        let stopped_at = (*self.stopped_at.lock().unwrap())?;
+        let slept_at = self.slept_at()?;
         let capture = self.cache.lock().unwrap().capture.clone().filter(|c| c.confirmed)?;
-        let gap = stopped_at - chrono::DateTime::from_timestamp_millis(capture.at)?;
+        let gap = slept_at - (chrono::DateTime::from_timestamp_millis(capture.at)? + self.shared.a37.clock_offset());
         (gap >= -CLOCK_SKEW && gap <= CAPTURE_TO_STOP_MAX).then_some(capture)
     }
 
@@ -47,8 +49,8 @@ impl MachineRuntime {
         self.cache.lock().unwrap().capture.as_ref().map(|c| c.sequence)
     }
 
-    /// Confirmed by an accepted ack or by seeing the watchdog stopping at its sequence. Dated
-    /// again by each: the stop follows the last of them, and a drain can stall between them.
+    /// Confirmed by an accepted ack or by seeing the watchdog drained at its sequence. Dated
+    /// again by each: the sleep follows the last of them, and a drain can stall between them.
     pub(super) fn confirm_capture(&self, sequence: u64) {
         let changed = match self.cache.lock().unwrap().capture.as_mut() {
             Some(c) if c.sequence == sequence => {
@@ -115,7 +117,7 @@ impl MachineRuntime {
             reads.into_iter().map(|(key, payload)| (key, ("projects.readFile".to_owned(), payload))).unzip();
         let answers = tokio::time::timeout_at(
             deadline,
-            upstream::call_many(&self.upstream_url(), &self.upstream_token(), requests),
+            upstream::call_many(&self.upstream(), requests),
         )
         .await??;
         let mut cache = self.cache.lock().unwrap();
@@ -139,8 +141,8 @@ impl MachineRuntime {
         if !self.cache.lock().unwrap().streams.contains_key(&key) {
             return;
         }
-        let (url, token) = (self.upstream_url(), self.upstream_token());
-        let first = upstream::subscribe_until(&url, &token, TAG, json!({}), CAPTURE_BUDGET, |list| Some(list.clone()));
+        let up = self.upstream();
+        let first = upstream::subscribe_until(&up, TAG, json!({}), CAPTURE_BUDGET, |list| Some(list.clone()));
         let list = tokio::time::timeout_at(deadline, first).await;
         let mut cache = self.cache.lock().unwrap();
         match (list, cache.streams.get_mut(&key)) {
@@ -154,10 +156,7 @@ impl MachineRuntime {
     /// A read of the machine's orchestration state over HTTP.
     async fn orchestration_get(&self, path: &str) -> Result<reqwest::Response> {
         let res = self
-            .shared
-            .http
-            .get(format!("{}/api/orchestration/{path}", self.upstream_url()))
-            .bearer_auth(self.upstream_token())
+            .t3(reqwest::Method::GET, &format!("/api/orchestration/{path}"))
             .header("x-t3-orchestration-protocol", "2")
             .timeout(Duration::from_secs(30))
             .send()

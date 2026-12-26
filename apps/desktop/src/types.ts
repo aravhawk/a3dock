@@ -1,6 +1,13 @@
 // Mirrors docs/ui-contract.md exactly.
 
-export type Setup = "starting" | "ready" | "installBoat" | "signInBoat" | "installT3";
+/**
+ * apiKey: no working Agent37 API key yet (set_api_key).
+ * installT3: T3 Code's desktop app isn't on this computer.
+ */
+export type Setup = "starting" | "ready" | "apiKey" | "installT3";
+
+/** set_api_key rejects with a message starting so when the key reaches none of the machines t337 tracks (another Agent37 workspace's); `confirm: true` takes it anyway. */
+export const OTHER_WORKSPACE = "None of your t337 machines are in this key's Agent37 workspace";
 
 export type MachineState =
   | "working"
@@ -12,10 +19,13 @@ export type MachineState =
   | "missing"
   | "unknown";
 
+/** The two VM sizes t337 offers. */
+export type SizeId = "small" | "large";
+
 export interface MachineView {
   id: string;
   name: string;
-  size: string;
+  size: SizeId;
   state: MachineState;
   detail: string;
   wakeError: string | null; // why the last wake failed, in plain words, until one succeeds or T3 answers anyway; not while it wakes again
@@ -23,13 +33,33 @@ export interface MachineView {
   paired: boolean;
   agents: AgentLogin[]; // its agents whose sign-in is known
   needsSignIn: boolean; // no agent there is signed in: offer a sign-in for those it `canSignIn`
-  login: MachineLogin | null; // a browser sign-in t3boat runs there
+  login: MachineLogin | null; // a browser sign-in t337 runs there
   t3Version: string; // "" while unknown
   projects: MachineProject[]; // its T3 projects as last seen (never wakes it), then those being added
   keepAwakeUntil: number | null; // when a "keep awake" runs out (unix ms); null when off or until stopped
   keepAwakeForever: boolean; // kept awake until someone stops it: no auto sleep
-  waiting: boolean; // an agent there waits on the user: a resize waits for the next sleep
+  waiting: boolean; // an agent there waits on the user: a resize waits until it next goes idle
   connect: boolean; // T3 Connect is on: the user's other devices reach it with their T3 account
+  disk: DiskView | null; // null while unknown
+  github: boolean | null; // `gh` is signed in there; null while unknown
+  fromTemplate: boolean; // created from the user's base env template
+}
+
+/**
+ * The machine's billed disk (its home folder). t337 grows it on its own, only while the machine
+ * is idle, by DISK_STEP_GB up to maxGb, once it is over 80% full.
+ */
+export interface DiskView {
+  usedGb: number;
+  sizeGb: number;
+  maxGb: number; // 30
+  /**
+   * nearlyFull: over 95% while it's in use: t337 grows it (a reboot) only once nobody is using it.
+   * atMax: at maxGb and over 80% full: it can't grow any further.
+   * growing: being grown right now (the VM reboots).
+   * null: fine, or a grow is queued for the next idle moment.
+   */
+  warning: "nearlyFull" | "atMax" | "growing" | null;
 }
 
 /** An agent provider on a machine: T3's `instanceId` picks it, its display `name` (the user's to edit) shows it. */
@@ -40,22 +70,24 @@ export interface AgentRef {
 
 export interface AgentLogin extends AgentRef {
   signedIn: boolean;
-  canSignIn: boolean; // t3boat can sign it in there (T3's default Claude and Codex)
+  canSignIn: boolean; // t337 can sign it in there (T3's default Claude and Codex)
 }
 
-/** A sign-in t3boat runs on a machine: an agent's (`instanceId` as in `agents`), or T3 Connect's (`instanceId` null). */
+/** A sign-in t337 runs on a machine: an agent's (`instanceId` as in `agents`), or T3 Connect's (`instanceId` null). */
 export interface MachineLogin {
   instanceId: string | null;
   name: string; // the agent's display name, or "T3 Connect"
   // browser: its page is open, the user approves it there; finishing: signed in, no longer cancellable
   step: "waking" | "starting" | "browser" | "finishing";
+  /** the device code to type into the page, when the tool shows one (`gh auth login` does) */
+  code?: string | null;
 }
 
 export interface MachineProject {
-  id: string; // T3's project id on the machine; while t3boat adds it, the local project's id
+  id: string; // T3's project id on the machine; while t337 adds it, the local project's id
   title: string;
   repoKey: string | null; // T3's repository key: the same repo has it on every machine
-  status: string | null; // set while t3boat adds it: clone progress as T3 Code words it
+  status: string | null; // set while t337 adds it: clone progress as T3 Code words it
 }
 
 /** A T3 Code project on this computer that can go to a machine (it has a git remote). */
@@ -78,23 +110,66 @@ export interface Settings {
 }
 
 export interface Size {
-  id: string;
-  spec: string;
-  hourly: number;
+  id: SizeId;
+  spec: string; // "2 vCPU · 4 GB"
+  hourly: number; // dollars per awake hour, compute only
 }
 
 export type McpClient = "claudeCode" | "codex";
 
+/** The user's one base env template: a snapshot of a VM they set up, without T3. */
+export interface TemplateView {
+  savedAt: number; // unix ms
+  sizeGb: number; // what Agent37 bills storage on
+  monthly: number; // dollars per month for storing it
+  diskGb: number; // machines made from it start with at least this disk
+}
+
+/** A step of the base env checklist. */
+export type BaseEnvStepId = "github" | "ssh" | "claude" | "codex";
+
+export interface BaseEnvStep {
+  id: BaseEnvStepId;
+  label: string; // "GitHub", "SSH key for GitHub", "Claude Code", "Codex"
+  done: boolean | null; // null while unknown (checking)
+  detail: string | null; // e.g. the signed-in account, or the key's fingerprint
+}
+
+/**
+ * The setup VM the user prepares their template on: created by start_base_env, gone after
+ * save_base_env or discard_base_env. Has no T3 on it. Only one at a time.
+ */
+export interface BaseEnvView {
+  id: string; // the Agent37 instance id, "" while creating
+  /** creating: VM starting (detail = step); ready: the checklist works; saving: snapshot running; failed: see detail */
+  state: "creating" | "ready" | "saving" | "failed";
+  detail: string;
+  fromTemplate: boolean; // editing the existing template rather than starting fresh
+  size: SizeId;
+  steps: BaseEnvStep[];
+  /** a sign-in running on it, as for machines; the device code to type in, when the tool shows one */
+  login: { step: BaseEnvStepId; phase: "starting" | "browser" | "finishing"; code: string | null; url: string | null } | null;
+  hourly: number; // what it costs while it exists (it never sleeps)
+}
+
+export interface Account {
+  workspace: string | null; // Agent37 workspace name, if it has one
+  balance: number; // dollars in the prepaid wallet
+  autoTopUp: boolean;
+}
+
 export interface UiState {
   setup: Setup;
   setupBusy: boolean;
-  /** while a Boat sign-in waits: the code its page may ask for */
-  signInCode: string | null;
-  account: { identifier: string | null; plan: string | null } | null;
+  account: Account | null;
   machines: MachineView[];
-  costs: { today: number; month: number; startsToday: number; startsLimit: number | null }; // null: no limit
+  /** dollars, all of this workspace's t337 machines and the template; deleted machines included in their period */
+  costs: { today: number; month: number };
   settings: Settings;
   sizes: Size[];
+  diskMonthlyPerGb: number; // 0.08
+  template: TemplateView | null;
+  baseEnv: BaseEnvView | null;
   /** null = that CLI isn't installed */
   mcp: Record<McpClient, boolean | null>;
 }
@@ -107,11 +182,16 @@ export interface MachineDetails {
   createdAt: number; // unix secs
 }
 
-export type SetupAction = "installBoat" | "signInBoat" | "installT3" | "recheck";
+export type SetupAction = "installT3" | "recheck";
 
 export interface Commands {
   get_state: [undefined, UiState];
-  create_machine: [{ name: string; size: string; projects?: string[] }, void]; // projects: LocalProject ids to add once up
+  /** Checks the key with Agent37, then keeps it in the OS keychain. Rejects with Agent37's reason, or OTHER_WORKSPACE… unless `confirm`. */
+  set_api_key: [{ key: string; confirm?: boolean }, void];
+  /** Forgets the key (Settings → Sign out). Machines keep running on Agent37. */
+  clear_api_key: [undefined, void];
+  /** template: true = start from the user's template (the default when they have one) */
+  create_machine: [{ name: string; size: SizeId; template: boolean; projects?: string[] }, void]; // projects: LocalProject ids to add once up
   local_projects: [undefined, LocalProject[]]; // pinned first, then most recent
   add_project: [{ id: string; projectId: string }, void]; // resolves once cloned
   wake_machine: [{ id: string }, void];
@@ -119,15 +199,31 @@ export interface Commands {
   open_machine: [{ id: string; thread?: string }, void];
   pair_machine: [{ id: string }, void];
   delete_machine: [{ id: string; discard?: boolean }, void];
-  resize_machine: [{ id: string; size: string }, void];
+  resize_machine: [{ id: string; size: SizeId }, void];
   keep_awake: [{ id: string; minutes: number | null }, void]; // null: until stopped; 0: stop
   sign_in_agent: [{ id: string; instanceId: string }, boolean]; // false: cancelled
+  sign_in_github: [{ id: string }, boolean]; // `gh auth login` on that machine; false: cancelled
   turn_on_connect: [{ id: string }, boolean]; // resolves once reachable, after the browser sign-in; false: cancelled
   cancel_login: [{ id: string }, void];
+  /** Opens a shell on that machine (or the base env, by its id) in the system terminal. */
+  open_terminal: [{ id: string }, void];
   latest_thread: [{ id: string }, string | null]; // thread id
   get_machine_details: [{ id: string }, MachineDetails];
+  /** Creates the setup VM: fresh Ubuntu, or from the template when there is one and `edit` is true. */
+  start_base_env: [{ edit: boolean }, void];
+  /** Runs that step on the base env. github/claude/codex: the tool's own login; ssh: makes a key there and adds it to GitHub with gh. false: cancelled */
+  base_env_step: [{ step: BaseEnvStepId }, boolean];
+  cancel_base_env_login: [undefined, void];
+  /** Saves the base env as the template (replacing the old one once the new one is saved), then deletes the VM. */
+  save_base_env: [undefined, void];
+  /** Deletes the base env VM without saving. */
+  discard_base_env: [undefined, void];
+  /** Deletes the template; machines made from it keep running. */
+  delete_template: [undefined, void];
   add_mcp: [{ client: McpClient }, void];
   update_settings: [{ settings: Settings }, void];
+  /** Opens an https page in the default browser: the webview doesn't follow links itself. */
+  open_url: [{ url: string }, void];
   setup_action: [{ action: SetupAction }, void];
   quit_app: [undefined, void];
 }

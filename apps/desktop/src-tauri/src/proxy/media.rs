@@ -92,7 +92,7 @@ pub(super) async fn socket(m: Arc<MachineRuntime>, upgrade: WebSocketUpgrade, pa
         }
     }
     let tunnel = asleep == Asleep::PortRefused;
-    match upstream::connect(&m.upstream_url(), &m.upstream_token(), &target).await {
+    match upstream::connect(&m.upstream(), &target).await {
         Ok(up) => upgrade.on_upgrade(move |down| pump(m, down, up, tunnel)),
         Err(e) => match e.downcast_ref() {
             Some(UpError::Http(res)) => machine_refusal(res),
@@ -172,9 +172,14 @@ async fn pump(m: Arc<MachineRuntime>, down: WebSocket, up: upstream::Upstream, t
             }
         }
     };
+    // Closed as the machine goes to sleep: its pings would keep the VM up, and a frame sent on
+    // it would never wake it.
+    let mut power = m.subscribe_power();
+    let asleep = power.wait_for(|p| matches!(p, Power::Stopping | Power::Stopped | Power::Missing));
     tokio::select! {
         _ = upward => {}
         _ = downward => {}
+        _ = asleep => {}
     }
 }
 

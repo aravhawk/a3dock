@@ -16,11 +16,11 @@ const CLONE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineProject {
-    /// T3's project id on the machine; while t3boat adds it, the local project's id.
+    /// T3's project id on the machine; while t337 adds it, the local project's id.
     pub id: String,
     pub title: String,
     pub repo_key: Option<String>,
-    /// Set while t3boat adds it: how far that is, as T3 Code words clone progress.
+    /// Set while t337 adds it: how far that is, as T3 Code words clone progress.
     pub status: Option<String>,
 }
 
@@ -100,11 +100,10 @@ impl MachineRuntime {
 
     /// Returns the files that could not be copied, with their reason.
     async fn clone_project(&self, project: &Project, files: Vec<(String, String)>) -> Result<Vec<String>> {
-        let (url, token) = (self.upstream_url(), self.upstream_token());
-        let config = upstream::call(&url, &token, "server.getConfig", json!({})).await?;
+        let up = self.upstream();
+        let config = upstream::call(&up, "server.getConfig", json!({})).await?;
         let started = upstream::call(
-            &url,
-            &token,
+            &up,
             "projectClone.start",
             json!({
                 "projectId": uuid(),
@@ -115,13 +114,13 @@ impl MachineRuntime {
             }),
         )
         .await
-        .map_err(|e| explain_clone_failure(e, &self.record().name))?;
+        .map_err(|e| self.explain_clone_failure(e))?;
         // The server clones for the existing project when one already owns the destination.
         let project_id = started["projectId"].as_str().unwrap_or_default().to_owned();
         let cwd = started["cwd"].as_str().unwrap_or_default().to_owned();
         self.set_adding_status(&project.repo_key, "Connecting");
 
-        let (outcome, _) = upstream::subscribe_until(&url, &token, "subscribeProjectClones", json!({}), CLONE_TIMEOUT, |clones| {
+        let (outcome, _) = upstream::subscribe_until(&up, "subscribeProjectClones", json!({}), CLONE_TIMEOUT, |clones| {
             let clone = clones.as_array()?.iter().find(|c| c["projectId"] == project_id.as_str())?;
             match clone["phase"].as_str()? {
                 "done" => Some(Ok(())),
@@ -136,7 +135,7 @@ impl MachineRuntime {
         .await?;
         match outcome {
             Some(Ok(())) => {}
-            Some(Err(e)) => return Err(explain_clone_failure(anyhow::anyhow!(e), &self.record().name)),
+            Some(Err(e)) => return Err(self.explain_clone_failure(anyhow::anyhow!(e))),
             None => bail!("T3 Code stopped reporting the clone"),
         }
 
@@ -144,8 +143,7 @@ impl MachineRuntime {
         for (path, contents) in files {
             let relative = if project.subdirectory.is_empty() { path.clone() } else { format!("{}/{path}", project.subdirectory) };
             let written = upstream::call(
-                &url,
-                &token,
+                &up,
                 "projects.writeFile",
                 json!({ "cwd": cwd, "relativePath": relative, "contents": contents }),
             )
@@ -186,17 +184,29 @@ fn progress(clone: &Value) -> String {
     parts.join(" · ")
 }
 
-/// A clone the git host turned away: the machine's git uses the GitHub login Boat gives every
-/// sandbox, the one of the Boat account.
-fn explain_clone_failure(e: anyhow::Error, machine: &str) -> anyhow::Error {
-    let text = format!("{e:#}");
-    let auth = ["Authentication failed", "could not read Username", "Permission denied", "Repository not found", "terminal prompts disabled"]
+/// A clone the git host turned away: the machine's git uses the GitHub login made on it
+/// (`gh auth setup-git`), which is missing or has no access to the repo.
+fn refused_by_host(text: &str) -> bool {
+    ["Authentication failed", "could not read Username", "Permission denied", "Repository not found", "terminal prompts disabled"]
         .iter()
-        .any(|s| text.contains(s));
-    if auth {
-        anyhow::anyhow!("{text}\n{machine} uses the GitHub login of your Boat account, which has no access to this repo.")
-    } else {
-        e
+        .any(|s| text.contains(s))
+}
+
+impl MachineRuntime {
+    fn explain_clone_failure(&self, e: anyhow::Error) -> anyhow::Error {
+        let text = format!("{e:#}");
+        if !refused_by_host(&text) {
+            return e;
+        }
+        let r = self.record();
+        let advice = match r.github {
+            Some(false) => format!("{} isn't signed in to GitHub: sign in there (its details, GitHub · Sign in), then add the project again.", r.name),
+            _ => format!(
+                "The GitHub account {} is signed in to has no access to this repo: sign in there with one that has (its details, GitHub), then add the project again.",
+                r.name
+            ),
+        };
+        anyhow::anyhow!("{text}\n{advice}")
     }
 }
 
@@ -227,6 +237,13 @@ mod tests {
         assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
         assert!(parts[2].starts_with('4'));
         assert!(matches!(parts[3].chars().next(), Some('8' | '9' | 'a' | 'b')));
+    }
+
+    #[test]
+    fn tells_a_refused_clone() {
+        assert!(refused_by_host("fatal: Authentication failed for 'https://github.com/a/b.git/'"));
+        assert!(refused_by_host("remote: Repository not found."));
+        assert!(!refused_by_host("fatal: destination path exists"));
     }
 
     #[test]

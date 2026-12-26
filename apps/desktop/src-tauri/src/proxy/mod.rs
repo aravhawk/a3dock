@@ -22,6 +22,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Form, Json, Router};
+use futures_util::StreamExt;
 use auth::TicketUse;
 use cache::Shell;
 use threads::ThreadFlags;
@@ -70,7 +71,7 @@ pub async fn serve(machine: Arc<MachineRuntime>) -> Result<()> {
 
 /// Web pages can reach 127.0.0.1 too, through DNS rebinding; only requests addressed to this
 /// computer by name are T3 Code's.
-async fn local_host_only(req: Request, next: Next) -> Response {
+pub(crate) async fn local_host_only(req: Request, next: Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
     let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
     if !matches!(name, "localhost" | "127.0.0.1" | "[::1]") {
@@ -114,7 +115,8 @@ fn iso_in(secs: i64) -> String {
 }
 
 async fn descriptor(State(m): M) -> Response {
-    if m.power() == Power::Running {
+    // Not while drained: its bytes would keep the VM up as Agent37 is about to sleep it.
+    if m.power() == Power::Running && !m.is_quiet() {
         let _ = tokio::time::timeout(DESCRIPTOR_REFRESH, m.fetch_descriptor()).await;
     }
     let cached = m.cache.lock().unwrap().descriptor.clone();
@@ -366,8 +368,7 @@ async fn relay(m: &MachineRuntime, parts: Parts, body: Body, route: Relay) -> Re
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let send = || {
-        let url = format!("{}{}", m.upstream_url(), route.target);
-        let mut rb = m.shared.http.request(parts.method.clone(), url).body(body.clone());
+        let mut rb = m.edge(parts.method.clone(), crate::machine::provision::T3_PORT, &route.target).body(body.clone());
         for (k, v) in &parts.headers {
             // The credential is the route's, and the body's length is what is sent here.
             let replaced = k == header::AUTHORIZATION || k == header::CONTENT_LENGTH;
@@ -381,15 +382,10 @@ async fn relay(m: &MachineRuntime, parts: Parts, body: Body, route: Relay) -> Re
         rb.send()
     };
     let first = send().await;
-    // Maybe never reached the machine: Boat answers for a sandbox that does not run itself (a
-    // redirect to its fallback page, a gateway error). If it fell asleep since the last poll,
-    // wake it and send once more.
+    // Maybe never reached T3: the edge answers for a machine whose T3 doesn't (booting, a
+    // gateway error). If it fell asleep since the last poll, wake it and send once more.
     let unreached = match &first {
-        Ok(r) => {
-            let s = r.status();
-            (s.is_redirection() && s != StatusCode::NOT_MODIFIED)
-                || matches!(s, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)
-        }
+        Ok(r) => matches!(r.status(), StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT),
         Err(e) => e.is_connect(),
     };
     let res = if unreached && !matches!(m.refresh_power().await, Ok(Power::Running)) {
@@ -404,8 +400,15 @@ async fn relay(m: &MachineRuntime, parts: Parts, body: Body, route: Relay) -> Re
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
     };
+    // A stream (events, MJPEG) ends as the machine goes to sleep: its bytes would keep it up.
+    let asleep = {
+        let mut power = m.subscribe_power();
+        async move {
+            let _ = power.wait_for(|p| matches!(p, Power::Stopping | Power::Stopped | Power::Missing)).await;
+        }
+    };
     answer_head(res.status(), res.headers())
-        .body(Body::from_stream(res.bytes_stream()))
+        .body(Body::from_stream(res.bytes_stream().take_until(asleep)))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
@@ -427,5 +430,5 @@ async fn wake(m: &MachineRuntime, allowed: bool, why: &str) -> Result<(), Respon
     }
     m.wake_for_request(why)
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, crate::boat::plain(&e)).into_response())
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, crate::agent37::plain(&e)).into_response())
 }
