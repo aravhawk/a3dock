@@ -8,8 +8,11 @@ on:
 permissions:
   contents: read
 
+# Push and pull request runs get separate groups. A pull_request run that starts after its PR
+# is merged has no merge ref, so its `github.ref` is the base branch, and it would cancel the
+# base branch's push run (and the reverse) if they shared `github.ref`.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

@@ -291,7 +291,9 @@ async fn a_machine_is_missing_only_on_agent37s_word() {
     l.app.poll_power().await.unwrap();
     let power = |id: &str| l.app.machine(id).unwrap().power();
     assert_eq!(power("deleted000"), Power::Missing);
-    assert_eq!(power(&untagged), Power::Running, "read on its own, not taken for gone");
+    // Settled: the launch's first wake may still be priming it, as Starting.
+    let settled = l.app.machine(&untagged).unwrap().settled_power().await;
+    assert_eq!(settled, Power::Running, "read on its own, not taken for gone");
     assert_ne!(power(&listed), Power::Missing);
 }
 
