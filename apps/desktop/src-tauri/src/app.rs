@@ -1318,9 +1318,9 @@ fn usage(spend: &Spend, day: i64, month: i64) -> MachineUsage {
 
 /// A create's tag: unique across launches and computers.
 pub(crate) fn random_tag() -> String {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    (0..16).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.gen_range(0..36)])).collect()
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    (0..16).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.random_range(0..36)])).collect()
 }
 
 /// What the details view (and agents) show about one machine, beyond its MachineView.

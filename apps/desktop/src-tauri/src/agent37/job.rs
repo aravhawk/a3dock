@@ -24,9 +24,9 @@ const STDERR_KEPT: usize = 8 * 1024;
 
 /// A random lowercase name part.
 pub(crate) fn random_id() -> String {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    (0..12).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.gen_range(0..36)])).collect()
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    (0..12).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.random_range(0..36)])).collect()
 }
 
 /// A command running detached on an instance, followed as it writes its output. Dropping it

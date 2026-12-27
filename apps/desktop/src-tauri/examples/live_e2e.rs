@@ -54,9 +54,9 @@ fn step(name: &str, started: Instant) {
 }
 
 fn random(n: usize) -> String {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    (0..n).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.gen_range(0..36)])).collect()
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    (0..n).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.random_range(0..36)])).collect()
 }
 
 fn main() -> Result<()> {

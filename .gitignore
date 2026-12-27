@@ -9,6 +9,7 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+target/
 *.local
 
 # Editor directories and files
@@ -29,6 +30,15 @@ dist-ssr
 .envrc
 .dev.vars
 .vercel
+*.pem
+*.key
+.credentials
+.credentials.*
+credentials
+credentials.json
+credentials.toml
+credentials.yml
+credentials.yaml
 
 # Standalone Modal SDK helper built before bundling
 /apps/desktop/src-tauri/helpers/modal-client*

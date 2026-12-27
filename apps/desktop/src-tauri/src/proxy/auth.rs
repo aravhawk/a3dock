@@ -3,7 +3,7 @@
 //! it always uses its own token, so pairing and connecting work while the machine sleeps.
 
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ const TICKET_TTL: Duration = Duration::from_secs(5 * 60);
 
 pub fn random_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -82,6 +82,14 @@ pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_are_32_random_bytes_in_unpadded_url_safe_base64() {
+        let token = random_token();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&token).unwrap();
+        assert_eq!(bytes.len(), 32);
+        assert_ne!(token, random_token());
+    }
 
     #[test]
     fn the_token_is_read_from_bearer_and_dpop_authorization() {
