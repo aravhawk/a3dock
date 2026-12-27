@@ -92,9 +92,10 @@ impl Head {
 
     fn checkout(&self, dir: &str, bundle: Option<&str>) -> String {
         let branch = self.branch.as_deref().unwrap_or_default();
-        let import=bundle.map(|path|format!(
+        let import = bundle.map(|path| format!(
             "bundle={}; trap 'rm -f \"$bundle\"' EXIT; git bundle verify \"$bundle\"; git bundle unbundle \"$bundle\";",
-            shell_quote(path))).unwrap_or_default();
+            shell_quote(path)
+        )).unwrap_or_default();
         format!(
             r#"set -eu
 cd {dir}
@@ -102,15 +103,16 @@ cd {dir}
 branch={branch}
 target={id}
 git cat-file -e "$target^{{commit}}"
-test -z "$(git status --porcelain)"
+changes=$(git status --porcelain --untracked-files=normal --ignore-submodules=none)
+test -z "$changes"
 if [ -z "$branch" ]; then
-  git switch --detach "$target"
+  git switch --no-overwrite-ignore --detach "$target"
 elif git show-ref --verify --quiet "refs/heads/$branch"; then
-  git switch -- "$branch"
-  git merge-base --is-ancestor HEAD "$target"
-  git merge --ff-only --no-edit "$target"
+  # A fresh clone starts at origin's tip, which may be ahead of or diverged
+  # from the selected commit. Move the local branch only if checkout succeeds.
+  git switch --no-overwrite-ignore -C "$branch" "$target"
 else
-  git switch -c "$branch" "$target"
+  git switch --no-overwrite-ignore -c "$branch" "$target"
   if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
     git branch --set-upstream-to="origin/$branch" -- "$branch"
   fi
@@ -166,26 +168,39 @@ test "$(git rev-parse HEAD)" = "$target""#,
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn transfers_unpushed_commit_without_overwriting_remote_changes() {
-        let root = std::env::temp_dir().join(format!("branch-{}", random_token()));
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+    struct Fixture(std::path::PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
-        let _cleanup = Cleanup(root.clone());
-        std::fs::create_dir_all(&root).unwrap();
-        let run = |program: &str| {
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("branch-{}", random_token()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        async fn run(&self, program: &str) -> std::io::Result<std::process::Output> {
             let mut cmd = command("bash");
-            cmd.current_dir(&root)
+            cmd.current_dir(&self.0)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(["-ec", program])
                 .output()
-        };
-        let setup = run(r#"git init --initial-branch=main local
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn transfers_unpushed_commit_without_overwriting_remote_changes() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let setup = fixture
+            .run(
+                r#"git init --initial-branch=main local
 cd local
 git config user.name "Sample"
 git config user.email "dev@example.invalid"
@@ -195,9 +210,10 @@ git commit -m initial
 git clone . "../guest's repo"
 git switch -c "work/it's-time"
 echo new > data
-git commit -am feature"#)
-        .await
-        .unwrap();
+git commit -am feature"#,
+            )
+            .await
+            .unwrap();
         assert!(setup.status.success(), "{}", String::from_utf8_lossy(&setup.stderr));
         let guest = root.join("guest's repo");
         let dir = guest.to_str().unwrap();
@@ -206,13 +222,95 @@ git commit -am feature"#)
         let bundle = root.join("branch.bundle");
         let bytes = head.bundle(&guest_head.id).await.unwrap();
         std::fs::write(&bundle, bytes).unwrap();
-        let moved = run(&head.checkout(dir, bundle.to_str())).await.unwrap();
+        let moved = fixture.run(&head.checkout(dir, bundle.to_str())).await.unwrap();
         assert!(moved.status.success(), "{}", String::from_utf8_lossy(&moved.stderr));
         assert!(!bundle.exists());
         assert_eq!(Head::current(dir).await.unwrap().branch, head.branch);
         assert_eq!(Head::current(dir).await.unwrap().id, head.id);
         std::fs::write(guest.join("data"), "user work").unwrap();
-        assert!(!run(&guest_head.checkout(dir, None)).await.unwrap().status.success());
+        assert!(!fixture.run(&guest_head.checkout(dir, None)).await.unwrap().status.success());
         assert_eq!(std::fs::read_to_string(guest.join("data")).unwrap(), "user work");
+    }
+
+    #[tokio::test]
+    async fn fresh_default_branch_can_be_behind_or_diverged_without_moving_origin() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let setup = fixture
+            .run(
+                r#"git init --initial-branch=main origin
+cd origin
+git config user.name Sample
+git config user.email dev@example.invalid
+echo base > data
+echo '*.tmp' > .gitignore
+git add data .gitignore
+git commit -m base
+git clone . ../local
+echo remote > data
+git commit -am remote
+git clone . ../behind
+git clone . ../diverged
+git clone . ../dirty"#,
+            )
+            .await
+            .unwrap();
+        assert!(setup.status.success(), "{}", String::from_utf8_lossy(&setup.stderr));
+        let clones = ["local", "behind", "diverged", "dirty"].map(|name| root.join(name));
+        let [local, behind, diverged, dirty] = clones.each_ref().map(|path| path.to_str().unwrap());
+        let tip = Head::current(behind).await.unwrap();
+        let base = Head::current(local).await.unwrap();
+        assert_ne!(tip.id, base.id);
+        let moved = fixture.run(&base.checkout(behind, None)).await.unwrap();
+        assert!(moved.status.success(), "{}", String::from_utf8_lossy(&moved.stderr));
+        let head = Head::current(behind).await.unwrap();
+        assert_eq!(head.branch.as_deref(), Some("main"));
+        assert_eq!(head.id, base.id);
+        assert_eq!(read(behind, &["rev-parse", "@{u}"]).await.as_deref(), Some(tip.id.as_str()));
+        assert_eq!(std::fs::read_to_string(root.join("behind/data")).unwrap(), "base\n");
+
+        let changed = fixture
+            .run(
+                r#"cd local
+git fetch origin
+echo unpublished > data
+echo tracked > kept.tmp
+git add -f data kept.tmp
+git -c user.name=Sample -c user.email=dev@example.invalid commit -m local"#,
+            )
+            .await
+            .unwrap();
+        assert!(changed.status.success(), "{}", String::from_utf8_lossy(&changed.stderr));
+        let target = Head::current(local).await.unwrap();
+        let bytes = target.bundle(&tip.id).await.unwrap();
+        let bundle = root.join("local.bundle");
+        std::fs::write(&bundle, &bytes).unwrap();
+        let moved = fixture.run(&target.checkout(diverged, bundle.to_str())).await.unwrap();
+        assert!(moved.status.success(), "{}", String::from_utf8_lossy(&moved.stderr));
+        assert!(!bundle.exists());
+        let head = Head::current(diverged).await.unwrap();
+        assert_eq!(head.branch.as_deref(), Some("main"));
+        assert_eq!(head.id, target.id);
+        assert_eq!(read(diverged, &["rev-parse", "@{u}"]).await.as_deref(), Some(tip.id.as_str()));
+        assert_eq!(std::fs::read_to_string(root.join("diverged/data")).unwrap(), "unpublished\n");
+
+        // Even an ignored file must survive if the incoming commit would overwrite it.
+        let kept = root.join("dirty/kept.tmp");
+        std::fs::write(&kept, "guest work").unwrap();
+        std::fs::write(&bundle, bytes).unwrap();
+        assert!(!fixture.run(&target.checkout(dirty, bundle.to_str())).await.unwrap().status.success());
+        assert!(!bundle.exists());
+        assert_eq!(Head::current(dirty).await.unwrap().id, tip.id);
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "guest work");
+
+        // Reject non-conflicting guest work as well, both before and after staging.
+        let note = root.join("dirty/note");
+        std::fs::write(&note, "local note").unwrap();
+        assert!(!fixture.run(&base.checkout(dirty, None)).await.unwrap().status.success());
+        assert!(fixture.run("git -C dirty add note").await.unwrap().status.success());
+        assert!(!fixture.run(&base.checkout(dirty, None)).await.unwrap().status.success());
+        assert_eq!(read(dirty, &["show", ":note"]).await.as_deref(), Some("local note"));
+        assert_eq!(std::fs::read_to_string(note).unwrap(), "local note");
+        assert_eq!(Head::current(dirty).await.unwrap().id, tip.id);
     }
 }
