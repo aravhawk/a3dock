@@ -6,6 +6,8 @@ import { BILLING_URL, gb, money, shortDate } from "../machine";
 import { AgentName, AgentNames } from "./AgentLogos";
 import { Confirm, ExternalLink, Spinner } from "./common";
 import { Icon } from "./Icons";
+import { supportsUpdates } from "../updates";
+import { UpdateSettings } from "./Updates";
 import { SubHeader } from "./SubHeader";
 
 const CLIENTS: { id: McpClient; name: string }[] = [
@@ -65,6 +67,7 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
     <div className="view">
       <SubHeader title="Settings" onBack={onBack} />
       <div className="view-body">
+        {supportsUpdates && <UpdateSettings />}
         <section className="section">
           <h2 className="section-title">Provider accounts</h2>
           <div className="card group">

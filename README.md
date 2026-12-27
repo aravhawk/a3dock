@@ -4,8 +4,7 @@ t337 adds remote machines to [T3 Code](https://t3.codes) from the macOS menu bar
 
 Chat in T3 Code as usual. On providers that support sleep, a message wakes the machine. Some keep the running processes, others restart from disk. Check the picker before choosing a provider. Keep the app running for desktop-controlled sleep, wake, previews and spend checks.
 
-t337 is a fork of [t3boat](https://github.com/paukraft/t3boat) by Pau Kraft, moved from Boat to Agent37.
-Boat is available again through its v1 API.
+t337 is a standalone open-source project originally based on [t3boat](https://github.com/paukraft/t3boat) by Pau Kraft. His MIT copyright and license are preserved in [LICENSE](LICENSE).
 
 ## What you get
 
@@ -43,17 +42,15 @@ The default idle timer is 3 minutes. One small Agent37 machine awake 3 hours a d
 
 ## Install
 
+### From GitHub Releases
+
+The first public release is pending. Once available, download the Apple Silicon `.dmg` from [GitHub Releases](https://github.com/aravhawk/t337/releases), open it, and drag the signed and notarized app into Applications. Open it from there and look for the menu bar icon.
+
+The app checks for updates automatically at startup. Choose **Settings → Check for updates** to check manually. Review the version and release notes, then choose **Install & Relaunch** when ready.
+
 ### From CI
 
-Every push builds an unsigned macOS app. Download the `t337-macos-arm64` artifact from the latest Actions run and unzip it. Open the `.dmg`, or unzip `t337.app.zip`, and move `t337.app` to `/Applications`.
-
-The build isn't notarized by Apple, so macOS blocks it the first time. Either run:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/t337.app
-```
-
-or open the app once, dismiss the warning, and click **Open Anyway** in **System Settings → Privacy & Security**. The app lives in the menu bar.
+For a development build, download the `t337-macos-arm64` artifact from a successful [CI run](https://github.com/aravhawk/t337/actions/workflows/ci.yml). Unzip it and use the disk image or app archive. CI builds are ad hoc signed and lack Apple notarization. macOS may block them on first launch.
 
 ### From source
 
@@ -61,7 +58,7 @@ You need [Rust](https://rustup.rs) and [Bun](https://bun.sh). Linux also needs [
 
 ```sh
 git clone https://github.com/aravhawk/t337 && cd t337
-bun install
+bun install --frozen-lockfile
 bun run build:desktop
 ```
 
@@ -104,7 +101,7 @@ bun run dev           # menu bar app (Tauri)
 bun --filter @t337/desktop dev   # the panel alone in a browser, on mock data
 ```
 
-See the [architecture](apps/desktop/docs/architecture.md), [provider guide](apps/desktop/docs/providers.md) and [local checks](CONTRIBUTING.md).
+See the [release and rename guide](apps/desktop/docs/releases.md), [architecture](apps/desktop/docs/architecture.md), [provider guide](apps/desktop/docs/providers.md) and [local checks](CONTRIBUTING.md).
 
 ## License
 

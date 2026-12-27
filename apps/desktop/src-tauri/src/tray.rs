@@ -709,6 +709,8 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|handle, _, _| open_panel(handle, None)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(Ui::default())
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -784,6 +786,7 @@ pub fn run() {
                 .build(app)?;
 
             if let Some(panel) = app.get_webview_window(PANEL) {
+                panel.set_title(crate::branding::NAME)?;
                 let hide = panel.clone();
                 let handle = app.handle().clone();
                 // For screen recordings: keep the card up while clicking around other apps.

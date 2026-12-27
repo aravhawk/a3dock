@@ -32,6 +32,8 @@ target/
 .vercel
 *.pem
 *.key
+*.p8
+*.p12
 .credentials
 .credentials.*
 credentials
