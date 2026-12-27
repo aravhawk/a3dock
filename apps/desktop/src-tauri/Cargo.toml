@@ -34,7 +34,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "7"
 which = "7"
-rand = "0.8"
+rand = "0.10"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 url = "2"
