@@ -62,6 +62,25 @@ bun run build:desktop
 
 The app lands in `apps/desktop/src-tauri/target/release/bundle/`: `macos/t337.app` on macOS, `deb/` and `appimage/` on Linux.
 
+### Agent install / setup prompt
+
+Paste this into your coding agent to build t337 from source.
+
+```text
+Clone t337, then check the prerequisites in CONTRIBUTING.md before building.
+
+git clone git@github.com:aravhawk/t337.git
+cd t337
+
+bun install --frozen-lockfile
+(cd apps/desktop && bun run build)
+(cd apps/desktop/src-tauri && cargo clippy --all-targets)
+(cd apps/desktop/src-tauri && cargo test --all-targets)
+bun run build:desktop
+
+Report each result and the path to the built app or installer.
+```
+
 ## Usage
 
 1. Click t337 in the menu bar and paste your Agent37 API key. It's kept in the macOS Keychain.
