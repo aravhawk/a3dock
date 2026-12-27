@@ -209,8 +209,8 @@ pub(crate) fn temp_dir(test: &str) -> PathBuf {
 }
 
 fn random_token_lower() -> String {
-    use rand::Rng;
-    (0..8).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz"[rand::thread_rng().gen_range(0..26)])).collect()
+    use rand::RngExt;
+    (0..8).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz"[rand::rng().random_range(0..26)])).collect()
 }
 
 /// A `t3` CLI that says it is `version`.

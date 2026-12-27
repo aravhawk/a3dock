@@ -402,7 +402,7 @@ fn present(window: &gtk::ApplicationWindow) {
     use gtk::prelude::*;
     window.realize();
     match window.window().and_then(|w| w.downcast::<gdkx11::X11Window>().ok()) {
-        Some(w) => window.present_with_time(gdkx11::functions::x11_get_server_time(&w)),
+        Some(w) => window.present_with_time(gdkx11::x11_get_server_time(&w)),
         None => window.present(),
     }
 }
@@ -799,8 +799,7 @@ pub fn run() {
             let quit = MenuItem::with_id(app, "quit", "Quit t337", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
             TrayIconBuilder::with_id("main")
-                .icon(tauri::image::Image::from_bytes(TRAY_ICON)?)
-                .icon_as_template(true)
+                .icon_templated(tauri::image::Image::from_bytes(TRAY_ICON)?)
                 .tooltip("t337")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
