@@ -18,7 +18,7 @@ test-util = []
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-notification = "2"
@@ -34,13 +34,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "7"
 which = "7"
-rand = "0.8"
+rand = "0.10"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 url = "2"
 urlencoding = "2"
 bytes = "1"
-sha2 = "0.10"
+sha2 = "0.11"
+data-encoding = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
 
@@ -54,8 +55,8 @@ keyring = { version = "3", features = ["apple-native"] }
 keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gdkx11 = "0.18"
-gtk = "0.18"
+gdkx11 = "0.19"
+gtk = "0.19"
 
 [profile.release]
 codegen-units = 1

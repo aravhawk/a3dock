@@ -18,7 +18,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
-use rand::Rng;
+use rand::RngExt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -920,6 +920,6 @@ fn now_ms() -> u64 {
 }
 
 fn random(len: usize) -> String {
-    let mut rng = rand::thread_rng();
-    (0..len).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.gen_range(0..36)])).collect()
+    let mut rng = rand::rng();
+    (0..len).map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.random_range(0..36)])).collect()
 }

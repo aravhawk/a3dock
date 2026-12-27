@@ -42,7 +42,7 @@ fn dir(machine_dir: &Path) -> PathBuf {
 /// The file of the asset at `url_path`, named by the path's hash: the signed token in it is
 /// longer than a file name may be.
 pub fn path(machine_dir: &Path, url_path: &str) -> PathBuf {
-    dir(machine_dir).join(format!("{:x}", Sha256::digest(url_path)))
+    dir(machine_dir).join(data_encoding::HEXLOWER.encode(&Sha256::digest(url_path)))
 }
 
 /// The file of the asset an `assets.createUrl` answer points to: its `relativeUrl` is the path
