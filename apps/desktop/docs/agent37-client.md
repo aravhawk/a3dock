@@ -1,7 +1,10 @@
 # The Agent37 platform layer
 
-Three modules in `src-tauri/src` that the rest of the app (`machine/*`, `app.rs`, `tray.rs`,
-`mcp.rs`, `proxy/*`) runs on:
+`cloud/agent.rs` implements `CloudProvider` directly on `agent37::Client`. Agent37 retains its private edge, clock correction, named command deduplication, SSH registration, wallet and original base env. The shared job and upload helpers dispatch through `cloud::Provider`. The portable upload path reduces chunk size for smaller command limits.
+
+The default profile reads the original Keychain item and state files in place. Additional profiles get their own credential names, local roots and SSH tunnel selectors. See [architecture.md](architecture.md#accounts-and-provider-boundary).
+
+This document covers the Agent37-specific modules.
 
 - `agent37`: an async client for Agent37's control plane, exec plane and instance URLs, plus a fake
   Agent37 server for tests.

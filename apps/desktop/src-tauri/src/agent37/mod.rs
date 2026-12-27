@@ -4,7 +4,7 @@
 
 mod edge;
 mod error;
-mod exec;
+pub(crate) mod exec;
 mod job;
 pub mod pricing;
 mod types;
@@ -159,7 +159,7 @@ impl Client {
             // A redirect keeps custom headers, the key among them, even to another host: none
             // is followed. Agent37's APIs answer in place; an instance's own redirect is its own.
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("t337/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("{}/{}", crate::branding::NAME, env!("CARGO_PKG_VERSION")))
             .build()
             .context("setting up the Agent37 client")?;
         Ok(Self {

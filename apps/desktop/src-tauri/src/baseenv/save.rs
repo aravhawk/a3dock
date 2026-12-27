@@ -80,7 +80,7 @@ impl BaseEnv {
             }
         })?;
         self.show(EnvState::Saving, "Saving your template…");
-        a37.snapshot(id, &name, Some("t337 base env")).await?;
+        a37.snapshot(id, &name, Some(&format!("{} base env", crate::branding::NAME))).await?;
         self.finish_snapshot(&name).await
     }
 

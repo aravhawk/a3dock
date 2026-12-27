@@ -23,6 +23,7 @@ T3_PORT=3773
 LOCK="$DIR/boot.lock"
 export HOME=/root
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+[ ! -x /root/.t337/node/bin/node ] || export PATH="/root/.t337/node/bin:$PATH"
 # Programs' own logs are capped here, checked as they run; T3 keeps its real logs in its userdata.
 LOG_CAP_BYTES=$((20 * 1024 * 1024))
 
@@ -79,7 +80,11 @@ respawn() {
       rm -f "$DIR/$name.restart"
       cap_log "$DIR/$name.log"
       # Not fd 9: a program holding the supervisor's lock would keep the next one from starting.
-      setsid "$@" </dev/null >>"$DIR/$name.log" 2>&1 9>&- &
+      if [ "$name" = t3 ] && [ -r "$DIR/developer.env" ]; then
+        (. "$DIR/developer.env"; exec setsid "$@") </dev/null >>"$DIR/$name.log" 2>&1 9>&- &
+      else
+        setsid "$@" </dev/null >>"$DIR/$name.log" 2>&1 9>&- &
+      fi
       pid=$!
       echo "$pid" >"$DIR/$name.pid"
       log "$name: started pid $pid"
@@ -126,10 +131,19 @@ run() {
     exit 0
   fi
   echo $$ >"$DIR/boot.pid"
-  save_agent37_env
+  local bind=0.0.0.0
+  if [ -s "$DIR/provider" ]; then
+    bind=127.0.0.1
+    if [ "$(cat "$DIR/provider")" = instabox ] && [ -r /etc/profile.d/zz-instabox-secrets.sh ]; then
+      . /etc/profile.d/zz-instabox-secrets.sh
+    fi
+    respawn gateway "gateway.mjs" watchdog_ready node --no-warnings "$DIR/gateway.mjs" &
+  else
+    save_agent37_env
+  fi
   log "supervisor $$ up"
   cd /root
-  respawn t3 "t3 serve" t3_ready "$T3" serve --no-browser --host 0.0.0.0 --port "$T3_PORT" &
+  respawn t3 "t3 serve" t3_ready "$T3" serve --no-browser --host "$bind" --port "$T3_PORT" &
   respawn watchdog "watchdog.mjs" watchdog_ready node --no-warnings "$DIR/watchdog.mjs" &
   wait
 }
@@ -212,6 +226,7 @@ case "${1:-}" in
   stop-supervisor) stop_supervisor ;;
   restart-t3) restart_t3 ;;
   restart-watchdog) restart watchdog ;;
+  restart-gateway) restart gateway ;;
   wait-t3) wait_t3 "${2:-120}" ;;
   status) status ;;
   *)

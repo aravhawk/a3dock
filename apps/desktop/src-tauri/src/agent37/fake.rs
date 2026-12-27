@@ -413,16 +413,19 @@ async fn create_instance(State(state): State<Shared>, headers: HeaderMap, Json(b
     if !template.starts_with("agent37-") && !from_snapshot.is_some_and(Template::is_ready) {
         return refuse(400, "invalid_request", &format!("Template {template} not found or not ready."));
     }
-    let resources: Resources = match serde_json::from_value(body["resources"].clone()) {
-        Ok(r) => r,
-        Err(_) => return refuse(400, "invalid_request", "resources must have cpu, memory and disk."),
+    // Read only the three expected quantities. Avoid cloning and deserializing
+    // an arbitrary JSON subtree under the state lock.
+    let quantity = |field: &str| u32::try_from(body["resources"][field].as_u64()?).ok().filter(|n| *n > 0);
+    let (Some(cpu), Some(memory), Some(disk)) = (quantity("cpu"), quantity("memory"), quantity("disk")) else {
+        return refuse(400, "invalid_request", "resources must have positive integer cpu, memory and disk.");
     };
+    let resources = Resources { cpu, memory, disk };
     let daily = super::pricing::compute_hourly(resources.cpu, resources.memory) * 24.0;
     if s.billing.balance_usd < daily {
         return refuse(402, "insufficient_balance", "Not enough balance.");
     }
     let running: u32 = s.instances.values().filter(|i| i.status == Status::Running).map(|i| i.resources.memory).sum();
-    if running + resources.memory > s.billing.memory_limit_gb {
+    if resources.memory > s.billing.memory_limit_gb.saturating_sub(running) {
         return refuse(409, "instance_limit_reached", "The workspace is at its memory limit.");
     }
     let mut instance = new_instance(

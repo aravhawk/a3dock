@@ -1,3 +1,5 @@
+import { accountId, accountName, currentProvider } from "../cloud";
+import { call, errorText } from "../api";
 import { useState } from "react";
 import type { McpClient, Settings, UiState } from "../types";
 import { BILLING_URL, gb, money, shortDate } from "../machine";
@@ -13,6 +15,7 @@ const CLIENTS: { id: McpClient; name: string }[] = [
 
 interface Props {
   state: UiState;
+  onShow: (view: "providers" | "connection" | "templates" | "spending" | "developer") => void;
   /** rejects once the caller showed the error */
   onSave: (s: Settings) => Promise<void>;
   /** never rejects; errors are shown by the caller */
@@ -25,11 +28,13 @@ interface Props {
   onBack: () => void;
 }
 
-export function SettingsView({ state, onSave, onAddMcp, onBaseEnv, onDeleteTemplate, onSignOut, onQuit, onBack }: Props) {
+export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDeleteTemplate, onSignOut, onQuit, onBack }: Props) {
   // optimistic while saving; the backend sends the new state before the save resolves
   const [saving, setSaving] = useState<Settings | null>(null);
   const s = saving ?? state.settings;
   const account = state.account;
+  const provider = currentProvider(state);
+  const [connectionError, setConnectionError] = useState("");
 
   const [adding, setAdding] = useState<McpClient | null>(null);
   const add = (client: McpClient) => {
@@ -61,7 +66,44 @@ export function SettingsView({ state, onSave, onAddMcp, onBaseEnv, onDeleteTempl
       <SubHeader title="Settings" onBack={onBack} />
       <div className="view-body">
         <section className="section">
-          <h2 className="section-title">Agent37 account</h2>
+          <h2 className="section-title">Provider accounts</h2>
+          <div className="card group">
+            {state.accounts.map((a) => {
+              const id = accountId(a.profile);
+              const active = state.activeProfile && id === accountId(state.activeProfile);
+              return <button key={id} className="line nav-line" aria-pressed={!!active} onClick={() => {
+                if (active) onShow("connection");
+                else call("select_account", { id }).catch((e) => setConnectionError(errorText(e)));
+              }}>
+                <span className="line-text">
+                  <span className="line-title truncate">{accountName(a.profile)}</span>
+                  <span className={a.warnings ? "billing-alert" : "hint"}>{!a.ready ? "Reconnect" : a.warnings ? "Check billing" :
+                    a.machines + (a.machines === 1 ? " machine" : " machines") + " · " + a.awake + " awake"}</span>
+                </span>
+                {active ? <span className="link">Edit</span> : <span className="muted">Switch</span>}
+              </button>;
+            })}
+            <button className="line nav-line link" onClick={() => onShow("providers")}><Icon name="plus" size={14} /> Add provider</button>
+          </div>
+          {connectionError && <p role="alert" className="hint is-error">{connectionError}</p>}
+        </section>
+
+        <div className="card group">
+          <button className="line nav-line" onClick={() => onShow("spending")}>
+            <span className="line-main">{provider.capabilities.autoSleep ? "Sleep and spending" : "Spending"}</span>
+            <span className="muted">{s.monthlyLimit ? money(s.monthlyLimit) + "/mo" : null}</span><Icon name="chevron" size={14} />
+          </button>
+          {provider.capabilities.templateBuilder && <button className="line nav-line" onClick={() => onShow("templates")}>
+            <span className="line-main">Templates</span>
+            <span className="muted">{state.catalog.draft ? "Finish setup" : state.catalog.images.length || "Set up"}</span><Icon name="chevron" size={14} />
+          </button>}
+          <button className="line nav-line" onClick={() => onShow("developer")}>
+            <span className="line-main">Sync credentials and keys</span><Icon name="chevron" size={14} />
+          </button>
+        </div>
+
+        {provider.capabilities.wallet && <section className="section">
+          <h2 className="section-title">{provider.name} account</h2>
           <div className="card group">
             {account ? (
               <>
@@ -89,9 +131,9 @@ export function SettingsView({ state, onSave, onAddMcp, onBaseEnv, onDeleteTempl
               <ExternalLink href={BILLING_URL}>Billing dashboard</ExternalLink>
             </div>
           </div>
-        </section>
+        </section>}
 
-        <section className="section">
+        {provider.capabilities.baseEnv && <section className="section">
           <h2 className="section-title">Base env template</h2>
           <div className="card group">
             {template ? (
@@ -107,7 +149,7 @@ export function SettingsView({ state, onSave, onAddMcp, onBaseEnv, onDeleteTempl
               <div className="line">
                 <span className="line-text">
                   <span className="line-title">None yet</span>
-                  <span className="hint">Sign in once; new machines start signed in.</span>
+                  <span className="hint">Sign in once for all new machines.</span>
                 </span>
                 {state.baseEnv ? null : (
                   <button className="btn btn-sm btn-outline" onClick={() => onBaseEnv(false)}>
@@ -158,7 +200,7 @@ export function SettingsView({ state, onSave, onAddMcp, onBaseEnv, onDeleteTempl
               </div>
             ) : null}
           </div>
-        </section>
+        </section>}
 
         <section className="section">
           <h2 className="section-title">App</h2>
@@ -177,7 +219,7 @@ export function SettingsView({ state, onSave, onAddMcp, onBaseEnv, onDeleteTempl
             <div className="line is-stacked">
               <span className="line-text">
                 <span className="line-title">
-                  Let <AgentNames names={CLIENTS.map((c) => c.name)} /> control t337
+                  Let <AgentNames names={CLIENTS.map((c) => c.name)} /> control {state.appName}
                 </span>
                 <span className="hint">
                   {missing.length ? (
@@ -225,8 +267,8 @@ export function SettingsView({ state, onSave, onAddMcp, onBaseEnv, onDeleteTempl
         </section>
 
         {confirm === "signOut" ? (
-          <Confirm action="Sign out" danger onAction={() => run("signOut", onSignOut)} onCancel={() => setConfirm(null)}>
-            t337 forgets your API key. Machines stay on Agent37 and keep billing your wallet.
+          <Confirm action="Disconnect" danger onAction={() => run("signOut", onSignOut)} onCancel={() => setConfirm(null)}>
+            Disconnecting removes the saved credentials for this account. Its machines can keep running and billing without sleep monitoring.
           </Confirm>
         ) : (
           <div className="settings-end">
@@ -236,11 +278,11 @@ export function SettingsView({ state, onSave, onAddMcp, onBaseEnv, onDeleteTempl
                   <Spinner /> Signing out…
                 </>
               ) : (
-                "Sign out of Agent37"
+                "Disconnect account"
               )}
             </button>
             <button className="btn btn-sm btn-outline" onClick={onQuit}>
-              Quit t337
+              Quit {state.appName}
             </button>
           </div>
         )}

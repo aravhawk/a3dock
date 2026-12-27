@@ -5,6 +5,7 @@ mod capture;
 mod connect;
 mod link;
 pub mod login;
+mod handoff;
 pub mod projects;
 pub mod provision;
 mod relay;
@@ -12,7 +13,7 @@ pub mod resize;
 pub mod signin;
 mod work;
 
-use crate::agent37::{Client, Instance, Status, KEY_HEADER};
+use crate::cloud::{Instance, Provider, Status};
 use crate::proxy::auth::Auth;
 use crate::proxy::cache::{self, Cache};
 use crate::proxy::classify;
@@ -88,6 +89,18 @@ pub enum Power {
     Failed,
     /// The instance is gone on Agent37, or the machine was deleted here. Final.
     Missing,
+}
+
+fn watchdog_warning(provider: &crate::cloud::ProviderInfo, idle_minutes: u32) -> String {
+    let name = &provider.name;
+    if !provider.capabilities.auto_sleep {
+        return format!("The watchdog still isn't responding after reinstall. {name} has no automatic pause. Check the machine and its charges.");
+    }
+    format!(
+        "The watchdog still isn't responding after reinstall. {} will check for idle T3 sessions after {idle_minutes} min of inactivity. \
+         {name} may pause the machine during a run while this computer sleeps.",
+        crate::branding::NAME
+    )
 }
 
 impl Power {
@@ -182,6 +195,14 @@ pub struct WatchdogStatus {
     pub keep_awake_forever: bool,
     pub idle_secs: u64,
     pub sleep_after_secs: u64,
+    #[serde(default)]
+    pub idle_target_secs: Option<u64>,
+    #[serde(default)]
+    pub sleep_on_limit: Option<bool>,
+    #[serde(default)]
+    pub budget_hold: bool,
+    #[serde(default)]
+    pub rate_limited_until: Option<i64>,
     /// When T3 next starts work on its own, ms since epoch.
     #[serde(default)]
     pub next_due_at: Option<i64>,
@@ -243,8 +264,9 @@ struct WatchdogHealth {
 
 /// What every machine shares: Agent37, the desktop app, settings and the app's event channel.
 pub struct Shared {
-    pub a37: Client,
-    pub ssh: Ssh,
+    pub cloud: Provider,
+    pub spend: Arc<Mutex<HashMap<String, crate::store::Spend>>>,
+    pub ssh: Option<Ssh>,
     /// `metadata.app` of this app's instances: "t337", another in tests.
     pub app_tag: String,
     pub t3: T3Desktop,
@@ -264,6 +286,14 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn budget_warning(&self, id: Option<&str>) -> Option<&'static str> {
+        let settings = self.settings.read().unwrap();
+        if !settings.limited() {
+            return None;
+        }
+        settings.budget_warning(&self.spend.lock().unwrap(), id, chrono::Utc::now())
+    }
+
     pub fn key_vouched(&self) -> bool {
         self.key_vouched.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -271,7 +301,7 @@ impl Shared {
     pub fn changed(&self) {
         let _ = self.events.send(Event::Changed);
     }
-    /// Saved by the event loop, the state file's one writer.
+    /// Queue a routine update for the event loop.
     pub fn persist(&self) {
         let _ = self.events.send(Event::Persist);
     }
@@ -338,6 +368,7 @@ pub struct MachineRuntime {
     last_user_action: Mutex<Option<Instant>>,
     /// While this app's sleep call runs: Agent37 may still list it running.
     sleeping: Mutex<bool>,
+    sleep_warning: Mutex<Option<String>>,
     quiet: Mutex<Option<Quiet>>,
     /// The last failed wake: why, in plain words, and when.
     wake_failure: Mutex<Option<(String, Instant)>>,
@@ -379,6 +410,7 @@ impl MachineRuntime {
             last_heartbeat: Mutex::new(None),
             last_user_action: Mutex::new(None),
             sleeping: Mutex::new(false),
+            sleep_warning: Mutex::new(None),
             quiet: Mutex::new(None),
             wake_failure: Mutex::new(None),
             resizing: Mutex::new(None),
@@ -450,6 +482,8 @@ impl MachineRuntime {
                 *self.watchdog_health.lock().unwrap() = WatchdogHealth::default();
             }
             if matches!(p, Power::Stopped | Power::Missing) {
+                self.provider().invalidate(&self.id());
+                *self.sleep_warning.lock().unwrap() = None;
                 *self.quiet.lock().unwrap() = None;
             }
             if matches!(p, Power::Running | Power::Stopped) {
@@ -525,7 +559,7 @@ impl MachineRuntime {
 
     /// Asks Agent37 about this machine alone. Only a 404 tells it gone.
     pub async fn refresh_power(&self) -> Result<Power> {
-        let instance = self.shared.a37.instance(&self.id()).await?;
+        let instance = self.shared.cloud.instance(&self.id()).await?;
         Ok(self.observe(instance.as_ref()))
     }
 
@@ -536,7 +570,7 @@ impl MachineRuntime {
             if !self.shared.key_vouched() {
                 // Another workspace's key, maybe: not gone for that.
                 if !self.not_in_workspace.swap(true, Ordering::SeqCst) {
-                    tracing::warn!("{} isn't in this key's Agent37 workspace", self.id());
+                    tracing::warn!("{} isn't in this key's {} workspace", self.id(), self.provider().id().info().name);
                     self.shared.changed();
                 }
                 return self.power();
@@ -554,7 +588,7 @@ impl MachineRuntime {
             let mut slept_at = self.slept_at.lock().unwrap();
             *slept_at = match i.slept_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
                 Some(t) => Some(t),
-                None if p == Power::Stopped => slept_at.or_else(|| Some(self.shared.a37.agent37_now())),
+                None if p == Power::Stopped => slept_at.or_else(|| Some(self.shared.cloud.now())),
                 None => None,
             };
         }
@@ -589,39 +623,63 @@ impl MachineRuntime {
         self.power()
     }
 
-    /// T3 on the machine, through Agent37's edge.
+    pub fn provider(&self) -> &Provider {
+        &self.shared.cloud
+    }
+
+    pub fn budget_warning(&self) -> Option<&'static str> {
+        self.shared.budget_warning(Some(&self.id()))
+    }
+
+    pub fn month_cost(&self) -> Option<f64> {
+        if !self.provider().capabilities().billing_and_cost && self.shared.settings.read().unwrap().hourly_rate.is_none() {
+            return None;
+        }
+        let id = self.id();
+        let (_, month) = crate::app::periods(chrono::Utc::now());
+        self.shared.spend.lock().unwrap().get(&id).filter(|r| r.at > 0 && r.day >= month).map(|r| r.month)
+    }
+
     pub fn upstream_url(&self) -> String {
-        self.shared.a37.edge_url(&self.id(), provision::T3_PORT)
+        // The gateway presents loopback as the origin to the guest.
+        if let Some(a) = self.provider().agent37() {
+            a.edge_url(&self.id(), provision::T3_PORT)
+        } else {
+            format!("http://127.0.0.1:{}", provision::T3_PORT)
+        }
     }
 
     pub fn upstream_token(&self) -> String {
         self.record.read().unwrap().upstream_token.clone()
     }
 
-    /// Where the proxy's sockets and calls to T3 go, with the edge key and its own token.
-    pub fn upstream(&self) -> upstream::Endpoint {
-        upstream::Endpoint {
-            url: self.upstream_url(),
-            token: self.upstream_token(),
-            edge_key: Some(self.shared.a37.key().to_owned()),
-        }
+    pub fn upstream(&self) -> Result<upstream::Endpoint> {
+        Ok(upstream::Endpoint { edge: self.route(provision::T3_PORT)?, token: self.upstream_token() })
     }
 
-    /// A request to `port` on the machine through Agent37's edge, carrying the workspace key.
-    /// Wakes a sleeping VM: only for one that runs, or meant to.
-    pub(crate) fn edge(&self, method: Method, port: u16, path: &str) -> reqwest::RequestBuilder {
-        let url = format!("{}{path}", self.shared.a37.edge_url(&self.id(), port));
-        self.shared.http.request(method, url).header(KEY_HEADER, self.shared.a37.key())
+    pub(crate) fn route(&self, port: u16) -> Result<crate::cloud::Edge> {
+        let record = self.record.read().unwrap();
+        self.provider().edge(&record.id, port, &record.watchdog_secret)
     }
 
-    /// A request to T3 on the machine with the proxy's own token.
-    pub(crate) fn t3(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.edge(method, provision::T3_PORT, path).bearer_auth(self.upstream_token())
+    pub(crate) fn edge(&self, method: Method, port: u16, path: &str) -> Result<reqwest::RequestBuilder> {
+        let edge = self.route(port)?;
+        Ok(self.shared.http.request(method, format!("{}{path}", edge.url)).headers(edge.headers))
+    }
+
+    pub(crate) fn auth_header(&self) -> &'static str {
+        if self.provider().agent37().is_some() { "authorization" } else { "x-t337-authorization" }
+    }
+
+    pub(crate) fn t3(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
+        Ok(self
+            .edge(method, provision::T3_PORT, path)?
+            .header(self.auth_header(), format!("Bearer {}", self.upstream_token())))
     }
 
     /// The machine's own descriptor, never an edge error page. Cached for while it sleeps.
     pub async fn fetch_descriptor(&self) -> Option<Value> {
-        let req = self.edge(Method::GET, provision::T3_PORT, "/.well-known/t3/environment");
+        let req = self.edge(Method::GET, provision::T3_PORT, "/.well-known/t3/environment").ok()?;
         let res = req.timeout(Duration::from_secs(5)).send().await.ok()?;
         if !res.status().is_success() {
             return None;
@@ -649,11 +707,16 @@ impl MachineRuntime {
     }
 
     async fn wake(&self, why: &str, cooldown: bool) -> Result<()> {
+        if self.power() != Power::Running
+            && let Some(reason) = self.budget_warning()
+        {
+            bail!("{reason}. Change the cap or wait for the next UTC month.");
+        }
         let asked = Instant::now();
         let _guard = self.waking.lock().await;
         // Checked under the lock: a delete holding it retires the machine.
         if self.power() == Power::Missing {
-            bail!("the machine no longer exists on Agent37");
+            bail!("the machine no longer exists");
         }
         // A wake that failed while this caller waited for it is this caller's too.
         if let Some((e, at)) = self.wake_failure.lock().unwrap().clone()
@@ -723,6 +786,9 @@ impl MachineRuntime {
             match power {
                 Power::Running => break,
                 Power::Stopped | Power::Failed => {
+                    if let Some(reason) = self.budget_warning() {
+                        bail!("{reason}. Wake blocked.");
+                    }
                     tracing::info!("starting {id}");
                     self.set_power(Power::Starting);
                     // Read while it wakes, and on every wake: T3 Code updates itself while this
@@ -731,7 +797,16 @@ impl MachineRuntime {
                     desktop_version = Some(tokio::spawn(async move { t3.version().await }));
                     // Agent37 may still be writing the checkpoint right after a sleep: its
                     // `try_again` is retried by the client.
-                    let ack = self.shared.a37.start(&id).await.context("waking the machine on Agent37")?;
+                    let ack = self.provider().start(&id).await.context("waking the machine")?;
+                    if self.provider().agent37().is_none() {
+                        let vm = crate::cloud::machine(&id, ack.status.clone(), &Value::Null)?;
+                        self.provider().wait_ready(&vm).await?;
+                        // Idempotent on RAM resume. A disk-only restore needs the supervisor back.
+                        self.provider()
+                            .exec_ok(&id, "/root/.t337/boot.sh start")
+                            .await
+                            .context("starting T3 after resume")?;
+                    }
                     if let Some(i) = self.instance.lock().unwrap().as_mut() {
                         i.status = ack.status;
                         i.slept_at = None;
@@ -739,18 +814,19 @@ impl MachineRuntime {
                     resumed = true;
                     break;
                 }
-                Power::Missing => bail!("the machine no longer exists on Agent37"),
+                Power::Missing => bail!("the machine no longer exists"),
                 _ if self.not_in_workspace() => {
                     self.set_power(Power::Unknown);
-                    bail!("the machine isn't in the Agent37 workspace of your current API key")
+                    bail!("the machine isn't in the current workspace")
                 }
                 _ => {}
             }
             if started.elapsed() > READY_TIMEOUT {
-                bail!("the machine is stuck between states on Agent37");
+                bail!("the machine is stuck between states on the provider");
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        self.provider().prepare(&id).await?;
         self.end_quiet();
         *self.slept_unwatched.lock().unwrap() = false;
         // From here on the machine runs: whatever it slept with is history. A sleep the proxy
@@ -816,7 +892,7 @@ impl MachineRuntime {
     async fn stage_upgrade(&self) -> Result<()> {
         let version = self.shared.t3.version().await?;
         if version != self.record().t3_version {
-            provision::stage(&self.shared.a37, &self.id(), &version).await?;
+            provision::stage(&self.shared.cloud, &self.id(), &version).await?;
         }
         Ok(())
     }
@@ -858,7 +934,7 @@ impl MachineRuntime {
 
     async fn refresh_session(&self) -> Result<()> {
         let session = self
-            .t3(Method::GET, "/api/auth/session")
+            .t3(Method::GET, "/api/auth/session")?
             .timeout(Duration::from_secs(10))
             .send()
             .await?
@@ -909,7 +985,7 @@ impl MachineRuntime {
             keepalive_url,
             mint_upstream_token: false,
         };
-        provision::run(&self.shared.a37, &setup).await
+        provision::run(&self.shared.cloud, &setup).await
     }
 
     /// No T3 version: this app's scripts only, T3 neither installed nor restarted, so nobody using
@@ -965,7 +1041,8 @@ impl MachineRuntime {
             .iter()
             .map(|c| ("orchestration.dispatchCommand".to_owned(), c.clone()))
             .collect();
-        match upstream::call_many(&self.upstream(), requests).await {
+        let Ok(upstream) = self.upstream() else { return false };
+        match upstream::call_many(&upstream, requests).await {
             Ok(results) => {
                 self.cache.lock().unwrap().deferred_commands.retain(|c| !commands.contains(c));
                 // T3 Code was told they were accepted: a refused message is said here or nowhere.
@@ -1075,7 +1152,10 @@ impl MachineRuntime {
         // These routes reply after the watchdog's own T3 check, which allows itself 10 s.
         let refreshes = matches!(path, "/status?fresh" | "/drain" | "/sleep-ack" | "/sleep-check");
         let timeout = Duration::from_secs(if refreshes { 15 } else { 6 });
-        let mut req = self.edge(method, provision::WATCHDOG_PORT, path).bearer_auth(secret).timeout(timeout);
+        let mut req = self
+            .edge(method, provision::WATCHDOG_PORT, path)?
+            .header(self.auth_header(), format!("Bearer {secret}"))
+            .timeout(timeout);
         if let Some(body) = body {
             req = req.json(&body);
         }
@@ -1094,6 +1174,9 @@ impl MachineRuntime {
     /// "Sleep now": asks the watchdog to drain; the run loop puts it to sleep once drained.
     /// Refused while an agent works.
     pub async fn sleep_now(&self) -> Result<()> {
+        if !self.provider().capabilities().auto_sleep {
+            bail!("This provider cannot pause a machine.");
+        }
         if !self.awake_now().await? {
             return Ok(());
         }
@@ -1112,6 +1195,9 @@ impl MachineRuntime {
     /// `Some(0)` ends it. The watchdog enforces it, so it holds with the laptop closed too. Wakes a
     /// sleeping machine to start.
     pub async fn keep_awake(&self, minutes: Option<u32>) -> Result<()> {
+        if !self.provider().capabilities().auto_sleep {
+            bail!("This provider does not auto-sleep.");
+        }
         if minutes.is_some_and(|m| m > MAX_KEEP_AWAKE_MINUTES) {
             bail!("keep awake takes at most {MAX_KEEP_AWAKE_MINUTES} minutes, or until stopped");
         }
@@ -1251,21 +1337,36 @@ impl MachineRuntime {
         }
         let id = self.id();
         tracing::info!("putting {id} to sleep");
+        self.pause_and_confirm().await?;
+        Ok(true)
+    }
+
+    pub fn sleep_warning(&self) -> Option<String> {
+        self.sleep_warning.lock().unwrap().clone()
+    }
+
+    async fn pause_and_confirm(&self) -> Result<()> {
         *self.sleeping.lock().unwrap() = true;
-        // T3 Code's sockets close their upstreams on this: any byte would keep the VM up.
         self.set_power(Power::Stopping);
-        let slept = self.shared.a37.sleep(&id).await;
+        let result = self.provider().verified_sleep(&self.id()).await;
         *self.sleeping.lock().unwrap() = false;
-        let power = self.refresh_power().await;
-        match slept {
-            // An error or a timeout can still leave it asleep.
-            Err(e) if !matches!(power, Ok(Power::Stopped)) => {
-                if !matches!(power, Ok(Power::Running)) {
-                    self.set_power(Power::Unknown);
-                }
-                Err(e.context("putting the machine to sleep on Agent37"))
+        match result {
+            Ok(vm) => {
+                self.observe(Some(&vm));
+                Ok(())
             }
-            _ => Ok(true),
+            Err(error) => {
+                if matches!(self.refresh_power().await, Ok(Power::Stopped | Power::Missing)) {
+                    return Ok(());
+                }
+                let warning = "Sleep unconfirmed. This machine may still be billing.".to_owned();
+                let first = self.sleep_warning.lock().unwrap().replace(warning.clone()).is_none();
+                if first {
+                    self.shared.notify(self.record().name, warning.clone());
+                }
+                self.shared.changed();
+                Err(error.context(warning))
+            }
         }
     }
 
@@ -1279,21 +1380,11 @@ impl MachineRuntime {
         let id = self.id();
         tracing::info!("putting {id} to sleep without its watchdog");
         *self.slept_unwatched.lock().unwrap() = true;
-        *self.sleeping.lock().unwrap() = true;
-        self.set_power(Power::Stopping);
-        let slept = self.shared.a37.sleep(&id).await;
-        *self.sleeping.lock().unwrap() = false;
-        let power = self.refresh_power().await;
-        match slept {
-            Err(e) if !matches!(power, Ok(Power::Stopped)) => {
-                *self.slept_unwatched.lock().unwrap() = false;
-                if !matches!(power, Ok(Power::Running)) {
-                    self.set_power(Power::Unknown);
-                }
-                Err(e.context("putting the machine to sleep on Agent37"))
-            }
-            _ => Ok(()),
+        let result = self.pause_and_confirm().await;
+        if result.is_err() {
+            *self.slept_unwatched.lock().unwrap() = false;
         }
+        result
     }
 
     /// T3 lists no agent run in flight and no background work: what the watchdog checks, read
@@ -1335,19 +1426,15 @@ impl MachineRuntime {
                 }
             }
             Some(at) if at.elapsed() >= WATCHDOG_DEAD => {
-                tracing::warn!("the watchdog on {} still doesn't answer: t337 looks after its sleep", self.id());
+                tracing::warn!("the watchdog on {} still doesn't answer after reinstall", self.id());
                 {
                     let mut h = self.watchdog_health.lock().unwrap();
                     h.given_up = true;
                     h.last_unwatched = None;
                 }
                 if !std::mem::replace(&mut *self.watchdog_dead_told.lock().unwrap(), true) {
-                    self.shared.notify(
-                        format!("{}'s watchdog isn't answering", self.record().name),
-                        "t337 reinstalled it and it still doesn't answer, so t337 can't see what runs there. \
-                         It puts the machine to sleep once nothing runs in T3 and nobody has used it for 3 minutes. \
-                         While this computer sleeps, Agent37 may put it to sleep mid-run.",
-                    );
+                    let message = watchdog_warning(self.provider().info(), self.shared.settings.read().unwrap().idle_minutes);
+                    self.shared.notify(format!("{}'s watchdog isn't answering", self.record().name), message);
                 }
                 self.shared.changed();
             }
@@ -1386,7 +1473,11 @@ impl MachineRuntime {
             self.on_watchdog_status(s).await;
             return true;
         }
-        let unused = self.since_user_action().is_none_or(|d| d.as_secs() >= provision::SLEEP_AFTER_SECS);
+        if !self.provider().capabilities().auto_sleep {
+            return true;
+        }
+        let idle = u64::from(self.shared.settings.read().unwrap().idle_minutes) * 60;
+        let unused = self.since_user_action().is_none_or(|d| d.as_secs() >= idle);
         if !unused {
             return true;
         }
@@ -1409,7 +1500,7 @@ impl MachineRuntime {
         tracing::info!("this computer slept for about {}s: reading {} again", gap.as_secs(), self.id());
         self.shared.power_poll.notify_one();
         if let Err(e) = self.refresh_power().await {
-            tracing::warn!("reading {} on Agent37: {e:#}", self.id());
+            tracing::warn!("reading {} on {}: {e:#}", self.id(), self.provider().id().info().name);
         }
     }
 
@@ -1447,10 +1538,13 @@ impl MachineRuntime {
             }
             last_turn = now;
             if watchdog_failures >= 2 {
+                // Expiring preview credentials and local tunnels are renewed here,
+                // never by replaying a user's request or a provider mutation.
+                self.provider().invalidate(&self.id());
                 // Maybe asleep by now: Agent37 sleeps a VM its watchdog stopped pinging for.
                 watchdog_failures = 0;
                 if let Err(e) = self.refresh_power().await {
-                    tracing::warn!("reading {} on Agent37: {e:#}", self.id());
+                    tracing::warn!("reading {} on {}: {e:#}", self.id(), self.provider().id().info().name);
                 }
             }
             // Rechecked under the wake lock.
@@ -1479,6 +1573,14 @@ impl MachineRuntime {
             let running = self.power() == Power::Running && self.resizing().is_none();
             let came_up = running && !was_running;
             was_running = running;
+            if running
+                && !self.is_quiet()
+                && let Err(e) = self.provider().prepare(&self.id()).await
+            {
+                tracing::warn!("opening the route to {}: {e:#}", self.id());
+                tokio::time::sleep(WATCHDOG_POLL).await;
+                continue;
+            }
             if running {
                 // Not while drained: any byte through the edge would keep it up. Back from a
                 // sleep call that failed, it didn't come up either.
@@ -1533,7 +1635,7 @@ impl MachineRuntime {
                 {
                     self.shared.notify(
                         format!("{} won't go to sleep", self.record().name),
-                        format!("{why} t337 tries again every few minutes; until it sleeps it bills as if awake."),
+                        format!("{why} Retrying every few minutes. Billing may continue until the provider confirms sleep."),
                     );
                 }
             }
@@ -1551,7 +1653,27 @@ impl MachineRuntime {
         let upgrade = active && !s.agents_unknown && self.record().provision_revision != provision::revision();
         let keepalive_failing = active && s.keepalive.failures > 2;
         let status = s.clone();
+        let settings = self.shared.settings.read().unwrap().clone();
+        let budget = self.budget_warning().is_some();
+        let idle = u64::from(settings.idle_minutes) * 60;
+        if self.provider().capabilities().auto_sleep
+            && !upgrade
+            && (s.sleep_after_secs != idle
+                || s.sleep_on_limit.unwrap_or(true) != settings.sleep_on_limit
+                || s.budget_hold != budget)
+        {
+            let policy = json!({"sleepAfterSecs":idle,"sleepOnLimit":settings.sleep_on_limit,"budgetHold":budget});
+            if let Err(e) = self.watchdog_post("/policy", policy).await {
+                tracing::warn!("applying idle policy to {}: {e:#}", self.id());
+            }
+        }
         self.on_watchdog_status(s).await;
+        if active && budget && self.provider().capabilities().auto_sleep && !status.busy && !status.agents_unknown {
+            if let Err(e) = self.sleep_now().await {
+                tracing::warn!("requesting sleep at spend limit: {e:#}");
+            }
+            return;
+        }
         if self.is_quiet() {
             return;
         }
@@ -1587,7 +1709,10 @@ impl MachineRuntime {
     /// record holds the URL the watchdog has: it takes the new one only once provisioning gave
     /// it to the watchdog, so a failed try is noticed and made again on the next.
     async fn repair_keepalive(&self) -> Result<()> {
-        let url = provision::keepalive_url(&self.shared.a37, &self.id()).await?;
+        if self.provider().agent37().is_none() {
+            return Ok(());
+        }
+        let url = provision::keepalive_url(&self.shared.cloud, &self.id()).await?;
         if url == self.record().keepalive_url {
             return Ok(());
         }

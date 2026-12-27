@@ -21,23 +21,18 @@ pub const SILENCE: Duration = Duration::from_secs(30);
 /// A T3 server and how to reach it.
 #[derive(Clone)]
 pub struct Endpoint {
-    /// `https://...` or `http://...`, no trailing slash.
-    pub url: String,
+    pub edge: crate::cloud::Edge,
     /// Its bearer token.
     pub token: String,
-    /// Agent37's workspace key, for a machine behind the edge.
-    pub edge_key: Option<String>,
 }
 
 /// Opens `target` (path and query) on the T3 server as a WebSocket.
 pub async fn connect(to: &Endpoint, target: &str) -> Result<Upstream> {
-    let ws_base = to.url.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+    let ws_base = to.edge.url.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
     let mut req = format!("{ws_base}{target}").into_client_request()?;
     let headers = req.headers_mut();
-    headers.insert("authorization", HeaderValue::from_str(&format!("Bearer {}", to.token))?);
-    if let Some(key) = &to.edge_key {
-        headers.insert(crate::agent37::KEY_HEADER, HeaderValue::from_str(key).context("the Agent37 key is not a valid header")?);
-    }
+    headers.extend(to.edge.headers.clone());
+    headers.insert(to.edge.auth_header(), HeaderValue::from_str(&format!("Bearer {}", to.token))?);
     let (ws, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(req))
         .await
         .context("upstream connect timed out")??;

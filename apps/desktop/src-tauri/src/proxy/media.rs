@@ -92,7 +92,7 @@ pub(super) async fn socket(m: Arc<MachineRuntime>, upgrade: WebSocketUpgrade, pa
         }
     }
     let tunnel = asleep == Asleep::PortRefused;
-    match upstream::connect(&m.upstream(), &target).await {
+    match async { upstream::connect(&m.upstream()?, &target).await }.await {
         Ok(up) => upgrade.on_upgrade(move |down| pump(m, down, up, tunnel)),
         Err(e) => match e.downcast_ref() {
             Some(UpError::Http(res)) => machine_refusal(res),
@@ -192,7 +192,7 @@ fn is_input(msg: &DownMsg) -> bool {
 }
 
 /// Each side answers its own pings; the rest crosses over as it is.
-fn machine_message(msg: DownMsg) -> Option<UpMsg> {
+pub(super) fn machine_message(msg: DownMsg) -> Option<UpMsg> {
     Some(match msg {
         DownMsg::Text(text) => UpMsg::text(text.as_str()),
         DownMsg::Binary(bytes) => UpMsg::Binary(bytes),
@@ -203,7 +203,7 @@ fn machine_message(msg: DownMsg) -> Option<UpMsg> {
     })
 }
 
-fn client_message(msg: UpMsg) -> Option<DownMsg> {
+pub(super) fn client_message(msg: UpMsg) -> Option<DownMsg> {
     Some(match msg {
         UpMsg::Text(text) => DownMsg::text(text.as_str()),
         UpMsg::Binary(bytes) => DownMsg::Binary(bytes),

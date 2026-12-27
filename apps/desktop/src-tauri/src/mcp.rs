@@ -1,13 +1,14 @@
 //! MCP server so coding agents on this computer (Claude Code, Codex) can drive t337:
 //! streamable HTTP on loopback, one JSON response per request. Local processes are trusted
-//! (they run as the user, who holds the Agent37 key anyway); Host and Origin checks keep web
+//! (they run as the user, who controls the connected accounts); Host and Origin checks keep web
 //! pages out.
 
 use crate::app::App;
 use crate::machine::login::Cancelled;
 use crate::machine::signin::Agent;
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::State;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{HOST, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,36 +25,49 @@ use crate::process::command;
 use tokio::sync::OnceCell;
 
 pub const MCP_PORT: u16 = 47730;
-const NAME: &str = "t337";
+const NAME: &str = crate::branding::NAME;
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Longer calls answer early and finish in the background, staying under clients' tool
 /// timeouts (Codex: 60 s).
 const WAIT: Duration = Duration::from_secs(40);
 
-const INSTRUCTIONS: &str = "t337 runs remote T3 Code machines (Agent37 VMs) for the user. \
-Machines sleep on their own when no agent works and wake when used, in about a second; the user pays per minute awake, \
-and for their disks while asleep. \
-Address a machine by its name or id from list_machines. \
-add_project puts one of the user's projects on a machine, as T3 Code's own \"Add to another machine\" \
-does. Each machine is also a linked environment of the user's T3 Code (t3_environment_links lists it): \
-work there with T3's own tools and that environmentId, e.g. delegate_task or t3_thread_launch.";
+const INSTRUCTIONS: &str = "Manage remote T3 Code machines. list_machines gives account IDs, current machines, \
+capabilities, sleep behavior and cost information. Pass account to address a different connected workspace. \
+Use machine name or ID within that account. Check capabilities before requesting sleep or resizing. \
+A linked machine is also available to T3 Code as an environment.";
 
 pub fn url() -> String {
     format!("http://127.0.0.1:{MCP_PORT}/mcp")
 }
 
 pub async fn serve(app: Arc<App>) -> Result<()> {
+    listen(app).await
+}
+
+pub async fn serve_fleet(fleet: Arc<crate::fleet::Fleet>) -> Result<()> {
+    listen(fleet).await
+}
+
+async fn listen<T: Tools>(tools: Arc<T>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", MCP_PORT))
         .await
         .with_context(|| format!("listening on port {MCP_PORT}"))?;
-    axum::serve(listener, router(app)).await?;
+    axum::serve(listener, router(tools)).await?;
     Ok(())
 }
 
 /// What `tools/call` runs; a trait so the protocol is testable without a real app.
 trait Tools: Send + Sync + 'static {
     fn call(self: Arc<Self>, call: Call) -> impl Future<Output = Result<String>> + Send;
+    fn scoped(self: Arc<Self>, account: Option<String>, call: Call) -> impl Future<Output = Result<String>> + Send {
+        async move {
+            if account.is_some() {
+                bail!("This server manages a single account.");
+            }
+            self.call(call).await
+        }
+    }
 }
 
 /// `tools/call` params: the tool's name and its arguments.
@@ -89,18 +103,34 @@ enum Call {
     },
 }
 
+// Keep Axum's 2 MiB ceiling explicit. The limit applies as the body streams in,
+// including requests with no Content-Length, before allocating a JSON tree.
+const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+
 fn router<T: Tools>(tools: Arc<T>) -> Router {
     // Only POST is routed, so GET gets 405.
-    Router::new().route("/mcp", post(handle::<T>)).with_state(tools)
+    Router::new()
+        .route("/mcp", post(handle::<T>))
+        .layer(DefaultBodyLimit::max(MAX_MESSAGE_BYTES))
+        .with_state(tools)
 }
 
-async fn handle<T: Tools>(State(tools): State<Arc<T>>, headers: HeaderMap, body: String) -> Response {
+async fn handle<T: Tools>(State(tools): State<Arc<T>>, headers: HeaderMap, body: Bytes) -> Response {
     if !from_local_process(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Ok(request) = serde_json::from_str::<Value>(&body) else {
+    let Ok(Json(request)) = Json::<Value>::from_bytes(&body) else {
         return Json(reply(Value::Null, Err((-32700, "parse error".into())))).into_response();
     };
+    // MCP uses JSON-RPC 2.0 with named parameters and string or integer IDs.
+    // Notifications omit the ID. Reject malformed envelopes before running a tool.
+    if request["jsonrpc"] != "2.0"
+        || request["method"].as_str().is_none_or(str::is_empty)
+        || request.get("id").is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+        || request.get("params").is_some_and(|params| !params.is_object())
+    {
+        return Json(reply(Value::Null, Err((-32600, "invalid request".into())))).into_response();
+    }
     match dispatch(tools, request).await {
         Some(response) => Json(response).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
@@ -121,12 +151,17 @@ fn from_local_process(headers: &HeaderMap) -> bool {
 async fn dispatch<T: Tools>(tools: Arc<T>, request: Value) -> Option<Value> {
     let id = request.get("id")?.clone();
     let params = request.get("params").cloned().unwrap_or(Value::Null);
+    let account = params["arguments"].get("account");
+    if request["method"] == "tools/call" && account.is_some_and(|v| v.as_str().is_none_or(str::is_empty)) {
+        return Some(reply(id, Err((-32602, "Select an account ID from list_machines.".into()))));
+    }
+    let account = account.and_then(Value::as_str).map(str::to_owned);
     let result = match request["method"].as_str().unwrap_or_default() {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_list() })),
         "tools/call" => match parse_call(params) {
-            Ok(call) => Ok(match tools.call(call).await {
+            Ok(call) => Ok(match tools.scoped(account, call).await {
                 Ok(text) => content(text, false),
                 Err(e) => content(format!("{e:#}"), true),
             }),
@@ -171,10 +206,10 @@ fn tool_list() -> Value {
     let sizes = crate::machine::provision::sizes();
     let size = |description: &str| {
         let ids: Vec<&str> = sizes.iter().map(|s| s.id).collect();
-        let specs: Vec<String> = sizes.iter().map(|s| format!("{}: {}, ${:.4}/h awake", s.id, s.spec, s.hourly)).collect();
-        json!({ "type": "string", "enum": ids, "description": format!("{description} ({})", specs.join("; ")) })
+        json!({ "type":"string", "enum":ids, "description":format!("{description}. Exact resources and pricing depend on the provider.") })
     };
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+    let tool = |name: &str, description: &str, mut properties: Value, required: &[&str]| {
+        properties["account"] = json!({"type":"string","description":"Provider/account ID from list_machines. Defaults to the selected account."});
         json!({
             "name": name,
             "description": description,
@@ -184,29 +219,24 @@ fn tool_list() -> Value {
     json!([
         tool(
             "list_machines",
-            "Lists the user's t337 machines with id, size, state (working | idle | asleep | waking | \
-             sleeping | creating | missing | unknown (still checking)) and a detail line, why its last wake failed (wakeError), its agents \
-             by instanceId and whether each is signed in there (agents), whether it needs a sign-in, as no agent there is \
-             (needsSignIn), a sign-in running there (login), its T3 version (t3Version), its T3 projects (with progress while one \
-             is being added), whether T3 Connect is on (connect), its disk (usedGb, sizeGb, maxGb, warning), whether GitHub is \
-             signed in there (github), whether it was made from the user's base env template (fromTemplate), plus Agent37 costs \
-             today and this month (UTC days). `untracked` lists VMs that carry t337's tag on Agent37 but aren't machines \
-             here (id, name, status, created): they bill for their disk until deleted; t337 never deletes them on its own. \
-             `template` is the user's base env template new machines start from (savedAt, sizeGb, monthly, diskGb), or null; \
-             `baseEnv` the setup VM the user signs in on in t337's panel to make it (state, its checklist's steps, a sign-in \
-             running there), or null. The base env is set up and saved in t337's panel, not here.",
+            "Lists connected accounts, selected provider capabilities and this account's machines. \
+             Each machine reports its ID, name, size, power, work, projects, agents, T3 Connect, \
+             template, disk and available costs. A sleepWarning means billing may continue. \
+             Costs use UTC periods. Check costs.source for billed or estimated values and costs.current \
+             for freshness. Null source means no meter. Untracked machines may be in use on other computers. \
+             Configure the base environment or provider templates in the desktop app.",
             json!({}),
             &[],
         ),
         tool(
             "create_machine",
-            "Creates a new remote machine with T3 Code on it. Takes about half a minute. When it is ready, \
+            "Creates a billable remote machine with T3 Code or attaches the configured SSH host. When it is ready, \
              T3 Code shows the user a dialog to add it as a backend; tell the user to confirm it there. \
              `projects` (ids from list_projects) are then added to it as add_project does.",
             json!({
                 "name": { "type": "string", "description": "Unique machine name" },
                 "size": size("Defaults to small"),
-                "template": { "type": "boolean", "description": "Start from the user's base env template (their sign-ins and tools). Defaults to true when they have one" },
+                "template": { "type": "boolean", "description": "Use the selected account's default template. Defaults to true when one is selected." },
                 "projects": { "type": "array", "items": { "type": "string" }, "description": "Project ids from list_projects" },
             }),
             &["name"],
@@ -282,13 +312,13 @@ fn tool_list() -> Value {
             "sign_in_github",
             "Signs GitHub in on a machine with `gh auth login`, so clones and pushes there use the user's GitHub \
              account. Opens GitHub's device page in the user's browser on this computer and shows the code to \
-             type in t337's panel (list_machines' login.code has it too); the user must enter it and approve, so tell them to.",
+             type in the menu bar panel (list_machines' login.code has it too); the user must enter it and approve, so tell them to.",
             json!({ "machine": machine }),
             &["machine"],
         ),
         tool(
             "open_terminal",
-            "Opens a terminal window on this computer with a shell on the machine (SSH as root), for the user.",
+            "Opens an SSH or private browser terminal for the user on this computer.",
             json!({ "machine": machine }),
             &["machine"],
         ),
@@ -298,7 +328,7 @@ fn tool_list() -> Value {
              browser) reach it with their T3 account. Opens T3's sign-in page in the user's browser on \
              this computer; the user must approve it there, so tell them to. Restarts T3 on the \
              machine, so it refuses while an agent works there or waits on the user. A sleeping machine still wakes only \
-             through t337 on this computer (or for its own scheduled work).",
+             through the desktop app on this computer or for its own scheduled work.",
             json!({ "machine": machine }),
             &["machine"],
         ),
@@ -310,8 +340,8 @@ fn tool_list() -> Value {
         ),
         tool(
             "set_auto_sleep",
-            "Auto sleep on (default: the machine sleeps 3 minutes after its agents finish) or off (it \
-             stays up, and bills, until turned back on). Turning it off wakes a sleeping machine.",
+            "Enables the account's configured idle timer or keeps the machine awake. Disabling the timer \
+             wakes a sleeping machine and can incur charges. Requires autoSleep.",
             json!({ "machine": machine, "on": { "type": "boolean" } }),
             &["machine", "on"],
         ),
@@ -331,9 +361,8 @@ fn tool_list() -> Value {
         ),
         tool(
             "delete_machine",
-            "Permanently deletes a machine and everything on it, including work not pushed anywhere. Ask \
-             the user first. Refuses while an agent or build is working there; `discard: true` deletes \
-             anyway and loses that work.",
+            "Permanently deletes a cloud machine, including unpushed work. For Custom SSH this only detaches \
+             the server and hosting charges continue. Ask the user first. Refuses during work unless discard is true.",
             json!({ "machine": machine, "discard": { "type": "boolean", "description": "Delete even while work runs" } }),
             &["machine"],
         ),
@@ -349,7 +378,7 @@ impl Call {
                  T3 Code asks the user to add it as a backend."
             ),
             Self::SignInGithub { machine } => format!(
-                "GitHub's sign-in for {machine} is open in the browser; the user must enter the code t337 shows and \
+                "GitHub's sign-in for {machine} is open in the browser; the user must enter the code {NAME} shows and \
                  approve. list_machines shows github: true once done."
             ),
             Self::SignInAgent { machine, agent } => format!(
@@ -365,6 +394,35 @@ impl Call {
             ),
             _ => "Still running in the background; list_machines shows the machine's state.".into(),
         }
+    }
+}
+
+impl Tools for crate::fleet::Fleet {
+    async fn call(self: Arc<Self>, call: Call) -> Result<String> {
+        self.scoped(None, call).await
+    }
+
+    async fn scoped(self: Arc<Self>, account: Option<String>, call: Call) -> Result<String> {
+        let app = self.app(account.as_deref())?;
+        // The user may switch accounts while the tool is running.
+        let selected = app.profile.id();
+        let listing = matches!(call, Call::ListMachines {});
+        let result = app.call(call).await?;
+        if !listing {
+            return Ok(result);
+        }
+        let mut response: Value = serde_json::from_str(&result)?;
+        response["accounts"] = json!(
+            self.accounts()
+                .iter()
+                .map(|a| json!({
+                    "id":a.profile.id(),"provider":a.profile.provider,"machines":a.machines,"awake":a.awake,
+                    "billingWarnings":a.warnings,"ready":a.ready,
+                }))
+                .collect::<Vec<_>>()
+        );
+        response["account"] = json!(selected);
+        Ok(response.to_string())
     }
 }
 
@@ -392,12 +450,12 @@ impl Tools for App {
 async fn run(app: &Arc<App>, call: Call) -> Result<String> {
     Ok(match call {
         Call::ListMachines {} => {
-            let (base_env, template) = app.base_env().view();
-            json!({ "machines": app.views(), "costs": app.costs(), "untracked": app.untracked(), "template": template, "baseEnv": base_env })
+            let (base_env, template) = app.base_env().map(|e| e.view()).unwrap_or_default();
+            json!({ "provider": app.provider().info(), "catalog":app.templates.view(), "machines": app.views(), "costs": app.costs(), "untracked": app.untracked(), "template": template, "baseEnv": base_env })
                 .to_string()
         }
         Call::CreateMachine { name, size, template, projects } => {
-            let template = template.unwrap_or(app.template().is_some());
+            let template = template.unwrap_or(app.has_template());
             let m = app.create_machine(&name, size.as_deref().unwrap_or("small"), template, projects).await?;
             format!(
                 "Created {} ({}). T3 Code now asks the user to add it as a backend; tell them to confirm.",
@@ -449,7 +507,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             format!("GitHub is signed in on {}.", m.record().name)
         }
         Call::OpenTerminal { machine } => {
-            app.open_terminal(&machine)?;
+            app.open_terminal(&machine).await?;
             format!("Opened a terminal on {machine}.")
         }
         Call::TurnOnConnect { machine } => {
@@ -462,7 +520,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             let m = app.machine(&machine)?;
             m.keep_awake(if on { Some(0) } else { None }).await?;
             match on {
-                true => format!("{} sleeps 3 minutes after its agents finish again.", m.record().name),
+                true => format!("{} uses the {}-minute idle timer again.", m.record().name, app.settings().idle_minutes),
                 false => format!("{} stays up until auto sleep is turned back on.", m.record().name),
             }
         }
@@ -481,10 +539,15 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             let record = m.record();
             app.delete_machine(&m, discard).await?;
             let name = record.name;
-            if record.client_tokens.is_empty() {
-                format!("Deleted {name}.")
+            let outcome = if app.provider().id() == crate::cloud::ProviderId::Ssh {
+                format!("Detached {name}. The host is still running and may incur charges.")
             } else {
-                format!("Deleted {name}. T3 Code still lists it until the user removes it there, under Settings → Environments.")
+                format!("Removed {name}. The app will verify deletion with the provider.")
+            };
+            if record.client_tokens.is_empty() {
+                outcome
+            } else {
+                format!("{outcome} Remove its entry in T3 Code under Settings → Environments.")
             }
         }
     })
@@ -577,6 +640,69 @@ async fn login_path() -> Option<&'static OsString> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_fleet_tool_routes_to_its_account_and_rejects_a_disconnected_target() {
+        use crate::{
+            agent37::fake::FakeAgent37,
+            app::Workspace,
+            cloud::{Profile, ProviderId, ProviderRegistry},
+            fleet::Fleet,
+            keychain::KeyStore,
+            machine::tests::{desktop, temp_dir},
+        };
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Cleanup(temp_dir("mcp-accounts"));
+        let fleet = Arc::new(Fleet::default());
+        fleet.load(&dir.0).unwrap();
+        let legacy = Profile::legacy();
+        let host = Profile {
+            provider: ProviderId::Ssh,
+            account: "work".into(),
+            workspace: "test-host".into(),
+            endpoint: String::new(),
+        };
+        let mut profiles = fleet.profiles();
+        profiles.select(host.clone()).unwrap();
+        fleet.commit(&dir.0, profiles).unwrap();
+        let fake = FakeAgent37::start().await;
+        // No SSH command is possible during inventory of an unattached host.
+        let ssh = ProviderRegistry::connect(&host, "", &KeyStore::new(&dir.0)).unwrap();
+        for (profile, provider) in [(&legacy, fake.client().into()), (&host, ssh)] {
+            let data = profile.dir(&dir.0).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+            let workspace = Workspace { profile: profile.clone(), credential_id: "fixture".into(), ports: fleet.ports() };
+            let app = App::with_provider(
+                provider,
+                workspace,
+                desktop(&data, "1.0"),
+                data,
+                tokio::sync::mpsc::unbounded_channel().0,
+                "t337-test",
+                None,
+            )
+            .unwrap();
+            fleet.insert(profile, app);
+        }
+        let list = |account| fleet.clone().scoped(account, Call::ListMachines {});
+        let selected: Value = serde_json::from_str(&list(None).await.unwrap()).unwrap();
+        assert_eq!(selected["account"], "ssh/work");
+        assert_eq!(selected["provider"]["capabilities"]["autoSleep"], false);
+        assert_eq!(selected["accounts"].as_array().unwrap().len(), 2);
+        let other: Value = serde_json::from_str(&list(Some(legacy.id())).await.unwrap()).unwrap();
+        assert_eq!(other["account"], "agent37/default");
+        assert_eq!(other["provider"]["capabilities"]["wallet"], true);
+        assert_eq!(fleet.active(), Some(host.clone()));
+        fleet.stop(&legacy.id());
+        assert!(list(Some(legacy.id())).await.is_err());
+        assert!(list(None).await.is_ok());
+        fleet.stop(&host.id());
+    }
+
     /// Echoes the parsed call; fails `sleep_machine`, and checks sizes as the app does.
     struct Echo;
 
@@ -639,6 +765,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn every_tool_accepts_a_scope_and_invalid_accounts_never_fall_back_to_the_active_one() {
+        for t in tool_list().as_array().unwrap() {
+            assert_eq!(t["inputSchema"]["properties"]["account"]["type"], "string");
+        }
+        for account in [json!(123), json!(""), Value::Null] {
+            let r =
+                rpc("tools/call", json!({"name":"delete_machine", "arguments":{"machine":"dev", "account":account}})).await;
+            assert_eq!(r["error"]["code"], -32602);
+        }
+        let r = rpc("tools/call", json!({"name":"list_machines", "arguments":{"account":"boat/default"}})).await;
+        assert_eq!(r["result"], content("This server manages a single account.".into(), true));
+    }
+
     async fn serve_echo() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -664,6 +804,33 @@ mod tests {
         assert_eq!((status, body.as_str()), (StatusCode::ACCEPTED, ""));
         let ok = &[("host", "localhost:47730")];
         assert_eq!(post(ok, json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn http_rejects_malformed_and_oversized_mcp_messages_before_dispatch() {
+        let url = serve_echo().await;
+        let client = reqwest::Client::new();
+        let error = |code, message: &str| reply(Value::Null, Err((code, message.into())));
+        let bad = client.post(&url).body("{").send().await.unwrap();
+        assert_eq!(bad.json::<Value>().await.unwrap(), error(-32700, "parse error"));
+        for message in [
+            json!({"jsonrpc":"1.0", "id":1, "method":"ping"}),
+            json!({"jsonrpc":"2.0", "id":null, "method":"ping"}),
+            json!({"jsonrpc":"2.0", "id":{}, "method":"ping"}),
+            json!({"jsonrpc":"2.0", "id":1, "method":42}),
+            json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":[]}),
+        ] {
+            let response = client.post(&url).json(&message).send().await.unwrap();
+            assert_eq!(response.json::<Value>().await.unwrap(), error(-32600, "invalid request"), "{message}");
+        }
+        // A valid ping with whitespace padding, streamed without a Content-Length.
+        let ping = br#"{"jsonrpc":"2.0","id":"request","method":"ping"}"#;
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(vec![b' '; MAX_MESSAGE_BYTES - ping.len() + 1]),
+            Ok(ping.to_vec()),
+        ]);
+        let response = client.post(url).body(reqwest::Body::wrap_stream(chunks)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

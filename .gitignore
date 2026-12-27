@@ -39,3 +39,6 @@ credentials.json
 credentials.toml
 credentials.yml
 credentials.yaml
+
+# Standalone Modal SDK helper built before bundling
+/apps/desktop/src-tauri/helpers/modal-client*

@@ -58,6 +58,7 @@ pub fn hostname() -> String {
 #[derive(Clone, Debug)]
 pub struct Ssh {
     client: Client,
+    account: Option<String>,
     /// `<app data dir>/ssh`: the keypair.
     dir: PathBuf,
     /// Where `open_terminal` writes its scripts.
@@ -74,6 +75,7 @@ impl Ssh {
         let exe = std::env::current_exe().context("finding this app's executable")?;
         Ok(Self {
             client,
+            account: None,
             dir: app_data_dir.join("ssh"),
             data_dir: app_data_dir.to_owned(),
             tunnel_exe: exe,
@@ -82,6 +84,11 @@ impl Ssh {
     }
 
     /// Tunnels through `exe tunnel %h` instead, for a binary other than the app (tests, examples).
+    pub(crate) fn with_account(mut self, account: &str) -> Self {
+        self.account = (account != "default").then(|| account.to_owned());
+        self
+    }
+
     pub fn with_tunnel_exe(mut self, exe: PathBuf) -> Self {
         self.tunnel_exe = exe;
         self
@@ -106,7 +113,7 @@ impl Ssh {
         let _ = std::fs::remove_file(key);
         let _ = std::fs::remove_file(key.with_extension("pub"));
         let out = command("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", &format!("t337 {}", hostname()), "-f"])
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", &format!("{} {}", crate::branding::NAME, hostname()), "-f"])
             .arg(key)
             .stdin(std::process::Stdio::null())
             .output()
@@ -127,7 +134,7 @@ impl Ssh {
         if let Some(key) = self.client.ssh_key_by_fingerprint(&fp).await? {
             return Ok(key);
         }
-        match self.client.add_ssh_key(&public, &format!("{} (t337)", hostname())).await {
+        match self.client.add_ssh_key(&public, &format!("{} ({})", hostname(), crate::branding::NAME)).await {
             Ok(key) => Ok(key),
             Err(e) if agent37::is_code(&e, "ssh_key_exists") => self
                 .client
@@ -142,7 +149,8 @@ impl Ssh {
     /// character.
     fn proxy_command(&self) -> String {
         let exe = self.tunnel_exe.to_string_lossy().replace('%', "%%");
-        format!("{} tunnel %h", shell_quote(&exe))
+        let account = self.account.as_ref().map(|a| format!(" {}", shell_quote(a))).unwrap_or_default();
+        format!("{} tunnel %h{account}", shell_quote(&exe))
     }
 
     /// The options every connection takes, then the host.
@@ -231,13 +239,15 @@ impl Ssh {
         let mut cmd = self.command(id);
         cmd.args(["-N", "-o", "ExitOnForwardFailure=yes", "-L", &format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}")])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(false);
+            .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
-        let mut child = cmd.spawn().context("running ssh")?;
+        // A forward must be able to reap its child in Drop, even on a single-thread runtime.
+        let child = cmd.into_std().spawn().context("running ssh")?;
+        let mut forward = Forward { child, local_port };
         let said = Arc::new(Mutex::new(String::new()));
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(stderr) = forward.child.stderr.take() {
+            let mut stderr = tokio::process::ChildStderr::from_std(stderr).context("reading ssh diagnostics")?;
             let said = said.clone();
             tokio::spawn(async move {
                 let mut buf = String::new();
@@ -245,7 +255,6 @@ impl Ssh {
                 said.lock().unwrap().push_str(&buf);
             });
         }
-        let mut forward = Forward { child, local_port };
         forward.ready(remote_port, &said).await?;
         Ok(forward)
     }
@@ -352,7 +361,7 @@ fn open_script(_: &Path) -> Result<()> {
 
 /// A running `ssh -N -L`; dropping it closes the port.
 pub struct Forward {
-    child: tokio::process::Child,
+    child: std::process::Child,
     local_port: u16,
 }
 
@@ -375,6 +384,9 @@ impl Forward {
             }
             if let Ok(mut probe) = tokio::net::TcpStream::connect(("127.0.0.1", self.local_port)).await {
                 listening = true;
+                // This disposable probe sends no data. Reset it on close so a simultaneous
+                // close with ssh can't leave the forwarded port in TIME_WAIT.
+                probe.set_zero_linger()?;
                 let mut byte = [0u8; 1];
                 match tokio::time::timeout(Duration::from_millis(1500), probe.read(&mut byte)).await {
                     // Still open, or the far side spoke first: it got through.
@@ -393,18 +405,19 @@ impl Forward {
 
 impl Drop for Forward {
     fn drop(&mut self) {
-        let Some(pid) = self.child.id() else { return };
-        // SAFETY: a plain signal to ssh's own process group, made at spawn; its ProxyCommand ends
-        // with its stdin.
+        // ready() may already have reaped an early exit. Never signal a recycled PID.
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        // SAFETY: ssh leads its own group, created at spawn. Its PID remains reserved
+        // until wait(). Stop the forward and its ProxyCommand even if they ignore TERM.
         #[cfg(unix)]
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+        if unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
+            let _ = self.child.kill();
         }
         #[cfg(not(unix))]
-        {
-            let _ = pid;
-            let _ = self.child.start_kill();
-        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -502,9 +515,13 @@ pub fn tunnel_main(args: &[std::ffi::OsString]) -> i32 {
     let run = || -> Result<()> {
         let host = args.first().and_then(|h| h.to_str()).ok_or_else(|| anyhow!("usage: t337 tunnel <instance-id>.agent37.app"))?;
         let id = instance_id_from_host(host).ok_or_else(|| anyhow!("{host} is not an Agent37 instance host"))?;
-        let key = KeyStore::new(&keychain::app_data_dir()?)
+        let mut profile = crate::cloud::Profile::legacy();
+        if let Some(account) = args.get(1).and_then(|a| a.to_str()) {
+            profile.account = account.into();
+        }
+        let key = KeyStore::for_profile(&keychain::app_data_dir()?, &profile)?
             .key()?
-            .ok_or_else(|| anyhow!("no Agent37 key: set one up in t337 first"))?;
+            .ok_or_else(|| anyhow!("Set up an Agent37 key in {} first.", crate::branding::NAME))?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let done = runtime.block_on(tunnel(&tunnel_url(id), &key, tokio::io::stdin(), tokio::io::stdout()));
         // Stdin's reader thread may still be blocked on a read: don't wait for it.
@@ -514,7 +531,7 @@ pub fn tunnel_main(args: &[std::ffi::OsString]) -> i32 {
     match run() {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("t337 tunnel: {}", agent37::plain(&e));
+            eprintln!("{} tunnel: {}", crate::branding::NAME, agent37::plain(&e));
             1
         }
     }

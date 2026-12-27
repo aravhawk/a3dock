@@ -1,4 +1,4 @@
-# What runs on an Agent37 VM, and how the app talks to it
+# Guest protocol
 
 The contract between the laptop app (Rust) and the scripts in `src-tauri/src/machine/` that run on
 a machine's VM: `provision.sh`, `boot.sh`, `watchdog.mjs`, `tools.sh`. Verified live on
@@ -6,7 +6,18 @@ a machine's VM: `provision.sh`, `boot.sh`, `watchdog.mjs`, `tools.sh`. Verified 
 `tests/vm/` (timings in [Measured](#measured)); anything not verified is marked **UNVERIFIED**.
 Agent37 API facts are in the spike's `FINDINGS.md`.
 
-## On the VM
+## Portable guests
+
+The live measurements in this document apply to the original Agent37 guest only. Other adapters share the T3 and watchdog contracts. See [providers.md](providers.md) for transport details.
+
+1. The provider supplies a private exec plane. `portable.sh` installs guest dependencies and a checksum-verified Node 24 runtime if the existing runtime lacks SQLite or WebSocket support. `provision.sh` pins the T3 version to the desktop and generates independent guest credentials. `boot.sh start` is idempotent on memory resume and restarts the supervisor on disk restore.
+2. `gateway.mjs` listens on 3777, loopback only on a dedicated SSH machine. The gateway authenticates `x-t337-key`, accepts an internal port from the desktop and removes transport credentials before forwarding HTTP or a WebSocket upgrade. The desktop rejects client-supplied routing headers. A private loopback preview listener exchanges a one-use URL for a scoped browser cookie.
+3. Port 3773 is T3, 3774 the watchdog, 3776 the interactive login relay and 3778 a selector for the private ttyd Unix socket. `terminal.sh` checks the pinned ttyd binary and holds a terminal lock. A terminal launch that nobody connects to expires after two minutes. The setup gateway allows only the terminal. `template.sh seal` checks the lock and removes temporary gateway credentials before an image is saved.
+4. The authenticated watchdog accepts `POST /policy` with `sleepAfterSecs` (60–86400), `sleepOnLimit` and `budgetHold`. Status includes `idleTargetSecs` and `rateLimitedUntil`. The guest defers drain while agents are active. The desktop confirms suspend or stop using a control-plane read. Neither Modal nor a dedicated SSH host accepts sleep. Only Agent37 uses the keepalive and cron mechanisms below.
+5. `POST /developer` delivers a selected launch profile over the authenticated connection. The guest consumes the profile on stdin and restricts permissions on the resulting files. The operation never sends values back to the webview or puts them in a provider exec command.
+6. The authenticated `POST /handoff/<nonce>/<offset>/<length>` endpoint takes ordered binary chunks up to 1 MiB each and 32 MiB total. Only the next offset of the same transfer can be written. The private temporary Git bundle is verified and removed by the checkout command. An interrupted upload expires after ten minutes.
+
+## On the Agent37 VM
 
 Everything runs as `root`, `HOME=/root` (the billed disk). There is no systemd, no `~/.profile`
 until we write one, and exec runs `sh` (dash) with no TTY, stdin, cwd or env, killed at 900 s.

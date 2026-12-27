@@ -180,6 +180,8 @@ const FAKE_SSH: &str = r#"#!/bin/sh
 for a in "$@"; do case "$a" in 127.0.0.1:*:127.0.0.1:*) spec="$a" ;; esac; done
 port=$(echo "$spec" | cut -d: -f2)
 exec perl -MIO::Socket::INET -e '
+  $SIG{TERM} = "IGNORE";
+  alarm 30;
   my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[0], Listen => 5, ReuseAddr => 1) or die "bind: $!";
   my @held;
   while (my $c = $s->accept) { push @held, $c }
@@ -205,14 +207,25 @@ async fn a_forward_is_ready_once_it_reaches_the_far_side_and_frees_its_port_when
     let ssh = Ssh { ssh_bin: dir.join("ssh"), ..ssh_with_exe("/opt/t337") };
     let forward = ssh.forward("ab12cd34ef", 43327).await.unwrap();
     let port = forward.local_port();
+    let pid = forward.child.id() as libc::pid_t;
+    let bind = || std::net::TcpListener::bind(("127.0.0.1", port));
+    assert_eq!(bind().unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
     drop(forward);
-    let free = || std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+    // SAFETY: only query this forward's child, with no status pointer. Drop must
+    // have reaped it already, without needing another turn of the Tokio runtime.
+    let waited = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    let error = std::io::Error::last_os_error();
+    assert_eq!(waited, -1, "ssh child {pid} was not reaped");
+    assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    // Keep the first successful bind instead of releasing the port and testing it again.
+    let mut rebound = bind();
     for _ in 0..50 {
-        if free() {
+        if rebound.is_ok() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+        rebound = bind();
     }
-    assert!(free(), "port {port} still held");
+    assert!(rebound.is_ok(), "port {port} still held: {rebound:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

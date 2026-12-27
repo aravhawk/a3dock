@@ -132,8 +132,7 @@ async fn run_all() -> Result<()> {
     let data = std::env::temp_dir().join(format!("t337-baseenv-smoke-{}", random(6)));
     std::fs::create_dir_all(&data)?;
     let ssh = Ssh::new(a37.clone(), &data)?.with_tunnel_exe(std::env::current_exe()?);
-    let before = a37.billing().await?.balance_usd;
-    println!("balance before: ${before:.6}");
+    a37.billing().await?;
     let h = Arc::new(Harness {
         a37: a37.clone(),
         ssh,
@@ -158,9 +157,9 @@ async fn run_all() -> Result<()> {
     }
     let clean = cleanup(&h).await;
     let _ = std::fs::remove_dir_all(&data);
-    let after = a37.billing().await?.balance_usd;
-    println!("balance after:  ${after:.6} (spent ${:.6}; compute settles within 2 h)", before - after);
-    usage(&h).await?;
+    a37.billing().await?;
+    let today = chrono::Utc::now().date_naive();
+    a37.usage(today.pred_opt().unwrap_or(today), today).await?;
     result.and(clean)
 }
 
@@ -489,15 +488,5 @@ async fn cleanup(h: &Harness) -> Result<()> {
         instances.len(),
         templates.len()
     );
-    Ok(())
-}
-
-/// What Agent37 has billed this run's VMs so far.
-async fn usage(h: &Harness) -> Result<()> {
-    let today = chrono::Utc::now().date_naive();
-    let usage = h.a37.usage(today.pred_opt().unwrap_or(today), today).await?;
-    let ids = h.made.lock().unwrap().instances.clone();
-    let micros: i64 = ids.iter().filter_map(|id| usage.row(id)).map(|r| r.total_micros).sum();
-    println!("usage so far for this run's VMs: ${:.6}", micros as f64 / 1e6);
     Ok(())
 }

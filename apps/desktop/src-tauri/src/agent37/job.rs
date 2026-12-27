@@ -5,6 +5,7 @@
 
 use super::exec::{shell_quote, ExecResult};
 use super::Client;
+use crate::cloud::Provider;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use std::collections::VecDeque;
@@ -32,7 +33,7 @@ pub(crate) fn random_id() -> String {
 /// stops following, not the command; `kill` stops the command. Every method is
 /// cancellation-safe: a call dropped mid-poll loses nothing, the next call reads it again.
 pub struct Job {
-    client: Client,
+    client: Provider,
     instance: String,
     id: String,
     pid: u32,
@@ -56,9 +57,15 @@ pub struct Job {
 impl Client {
     /// Starts bash `script` as a job on the instance, in `$HOME`, with no stdin.
     pub async fn start_job(&self, instance: &str, script: &str) -> Result<Job> {
+        Provider::from(self.clone()).start_job(instance, script).await
+    }
+}
+
+impl Provider {
+    pub async fn start_job(&self, instance: &str, script: &str) -> Result<Job> {
         let id = random_id();
         let pid = self.exec_background(instance, &job_command(&id, script)).await.context("starting a job on the machine")?;
-        Ok(Job::resume(self, instance, &id, pid))
+        Ok(Job::follow(self.clone(), instance, &id, pid))
     }
 }
 
@@ -126,8 +133,12 @@ impl Job {
     /// Follows a job `start_job` started earlier, from the start of its output, e.g. after the
     /// app restarted with its id and pid saved.
     pub fn resume(client: &Client, instance: &str, id: &str, pid: u32) -> Self {
+        Self::follow(client.clone().into(), instance, id, pid)
+    }
+
+    fn follow(client: Provider, instance: &str, id: &str, pid: u32) -> Self {
         Self {
-            client: client.clone(),
+            client,
             instance: instance.to_owned(),
             id: id.to_owned(),
             pid,

@@ -1,25 +1,30 @@
 # t337
 
-t337 creates cloud machines on your [Agent37](https://www.agent37.com) account and adds them to [T3 Code](https://t3.codes). They sleep when idle, so you pay for compute only while your agents run. A sleeping machine bills its disk alone.
+t337 adds remote machines to [T3 Code](https://t3.codes) from the macOS menu bar. Choose Agent37, Boat, InstaBox, Daytona, E2B, Fly.io Sprites, Blaxel, Modal or Vercel Sandbox, or attach a dedicated Linux host over SSH. The [provider guide](apps/desktop/docs/providers.md) covers accounts, VM requirements, idle charges and session limits.
 
-Chat in T3 Code as usual. A message to a sleeping machine wakes it in about a second, with everything it was running still there. Work keeps going with your laptop closed.
+Chat in T3 Code as usual. On providers that support sleep, a message wakes the machine. Some keep the running processes, others restart from disk. Check the picker before choosing a provider. Keep the app running for desktop-controlled sleep, wake, previews and spend checks.
 
 t337 is a fork of [t3boat](https://github.com/paukraft/t3boat) by Pau Kraft, moved from Boat to Agent37.
+Boat is available again through its v1 API.
 
 ## What you get
 
-- Create, resize and delete machines from the menu bar: small (2 vCPU / 4 GB) or large (4 vCPU / 8 GB) VMs
-- A base env: sign in to GitHub, Claude Code and Codex once, add your SSH key and tools, and every new machine starts that way
-- Add projects the way T3 Code's "Add to another machine" does, `.env` files included
-- Disks that start at 10 GB and grow on their own while idle, up to 30 GB
-- A terminal on any machine, one click away
+- Connect multiple accounts, with credentials stored separately in macOS Keychain
+- Sign in once on an Agent37 base env or in a provider's setup terminal. Install your own tools and save a template in a trusted workspace
+- Provision selected API keys, Git identity, SSH public access and per-machine signing keys when machines launch
+- Hand off a local project, its committed branch and matching `.env` files
+- Open a terminal or preview a dev server through a local URL
+- Adjust idle sleep, sleep during rate limits, and see warnings if a provider fails to confirm a pause
 - T3 Connect, to reach a machine from your phone or browser
-- Cost per machine, today and this month, and your wallet balance
+- Daily and monthly costs where available, optional estimates and spending limits
+- Agent37 VM resizing, automatic disk growth and wallet balance
 - An MCP server, so agents on your computer can manage machines
 
 ## What it costs
 
-You pay Agent37 directly, from a prepaid wallet. There is no plan or minimum.
+You pay the provider directly. Sleep can still incur disk, snapshot and plan charges. Limits in t337 are best effort. Check the [cost and capability table](apps/desktop/docs/providers.md#provider-matrix) before starting a machine.
+
+For example, [Agent37](https://www.agent37.com) uses a prepaid wallet.
 
 | | While awake | While asleep |
 |---|---|---|
@@ -28,13 +33,13 @@ You pay Agent37 directly, from a prepaid wallet. There is no plan or minimum.
 | Disk | $0.08 per GB a month | $0.08 per GB a month |
 | Base env template | $0.08 per GB a month of what it holds | |
 
-Machines sleep 3 minutes after their agents finish. One small machine awake 3 hours a day with a 10 GB disk comes to about $2.15 a month.
+The default idle timer is 3 minutes. One small Agent37 machine awake 3 hours a day with a 10 GB disk comes to about $2.15 a month.
 
 ## What you need
 
 - A Mac with Apple Silicon (Linux works for development)
 - [T3 Code](https://t3.codes) desktop app
-- An [Agent37](https://www.agent37.com) account and an API key from its dashboard
+- A supported provider account or a dedicated Linux SSH host with a trusted host key and root or passwordless sudo
 
 ## Install
 
@@ -83,10 +88,12 @@ Report each result and the path to the built app or installer.
 
 ## Usage
 
-1. Click t337 in the menu bar and paste your Agent37 API key. It's kept in the macOS Keychain.
-2. Set up your base env: sign in to GitHub, Claude Code and Codex on it, then save it as your template.
-3. Create a machine and accept the new backend in T3 Code.
-4. Work in T3 Code as usual. Push or open a PR from the machine.
+1. Click t337 in the menu bar. Choose a provider and connect your account. Returning Agent37 users keep their existing machines and base env.
+2. Open **Templates** or **Base env** to customize an image. Install tools, sign in, close the terminal and save. You can also start with the provider default.
+3. Choose **New machine**, select your projects and accept the new backend in T3 Code. Review the selected files and destination before handing off a project.
+4. In **Settings**, add more accounts, provision developer settings and set sleep and spending limits. Switching accounts keeps the other machines connected.
+
+<img src="apps/desktop/docs/screenshots/picker-dark.png" alt="Provider picker showing memory, disk and session limits" width="304"> <img src="apps/desktop/docs/screenshots/list-light.png" alt="Machines with an unconfirmed sleep warning and estimated costs" width="304">
 
 To let Claude Code or Codex on your computer manage machines, click "Add" next to them in t337's settings.
 
@@ -97,7 +104,7 @@ bun run dev           # menu bar app (Tauri)
 bun --filter @t337/desktop dev   # the panel alone in a browser, on mock data
 ```
 
-Architecture: [apps/desktop/docs/architecture.md](apps/desktop/docs/architecture.md).
+See the [architecture](apps/desktop/docs/architecture.md), [provider guide](apps/desktop/docs/providers.md) and [local checks](CONTRIBUTING.md).
 
 ## License
 

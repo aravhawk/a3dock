@@ -47,8 +47,8 @@ async fn run_all() -> Result<()> {
     let a37 = Client::new(&key)?;
     let data = std::env::temp_dir().join(format!("t337-a37-smoke-{}", random(6)));
     std::fs::create_dir_all(&data)?;
-    let before = a37.billing().await?.balance_usd;
-    println!("balance before: ${before:.6}");
+    // Exercise the billing API without printing the account's finances.
+    a37.billing().await?;
     let mut made = Made::default();
     let result = run(&a37, &data, &mut made).await;
     if let Err(e) = &result {
@@ -56,8 +56,7 @@ async fn run_all() -> Result<()> {
     }
     cleanup(&a37, &made).await;
     let _ = std::fs::remove_dir_all(&data);
-    let after = a37.billing().await?.balance_usd;
-    println!("balance after:  ${after:.6} (spent ${:.6}; compute settles within 2 h)", before - after);
+    a37.billing().await?;
     result
 }
 

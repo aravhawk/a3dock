@@ -59,11 +59,23 @@ pub struct LinkToken {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub start_at_login: bool,
+    pub idle_minutes: u32,
+    pub sleep_on_limit: bool,
+    pub monthly_limit: Option<f64>,
+    pub machine_limits: HashMap<String, f64>,
+    pub hourly_rate: Option<f64>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { start_at_login: true }
+        Self {
+            start_at_login: true,
+            idle_minutes: 3,
+            sleep_on_limit: true,
+            monthly_limit: None,
+            machine_limits: HashMap::new(),
+            hourly_rate: None,
+        }
     }
 }
 

@@ -89,8 +89,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            app: "t337".into(),
-            prefix: "t337-".into(),
+            app: crate::branding::APP_TAG.into(),
+            prefix: format!("{}-", crate::branding::APP_TAG),
             home: "/root".into(),
             system_root: String::new(),
             tools: include_str!("../machine/tools.sh").into(),
@@ -161,7 +161,7 @@ impl Op {
             Op::Save => "your template is being saved; wait for it to finish",
             Op::Discard => "your base env is being deleted",
             Op::DeleteTemplate => "your template is being deleted",
-            Op::Resume => "t337 is still checking on your base env; try again in a moment",
+            Op::Resume => "Your base env is still being checked. Try again in a moment.",
         }
     }
 }
@@ -389,7 +389,7 @@ impl BaseEnv {
             self.inner.persist.save(&s.saved)
         };
         self.changed();
-        saved.context("saving t337's base env state")
+        saved.context("saving the base env state")
     }
 
     /// `update` where carrying on matters more than a failed write.
@@ -502,7 +502,7 @@ impl BaseEnv {
             }
             Ok(())
         });
-        written.context("putting t337's tools on the base env")
+        written.context("installing tools on the base env")
     }
 
     /// Puts `tools.sh` back if it is gone (a failed save removes it).
@@ -718,7 +718,8 @@ impl BaseEnv {
         if !self.check_status(id).await?.github() {
             bail!("Sign in to GitHub first");
         }
-        let added = self.inner.client.exec_ok(id, &self.tools("ssh-key 't337 base env'")).await;
+        let title = shell_quote(&format!("{} base env", crate::branding::NAME));
+        let added = self.inner.client.exec_ok(id, &self.tools(&format!("ssh-key {title}"))).await;
         added.context("adding an SSH key to GitHub").map(drop)
     }
 

@@ -46,7 +46,7 @@ async fn run() -> anyhow::Result<()> {
             }
         }
     });
-    let env = app.base_env().clone();
+    let env = app.base_env().expect("Agent37 base env").clone();
     tokio::spawn(async move {
         if let Err(e) = env.resume_on_launch().await {
             println!("ERROR resuming the base env: {e:#}");
@@ -86,7 +86,7 @@ async fn command(app: &Arc<App>, words: &[String]) -> anyhow::Result<()> {
         Some("resize") => app.machine(&arg(1))?.resize(&arg(2)).await?,
         Some("github") => app.machine(&arg(1))?.sign_in_github().await?,
         Some("connect") => app.machine(&arg(1))?.turn_on_connect().await?,
-        Some("terminal") => app.open_terminal(&arg(1))?,
+        Some("terminal") => app.open_terminal(&arg(1)).await?,
         Some("keep") => app.machine(&arg(1))?.keep_awake(words.get(2).map(|m| m.parse()).transpose()?).await?,
         Some("delete") => app.delete_machine(&*app.machine(&arg(1))?, arg(2) == "discard").await?,
         Some("costs") => {

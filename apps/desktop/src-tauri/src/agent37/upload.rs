@@ -6,6 +6,7 @@
 
 use super::exec::shell_quote;
 use super::Client;
+use crate::cloud::Provider;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use futures_util::future::join_all;
@@ -25,6 +26,17 @@ impl Client {
     }
 
     pub(crate) async fn upload_in_chunks(&self, id: &str, bytes: &[u8], path: &str, mode: u32, chunk: usize) -> Result<()> {
+        Provider::from(self.clone()).upload_in_chunks(id, bytes, path, mode, chunk).await
+    }
+}
+
+impl Provider {
+    pub async fn upload(&self, id: &str, bytes: &[u8], path: &str, mode: u32) -> Result<()> {
+        let chunk = if self.agent37().is_some() { CHUNK } else { 24 * 1024 };
+        self.upload_in_chunks(id, bytes, path, mode, chunk).await
+    }
+
+    async fn upload_in_chunks(&self, id: &str, bytes: &[u8], path: &str, mode: u32, chunk: usize) -> Result<()> {
         if !path.starts_with('/') || path.ends_with('/') {
             bail!("upload needs an absolute file path, not {path}");
         }

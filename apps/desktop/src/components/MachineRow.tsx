@@ -1,3 +1,5 @@
+import type { Provider } from "../cloud";
+import { money } from "../machine";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MachineView, Size } from "../types";
 import {
@@ -17,6 +19,7 @@ import { DeleteErrorNote, DeviceCode, Spinner, StatusDot, useArmed, useDetail } 
 import { Icon } from "./Icons";
 
 interface Props {
+  provider: Provider;
   machine: MachineView;
   sizes: Size[];
   /** label of the command currently running for this machine */
@@ -33,6 +36,7 @@ interface Props {
 
 export function MachineRow({
   machine: m,
+  provider,
   sizes,
   pending,
   deleteError,
@@ -76,7 +80,10 @@ export function MachineRow({
             ) : (
               <span className="row-name">{m.name}</span>
             )}
-            <span className="badge">{m.size}</span>
+            <span className="badge provider-badge">{m.provider === "ssh" ? "SSH" : provider.name}</span>
+            {m.monthCost != null && <span className="row-cost" title="This month">
+              {provider.capabilities.estimatedCost || !provider.capabilities.billingAndCost ? "≈" : ""}{money(m.monthCost)}
+            </span>}
           </div>
           <div className="row-detail" title={detail}>
             {detail}
@@ -98,6 +105,7 @@ export function MachineRow({
           {m.id && !pending ? <RowMenu machine={m} actions={extra} onAction={menuAction} /> : null}
         </div>
       </div>
+      {(m.sleepWarning || m.budgetWarning) && <p className="note is-block is-danger" role="alert">{m.sleepWarning || m.budgetWarning}</p>}
       {deleteError ? (
         <DeleteErrorNote
           error={deleteError}
@@ -262,7 +270,7 @@ function RowMenu({ machine, actions, onAction }: { machine: MachineView; actions
             className={`menu-item danger${confirm ? " is-armed" : ""}`}
             onClick={() => (confirm ? choose(ACTIONS.del) : setConfirm(true))}
           >
-            {confirm ? "Click again to delete forever" : "Delete machine…"}
+            {machine.provider === "ssh" ? (confirm ? "Confirm detach" : "Detach host…") : confirm ? "Click again to delete forever" : "Delete machine…"}
           </button>
         </div>
       ) : null}

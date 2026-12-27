@@ -1,6 +1,11 @@
 pub mod agent37;
 pub mod app;
 pub mod baseenv;
+pub mod branding;
+pub mod budget;
+pub mod cloud;
+pub mod developer;
+pub mod fleet;
 pub mod keychain;
 pub mod machine;
 pub mod mcp;
@@ -10,6 +15,7 @@ pub mod proxy;
 pub mod ssh;
 pub mod store;
 pub mod t3desktop;
+pub mod templates;
 mod tray;
 
 pub use tray::run;

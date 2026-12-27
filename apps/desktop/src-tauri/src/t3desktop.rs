@@ -190,7 +190,9 @@ impl T3Desktop {
         self.authorized(|origin, token| {
             let payload = payload.clone();
             async move {
-                let local = upstream::Endpoint { url: origin, token, edge_key: None };
+                let mut edge = crate::cloud::Edge::new(&origin);
+                edge.portable = false;
+                let local = upstream::Endpoint { edge, token };
                 upstream::call(&local, tag, payload).await.map_err(|e| {
                     let rejected = e.chain().any(|c| {
                         matches!(c.downcast_ref(), Some(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 401)
@@ -220,13 +222,13 @@ impl T3Desktop {
             return Ok(token.to_owned());
         }
         let mut cmd = command(&self.cli);
-        cmd.args(["auth", "session", "issue", "--token-only", "--ttl", "3650d", "--label", "t337"]);
+        cmd.args(["auth", "session", "issue", "--token-only", "--ttl", "3650d", "--label", crate::branding::NAME]);
         for scope in LOCAL_SCOPES {
             cmd.args(["--scope", scope]);
         }
         let out = cmd.output().await.context("running t3 auth session issue")?;
         if !out.status.success() {
-            bail!("T3 Code refused t337 a session: {}", String::from_utf8_lossy(&out.stderr).trim());
+            bail!("T3 Code refused {} a session: {}", crate::branding::NAME, String::from_utf8_lossy(&out.stderr).trim());
         }
         let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if let Some(path) = &self.token_file {
@@ -248,7 +250,7 @@ struct Unauthorized;
 
 impl std::fmt::Display for Unauthorized {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("T3 Code did not accept t337's session")
+        write!(f, "T3 Code did not accept {}'s session", crate::branding::NAME)
     }
 }
 

@@ -1,5 +1,7 @@
+import { capabilities, costSource, currentProvider } from "../cloud";
+import { PortPreviews } from "./PortPreviews";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useMachineDetails, useLatestThread } from "../api";
+import { call, errorText, useMachineDetails, useLatestThread } from "../api";
 import type { MachineDetails as Details, LocalProject, MachineLogin, MachineView, UiState } from "../types";
 import {
   ACTIONS,
@@ -80,7 +82,9 @@ export function MachineDetails({
       <SubHeader title={m.name} onBack={onBack} />
       <div className="view-body">
         <Glance m={m} state={state} d={d} />
-        {gone ? null : <Power m={m} busy={busy} onAction={onAction} />}
+        {(m.sleepWarning || m.budgetWarning) && <p role="alert" className="note is-danger">{m.sleepWarning || m.budgetWarning}</p>}
+        {!gone && capabilities(m).autoSleep && <Power wake={currentProvider(state).wake} idle={state.settings.idleMinutes} m={m} busy={busy} onAction={onAction} />}
+        {!gone && capabilities(m).previews && <div className="card group"><PortPreviews machine={m} /></div>}
         {gone ? null : (
           <>
             <SignIns m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
@@ -103,7 +107,7 @@ export function MachineDetails({
             <>
               {m.t3Version ? <span>T3 {m.t3Version}</span> : null}
               <span>Created {shortDate(d.createdAt * 1000)}</span>
-              {m.fromTemplate ? <span>From base env</span> : null}
+              {m.fromTemplate ? <span>{capabilities(m).baseEnv ? "From base env" : "From template"}</span> : null}
               <span className="selectable details-id">{m.id}</span>
             </>
           ) : (
@@ -145,7 +149,7 @@ function Glance({ m, state, d }: { m: MachineView; state: UiState; d: Details | 
   const detail = useDetail(m);
   const rest = detail.split(" · ");
   if (rest[0] === STATE_LABELS[m.state]) rest.shift();
-  const size = sizeOf(state.sizes, m.size);
+  const size = capabilities(m).resize && sizeOf(state.sizes, m.size);
   return (
     <section className="card glance" aria-label={`${m.name}: ${detail}`}>
       <div className="glance-state">
@@ -153,20 +157,58 @@ function Glance({ m, state, d }: { m: MachineView; state: UiState; d: Details | 
         <span className="glance-detail">{rest.join(" · ")}</span>
       </div>
       <p className="glance-spec">
-        <span className="badge">{m.size}</span>
+        <span className="badge provider-badge">{currentProvider(state).name}</span>
+        {!size && <span>{currentProvider(state).session}</span>}
         {size ? (
           <span>
             {size.spec} · {hourly(size.hourly)} awake
           </span>
         ) : null}
       </p>
-      <div className="stats">
-        <Stat label="Today" value={d && money(d.costToday)} />
-        <Stat label="This month" value={d && money(d.costMonth)} />
-        <Stat label="Awake today" value={d && duration(d.awakeSecsToday)} />
-      </div>
-      {m.state === "missing" ? null : <DiskMeter m={m} perGb={state.diskMonthlyPerGb} />}
+      {costSource(state) && <div className="stats">
+        <Stat label={costSource(state) === "estimated" ? "Est. today" : "Today"} value={m.monthCost == null ? "—" : d && money(d.costToday)} />
+        <Stat label={costSource(state) === "estimated" ? "Est. month" : "This month"} value={m.monthCost == null ? "—" : d && money(d.costMonth)} />
+        {!(["sprites", "instabox"].includes(m.provider)) && <Stat label="Awake today" value={m.monthCost == null ? "—" : d && duration(d.awakeSecsToday)} />}
+      </div>}
+      {m.state !== "missing" && capabilities(m).diskResize && !capabilities(m).onlineDiskGrowth ? <DiskMeter m={m} perGb={state.diskMonthlyPerGb} /> :
+        <p className="hint glance-charge">{currentProvider(state).idleCost}</p>}
+      {m.dataDiskGib && capabilities(m).onlineDiskGrowth && m.state !== "missing" ?
+        <DataDisk key={m.id} m={m} current={m.dataDiskGib} /> : null}
     </section>
+  );
+}
+
+function DataDisk({ m, current }: { m: MachineView; current: number }) {
+  const [size, setSize] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const enabled = (m.state === "idle" || m.state === "working") && !m.budgetWarning && !m.sleepWarning;
+  const valid = Number.isInteger(Number(size)) && Number(size) > current && Number(size) <= 1024;
+
+  return (
+    <details className="glance-charge data-disk">
+      <summary>Data disk · {current} GiB</summary>
+      <p className="hint">Paid plans can grow /data online. Additional storage may cost extra, including during sleep. You can’t shrink it here.</p>
+      {current < 1024 && (enabled ? <form className="foot-row" onSubmit={async (event) => {
+        event.preventDefault();
+        if (!valid || busy) return;
+        setBusy(true);
+        setError("");
+        try {
+          await call("grow_disk", { id: m.id, gib: Number(size) });
+          setSize("");
+        } catch (e) {
+          setError(errorText(e));
+        } finally {
+          setBusy(false);
+        }
+      }}>
+        <input type="number" min={current + 1} max={1024} required step={1} className="input" aria-label="New size in GiB"
+          placeholder="New size (GiB)" value={size} disabled={busy} onChange={(e) => setSize(e.target.value)} />
+        <button className="btn btn-outline" disabled={busy || !valid}>{busy ? "Growing…" : "Grow disk"}</button>
+      </form> : <p className="hint">A running machine with no billing warnings is required.</p>)}
+      {error && <p role="alert" className="hint is-error">{error}</p>}
+    </details>
   );
 }
 
@@ -180,7 +222,7 @@ function Stat({ label, value }: { label: string; value: string | null }) {
 }
 
 const DISK_WARNINGS = {
-  nearlyFull: "Almost full. t337 grows it once nobody is using it.",
+  nearlyFull: "Almost full. The disk will grow when the machine is idle.",
   atMax: "At the 30 GB maximum. Free up space.",
   growing: "Growing disk, restarting…",
 } as const;
@@ -242,7 +284,7 @@ function Section({ title, count, children }: { title: string; count?: number; ch
   );
 }
 
-function Power({ m, busy, onAction }: { m: MachineView; busy: boolean; onAction: (a: Action) => void }) {
+function Power({ m, idle, wake, busy, onAction }: { m: MachineView; idle: number; wake: string; busy: boolean; onAction: (a: Action) => void }) {
   const power = powerAction(m);
   // optimistic, so the switch moves on click; the next state is the source of truth
   const [want, setWant] = useState<boolean | null>(null);
@@ -257,7 +299,7 @@ function Power({ m, busy, onAction }: { m: MachineView; busy: boolean; onAction:
         <span className="line-text">
           <span className="line-title">Auto sleep</span>
           <span className="hint">
-            {on ? "Sleeps 3 min after agents finish. Asleep bills only the disk." : "Stays up and bills until you turn this on."}
+            {on ? "Sleeps after " + idle + " min idle. " + wake + "." : "Stays up and bills until you turn this on."}
           </span>
         </span>
         <input
@@ -509,7 +551,7 @@ function MachineMore({
 }) {
   const ref = useRef<HTMLDetailsElement>(null);
   const [deleteArmed, armDelete] = useArmed();
-  const size = sizeOf(state.sizes, m.size);
+  const size = capabilities(m).resize && sizeOf(state.sizes, m.size);
 
   // a refused delete (from here or the list) must be visible
   useEffect(() => {
@@ -523,11 +565,11 @@ function MachineMore({
       onToggle={(e) => e.currentTarget.open && e.currentTarget.scrollIntoView({ block: "nearest" })}
     >
       <summary className="line">
-        <span className="line-main line-title">Size and delete</span>
-        <span className="muted">{size ? `${m.size} · ${hourly(size.hourly)}` : m.size}</span>
+        <span className="line-main line-title">{size ? "Size and delete" : m.provider === "ssh" ? "Detach host" : "Delete machine"}</span>
+        {size && <span className="muted">{m.size} · {hourly(size.hourly)}</span>}
         <Icon name="chevron" size={14} />
       </summary>
-      <div className="line is-stacked">
+      {size && <div className="line is-stacked">
         <div className="segmented is-tall" role="radiogroup" aria-label="Size">
           {state.sizes.map((s) => (
             <button
@@ -545,14 +587,15 @@ function MachineMore({
           ))}
         </div>
         <span className="hint">{resizeHint(m)}</span>
-      </div>
+      </div>}
+      {m.provider === "ssh" && <p className="line hint">Leaves the server, files, installed tools and hosting charges in place.</p>}
       <div className="line is-stacked">
         <button
           className={`btn btn-sm self-start ${deleteArmed ? "btn-danger" : "btn-danger-outline"}`}
           disabled={busy}
           onClick={() => armDelete(() => onAction(ACTIONS.del))}
         >
-          {deleteArmed ? "Click again to delete forever" : "Delete machine…"}
+          {m.provider === "ssh" ? (deleteArmed ? "Confirm detach" : "Detach host…") : deleteArmed ? "Click again to delete forever" : "Delete machine…"}
         </button>
         {deleteError ? (
           <DeleteErrorNote

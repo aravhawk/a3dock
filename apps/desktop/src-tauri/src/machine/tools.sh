@@ -16,7 +16,9 @@ set -euo pipefail
 
 export HOME=/root
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+[ ! -x /root/.t337/node/bin/node ] || export PATH="/root/.t337/node/bin:$PATH"
 DIR=/root/.t337
+if [ "${1:-}" != install ] && [ -r "$DIR/developer.env" ]; then . "$DIR/developer.env"; fi
 JOBS="$DIR/jobs"
 # Where a login's localhost callback is reachable from Agent37's edge while it runs.
 RELAY_PORT=3776
@@ -30,12 +32,17 @@ json() { node -e 'process.stdout.write(JSON.stringify(JSON.parse(process.argv[1]
 # exec's `sh` included, and persists across boots and snapshots (the VM's overlay root).
 install_gh() {
   command -v gh >/dev/null && return
-  local tag d
+  local tag d arch
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) die "GitHub CLI needs x86-64 or ARM64" ;;
+  esac
   tag="$(curl -fsSI https://github.com/cli/cli/releases/latest | tr -d '\r' | sed -n 's|^location: .*/tag/v\([0-9.]*\)$|\1|ip')"
   [ -n "$tag" ] || die "could not find the latest GitHub CLI release"
   d="$(mktemp -d)"
-  curl -fsSL "https://github.com/cli/cli/releases/download/v$tag/gh_${tag}_linux_amd64.tar.gz" | tar -xz -C "$d"
-  install -m 755 "$d/gh_${tag}_linux_amd64/bin/gh" /usr/local/bin/gh
+  curl -fsSL "https://github.com/cli/cli/releases/download/v$tag/gh_${tag}_linux_$arch.tar.gz" | tar -xz -C "$d"
+  install -m 755 "$d/gh_${tag}_linux_$arch/bin/gh" /usr/local/bin/gh
   rm -rf "$d"
 }
 
@@ -57,6 +64,10 @@ install_codex() {
 # dropped after, so a snapshot of the base env doesn't carry 50 MB of them.
 install_ssh_keygen() {
   command -v ssh-keygen >/dev/null && return
+  if command -v dnf >/dev/null; then
+    dnf install -y -q openssh-clients >"$DIR/install-ssh.log" 2>&1 || die "openssh-clients install failed"
+    return
+  fi
   apt-get update -qq >"$DIR/install-ssh.log" 2>&1 &&
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-client >>"$DIR/install-ssh.log" 2>&1 ||
     { tail -n 20 "$DIR/install-ssh.log" >&2; die "openssh-client install failed"; }
@@ -68,7 +79,7 @@ version_of() {
     gh) gh --version 2>/dev/null | sed -n '1s/^gh version \([^ ]*\).*/\1/p' ;;
     claude) claude --version 2>/dev/null | sed -n '1s/^\([^ ]*\).*/\1/p' ;;
     codex) codex --version 2>/dev/null | sed -n '1s/^codex-cli \(.*\)$/\1/p' ;;
-    ssh-keygen) dpkg-query -W -f '${Version}' openssh-client 2>/dev/null ;;
+    ssh-keygen) dpkg-query -W -f '${Version}' openssh-client 2>/dev/null || rpm -q openssh-clients 2>/dev/null || printf 'installed' ;;
   esac
 }
 
@@ -288,7 +299,7 @@ relay_to() {
       c.pipe(u).pipe(c);
       c.on("error", () => u.destroy());
       u.on("error", () => c.destroy());
-    }).listen(Number(process.argv[2]), "0.0.0.0");' "$1" "$RELAY_PORT"
+    }).listen(Number(process.argv[2]), require("fs").existsSync("/root/.t337/provider") ? "127.0.0.1" : "0.0.0.0");' "$1" "$RELAY_PORT"
 }
 
 # Waits for the login's `script`; on failure prints the end of its output as the reason.

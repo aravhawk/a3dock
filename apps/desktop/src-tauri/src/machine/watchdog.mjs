@@ -19,8 +19,10 @@
 // it asks Agent37 for a one-shot cron shortly before, which wakes the VM (only VMs made from a
 // workspace template accept crons; the status says so, and the laptop then wakes it itself).
 
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { readdirSync, readFileSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { availableParallelism, homedir } from "node:os";
@@ -41,7 +43,7 @@ const TEST_DUE_PATH = join(DIR, "test-next-due-at");
 const DB_PATH = join(HOME, ".t3", "userdata", "statev2.sqlite");
 const T3_ORIGIN = "http://127.0.0.1:3773";
 // Overridable for running it off a VM (tests) only.
-const PORT = Number(process.env.T337_WATCHDOG_PORT) || 3774;
+const PORT = Number(process.env.T337_WATCHDOG_PORT || 3774);
 // Reachable without credentials through the VM's public port: it must serve nothing but GET /keepalive.
 const KEEPALIVE_PORT = Number(process.env.T337_KEEPALIVE_PORT) || 3775;
 const TICK_MS = 5_000;
@@ -171,6 +173,7 @@ const DUE_SOON_MS = 5 * 60_000;
 const OVERDUE_MS = 2 * 60_000;
 /** When T3 next starts work on its own, ms since epoch; null for never. A cron or t337 wakes the machine for it. */
 let nextDueAt = null;
+let rateLimitedUntil = null;
 const dueSoon = () => nextDueAt !== null && nextDueAt - Date.now() < DUE_SOON_MS;
 
 // Events only a person causes, from any client: T3 Code through t337, but also a phone or
@@ -212,12 +215,14 @@ function readT3State() {
     };
     const recovering = `FROM orchestration_v2_projection_threads
       WHERE deleted_at IS NULL AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1`;
+    const resets = times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`).filter((t) => Number.isFinite(t) && t > Date.now());
+    rateLimitedUntil = resets.length ? Math.min(...resets) : null;
     const due = [
       // Parsed here, not compared as text: T3 notes expanded years sort first.
       ...times(`SELECT next_run_at AS t FROM scheduled_tasks
         WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'`),
       ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending'`),
-      ...times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`),
+      ...resets,
       ...times(`SELECT json_extract(payload_json, '$.snoozedUntil') AS t ${recovering}`),
       Number(readFileSafe(TEST_DUE_PATH).trim() || NaN),
     ].filter((t) => Number.isFinite(t) && Date.now() - t < OVERDUE_MS);
@@ -495,7 +500,7 @@ let pinging = false;
 
 /** One request to the VM's own public URL: edge traffic, which Agent37 counts as use. */
 async function ping() {
-  if (pinging) return;
+  if (config.portable || pinging) return;
   pinging = true;
   keepalive.lastPingAt = Date.now();
   try {
@@ -517,6 +522,7 @@ async function ping() {
 }
 
 function pingIfDue() {
+  if (config.portable) return;
   if (phase !== "drained" && Date.now() - (keepalive.lastPingAt ?? 0) >= PING_EVERY_MS) ping();
 }
 
@@ -565,7 +571,7 @@ function cronSchedule(ms) {
 
 /** The minute the cron should fire, or null for none: going to sleep with work due later. */
 function wantedCron() {
-  if (phase === "active" || nextDueAt === null) return null;
+  if (config.budgetHold || phase === "active" || nextDueAt === null) return null;
   const at = Math.floor((nextDueAt - CRON_LEAD_MS) / 60_000) * 60_000;
   // Due sooner, it holds the machine up instead (dueSoon).
   return at > Date.now() + 60_000 ? at : null;
@@ -573,6 +579,7 @@ function wantedCron() {
 
 /** Makes the cron match wantedCron(): one at a time. */
 function syncCron() {
+  if (config.portable) return;
   cronSync ??= reconcileCron()
     .catch((e) => {
       wakeCron.state = "failed";
@@ -632,6 +639,12 @@ async function deleteLeftoverCrons() {
 
 // --- loop and API -------------------------------------------------------------------------
 
+// A distant rate limit can be hours away. Preserve the busy and hold checks below.
+function idleTarget(now) {
+  return config.sleepOnLimit !== false && rateLimitedUntil > now + CRON_LEAD_MS
+    ? Math.min(30, config.sleepAfterSecs) : config.sleepAfterSecs;
+}
+
 async function tick() {
   const now = Date.now();
   // A drain begun during this tick's checks (by "Sleep now") waits for the next tick's.
@@ -642,9 +655,9 @@ async function tick() {
   pingIfDue();
   sampleCpu();
   await refreshWorking();
-  if (!held()) {
+  if (!held() && config.canSleep !== false) {
     const idleMs = now - lastActivityAt;
-    if (phase === "active" && idleMs >= config.sleepAfterSecs * 1000) drain();
+    if (phase === "active" && (config.budgetHold || idleMs >= idleTarget(now) * 1000)) drain();
     else if (phase === "draining" && drainStartedAt === drainBefore && (acked || now - drainStartedAt >= DRAIN_GRACE_MS)) {
       // The cron goes in before the pings stop: the app may sleep the VM as soon as it reads "drained".
       await syncCron();
@@ -695,6 +708,10 @@ function status() {
     keepAwakeSecs: Number.isFinite(keepAwakeUntil) ? Math.max(0, Math.ceil((keepAwakeUntil - Date.now()) / 1000)) : 0,
     idleSecs: Math.floor((Date.now() - lastActivityAt) / 1000),
     sleepAfterSecs: config.sleepAfterSecs,
+    idleTargetSecs: idleTarget(Date.now()),
+    sleepOnLimit: config.sleepOnLimit !== false,
+    budgetHold: Boolean(config.budgetHold),
+    rateLimitedUntil,
     idleTimeoutSecs: config.idleTimeoutSecs,
     nextDueAt,
     workDue: dueSoon(),
@@ -713,6 +730,7 @@ function status() {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let body = "";
+    req.setEncoding("utf8");
     req.on("data", (c) => {
       body += c;
       if (body.length > 64_000) req.destroy();
@@ -728,6 +746,81 @@ function authorized(req) {
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
+// Committed Git objects travel in the request body, never in a provider's
+// command history. The caller cannot pick an arbitrary guest path. Only the
+// next chunk of an upload started by this watchdog can append to its file.
+const bundles = new Map();
+const chunkSize = 1024 * 1024;
+const bundleLifetime = 10 * 60_000;
+function removeBundle(path) {
+  try { rmSync(path, { force: true }); } catch { /* Retry on the next boot. */ }
+}
+// A disk restore can leave the file behind without the process that owned its
+// expiry timer. Leave time for an in-flight checkout to finish after a restart.
+for (const name of readdirSync(DIR)) {
+  if (!/^handoff-[A-Za-z0-9_-]{43}\.bundle$/.test(name)) continue;
+  const path = join(DIR, name);
+  try {
+    const remaining = Math.min(bundleLifetime, statSync(path).mtimeMs + bundleLifetime - Date.now());
+    if (remaining <= 0) removeBundle(path);
+    else setTimeout(removeBundle, remaining, path).unref();
+  } catch { /* The checkout may already have removed it. */ }
+}
+async function handoff(req, reply) {
+  const match = /^\/handoff\/([A-Za-z0-9_-]{43})\/(\d+)\/(\d+)$/.exec(req.url);
+  if (!match) return reply(400);
+  const [, id, start, length] = match;
+  const offset = Number(start), total = Number(length);
+  const size = Math.min(chunkSize, total - offset);
+  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(offset) ||
+      total > 32 * chunkSize || size < 1 || offset % chunkSize !== 0) return reply(400);
+  const path = join(DIR, "handoff-" + id + ".bundle");
+  let transfer = bundles.get(id);
+  if (offset === 0 && !transfer) {
+    transfer = { offset, total, writing: false };
+    bundles.set(id, transfer);
+  }
+  if (!transfer || transfer.writing || transfer.offset !== offset || transfer.total !== total) return reply(409);
+  transfer.writing = true;
+  const cleanup = () => {
+    bundles.delete(id);
+    clearTimeout(transfer.timer);
+    if (transfer.owned) removeBundle(path);
+  };
+  try {
+    const data = Buffer.allocUnsafe(size);
+    let received = 0;
+    for await (const chunk of req) {
+      if (received + chunk.length > size) throw new Error("Chunk too large");
+      chunk.copy(data, received);
+      received += chunk.length;
+    }
+    if (received !== size) throw new Error("Incomplete chunk");
+    const file = await open(path, offset === 0 ? "wx" : "r+", 0o600);
+    transfer.owned = true;
+    try {
+      if ((await file.stat()).size !== offset) throw new Error("Unexpected offset");
+      let written = 0;
+      while (written < size) {
+        const { bytesWritten } = await file.write(data, written, size - written, offset + written);
+        if (!bytesWritten) throw new Error("Incomplete write");
+        written += bytesWritten;
+      }
+    } finally {
+      await file.close();
+    }
+    transfer.offset += size;
+    transfer.writing = false;
+    // Checkout unlinks immediately. Bound the lifetime of interrupted transfers.
+    clearTimeout(transfer.timer);
+    transfer.timer = setTimeout(cleanup, bundleLifetime).unref();
+    return reply(204);
+  } catch {
+    cleanup();
+    return reply(400);
+  }
+}
+
 const server = createServer(async (req, res) => {
   const reply = (code, value) => {
     res.writeHead(code, { "content-type": "application/json" });
@@ -735,10 +828,48 @@ const server = createServer(async (req, res) => {
   };
   if (!authorized(req)) return reply(401, { error: "unauthorized" });
   try {
+    if (req.method === "POST" && req.url.startsWith("/handoff/")) return await handoff(req, reply);
     if (req.method === "GET" && req.url === "/status") return reply(200, status());
     if (req.method === "GET" && req.url === "/status?fresh") {
       // The delete guard: agents as of now, not as of the last tick.
       await refreshWorking();
+      return reply(200, status());
+    }
+    // The desktop stages this one-use installer only for an opted-in, new
+    // machine. Claim it atomically. Error text, the body and CLI output are private.
+    if (req.method === "POST" && req.url === "/developer") {
+      const installer = join(DIR, "developer.once.mjs");
+      try {
+        renameSync(join(DIR, "developer.mjs"), installer);
+      } catch {
+        return reply(404);
+      }
+      try {
+        const body = await readBody(req);
+        const ok = await new Promise((resolve) => {
+          const child = spawn(process.execPath, [installer], { stdio: ["pipe", "ignore", "ignore"], timeout: 100000 });
+          child.on("error", () => resolve(false));
+          child.on("exit", (code) => resolve(code === 0));
+          child.stdin.on("error", () => resolve(false));
+          child.stdin.end(body);
+        });
+        return reply(ok ? 204 : 422);
+      } catch {
+        return reply(400);
+      } finally {
+        rmSync(installer, { force: true });
+      }
+    }
+    if (req.method === "POST" && req.url === "/policy") {
+      const { sleepAfterSecs, sleepOnLimit, budgetHold } = JSON.parse(await readBody(req));
+      if (!Number.isInteger(sleepAfterSecs) || sleepAfterSecs < 60 || sleepAfterSecs > 86400 ||
+          typeof sleepOnLimit !== "boolean" || typeof budgetHold !== "boolean") {
+        return reply(400, { error: "Invalid idle policy" });
+      }
+      const updated = { ...config, sleepAfterSecs, sleepOnLimit, budgetHold };
+      writeFileSync(CONFIG_PATH + ".policy", JSON.stringify(updated), { mode: 0o600 });
+      renameSync(CONFIG_PATH + ".policy", CONFIG_PATH);
+      Object.assign(config, updated);
       return reply(200, status());
     }
     if (req.method === "POST" && req.url === "/activity") {
@@ -754,6 +885,7 @@ const server = createServer(async (req, res) => {
       return reply(200, status());
     }
     if (req.method === "POST" && req.url === "/drain") {
+      if (config.canSleep === false) return reply(409, { error: "This provider cannot sleep" });
       // "Sleep now" from the tray. Never mid-turn; it does end a keep-awake. Drains on this fresh
       // check; the tick decides the rest as usual.
       await refreshWorking();
@@ -826,7 +958,9 @@ async function loop() {
   setTimeout(loop, TICK_MS);
 }
 
-server.listen(PORT, "0.0.0.0", () => log(`watchdog on ${PORT}, sleep after ${config.sleepAfterSecs}s`));
-keepaliveServer.listen(KEEPALIVE_PORT, "0.0.0.0");
-deleteLeftoverCrons();
+server.listen(PORT, config.portable ? "127.0.0.1" : "0.0.0.0", () => log(`watchdog on ${server.address().port}, sleep after ${config.sleepAfterSecs}s`));
+if (!config.portable) {
+  keepaliveServer.listen(KEEPALIVE_PORT, "0.0.0.0");
+  deleteLeftoverCrons();
+}
 loop();

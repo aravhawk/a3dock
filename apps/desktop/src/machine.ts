@@ -1,3 +1,4 @@
+import { capabilities } from "./cloud";
 import type { AgentRef, MachineLogin, MachineState, MachineView, Size, SizeId } from "./types";
 
 export const STATE_LABELS: Record<MachineState, string> = {
@@ -124,16 +125,18 @@ export const resizeTo = (size: SizeId): Action => ({
 export function menuActions(m: MachineView, sizes: Size[]): MenuItem[] {
   if (!m.id || m.state === "missing") return [];
   const out: MenuItem[] = [];
-  if (m.state === "asleep") out.push(ACTIONS.wake);
-  if (m.state === "working" || m.state === "idle") out.push(ACTIONS.sleep);
+  const caps = capabilities(m);
+  if (caps.autoSleep && m.state === "asleep") out.push(ACTIONS.wake);
+  if (caps.autoSleep && (m.state === "working" || m.state === "idle")) out.push(ACTIONS.sleep);
   out.push(ACTIONS.terminal, PICK_PROJECT);
   if (m.paired) out.push(ACTIONS.repair);
-  sizes.filter((s) => s.id !== m.size).forEach((s) => out.push(resizeTo(s.id)));
+  if (caps.resize) sizes.filter((s) => s.id !== m.size).forEach((s) => out.push(resizeTo(s.id)));
   return out;
 }
 
 /** Wake or sleep, whichever applies now; null mid-transition. */
 export function powerAction(m: MachineView): Action | null {
+  if (!capabilities(m).autoSleep) return null;
   if (m.state === "asleep") return ACTIONS.wake;
   if (m.state === "working" || m.state === "idle") return ACTIONS.sleep;
   return null;

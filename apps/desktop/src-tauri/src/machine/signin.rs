@@ -97,7 +97,7 @@ impl MachineRuntime {
         self.set_login_step(LoginStep::Finishing);
         // T3 re-checks the provider and tells T3 Code; the sign-in nudge goes away with it, and
         // the recorded config learns it too.
-        let refreshed = upstream::call(&self.upstream(), "server.refreshProviders", serde_json::json!({})).await;
+        let refreshed = upstream::call(&self.upstream()?, "server.refreshProviders", serde_json::json!({})).await;
         if let Ok(result) = refreshed {
             self.cache.lock().unwrap().fold_providers(&result["providers"]);
             self.save_cache();
@@ -122,7 +122,7 @@ impl MachineRuntime {
 
     /// A machine made from plain Ubuntu has none of the CLIs: installed first, quickly when there.
     async fn install(&self, tool: &str) -> Result<()> {
-        self.shared.a37.exec_ok(&self.id(), &format!("/root/.t337/tools.sh install {tool}")).await.map(drop)
+        self.shared.cloud.exec_ok(&self.id(), &format!("/root/.t337/tools.sh install {tool}")).await.map(drop)
     }
 
     /// Reads whether gh is signed in there. Only while it runs: an exec would wake it.
@@ -130,7 +130,7 @@ impl MachineRuntime {
         if self.power() != Power::Running {
             return;
         }
-        let status = self.shared.a37.exec_ok(&self.id(), "/root/.t337/tools.sh status").await;
+        let status = self.shared.cloud.exec_ok(&self.id(), "/root/.t337/tools.sh status").await;
         let tools = status.and_then(|out| {
             let line = out.lines().rev().find(|l| l.starts_with('{')).ok_or_else(|| anyhow!("no status"))?;
             Ok(serde_json::from_str::<Tools>(line)?)

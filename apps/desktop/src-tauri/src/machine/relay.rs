@@ -33,12 +33,16 @@ impl CallbackRelay {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .with_context(|| format!("port {port} on this computer is taken; quit what uses it and sign in again"))?;
-        let (http, key) = (m.shared.http.clone(), m.shared.a37.key().to_owned());
-        let base = m.shared.a37.edge_url(&m.id(), remote_port);
+        let http = m.shared.http.clone();
+        let edge = m.route(remote_port)?;
         let app = axum::Router::new()
             .fallback(move |req: Request| {
-                let (http, key, base) = (http.clone(), key.clone(), base.clone());
-                async move { forward(&http, &key, &base, req).await.unwrap_or_else(|e| (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()) }
+                let (http, edge) = (http.clone(), edge.clone());
+                async move {
+                    forward(&http, &edge, req)
+                        .await
+                        .unwrap_or_else(|e| (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response())
+                }
             })
             // As the proxy: a web page reaching 127.0.0.1 through DNS rebinding names its own
             // host, and must not plant a sign-in's callback (an attacker's code).
@@ -50,18 +54,22 @@ impl CallbackRelay {
     }
 }
 
-async fn forward(http: &reqwest::Client, key: &str, base: &str, req: Request) -> Result<Response> {
+async fn forward(http: &reqwest::Client, edge: &crate::cloud::Edge, req: Request) -> Result<Response> {
     let (parts, body) = req.into_parts();
     let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     let body = axum::body::to_bytes(body, MAX_BODY).await?;
-    let mut rb = http.request(parts.method, format!("{base}{target}")).body(body);
+    let mut rb = http.request(parts.method, format!("{}{target}", edge.url)).body(body);
     for (k, v) in &parts.headers {
         // The edge sets its own Host; the length is what is sent here.
-        if k != header::HOST && k != header::CONTENT_LENGTH && k != header::CONNECTION {
+        if k != header::HOST
+            && k != header::CONTENT_LENGTH
+            && k != header::CONNECTION
+            && crate::cloud::forward_header(k.as_str())
+        {
             rb = rb.header(k, v);
         }
     }
-    let res = rb.header(crate::agent37::KEY_HEADER, key).send().await?;
+    let res = rb.headers(edge.headers.clone()).send().await?;
     let mut out = Response::builder().status(res.status());
     for (k, v) in res.headers() {
         if k != header::TRANSFER_ENCODING && k != header::CONNECTION {
