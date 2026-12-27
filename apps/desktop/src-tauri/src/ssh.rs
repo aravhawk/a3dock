@@ -239,13 +239,15 @@ impl Ssh {
         let mut cmd = self.command(id);
         cmd.args(["-N", "-o", "ExitOnForwardFailure=yes", "-L", &format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}")])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(false);
+            .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
-        let mut child = cmd.spawn().context("running ssh")?;
+        // A forward must be able to reap its child in Drop, even on a single-thread runtime.
+        let child = cmd.into_std().spawn().context("running ssh")?;
+        let mut forward = Forward { child, local_port };
         let said = Arc::new(Mutex::new(String::new()));
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(stderr) = forward.child.stderr.take() {
+            let mut stderr = tokio::process::ChildStderr::from_std(stderr).context("reading ssh diagnostics")?;
             let said = said.clone();
             tokio::spawn(async move {
                 let mut buf = String::new();
@@ -253,7 +255,6 @@ impl Ssh {
                 said.lock().unwrap().push_str(&buf);
             });
         }
-        let mut forward = Forward { child, local_port };
         forward.ready(remote_port, &said).await?;
         Ok(forward)
     }
@@ -360,7 +361,7 @@ fn open_script(_: &Path) -> Result<()> {
 
 /// A running `ssh -N -L`; dropping it closes the port.
 pub struct Forward {
-    child: tokio::process::Child,
+    child: std::process::Child,
     local_port: u16,
 }
 
@@ -383,6 +384,9 @@ impl Forward {
             }
             if let Ok(mut probe) = tokio::net::TcpStream::connect(("127.0.0.1", self.local_port)).await {
                 listening = true;
+                // This disposable probe sends no data. Reset it on close so a simultaneous
+                // close with ssh can't leave the forwarded port in TIME_WAIT.
+                probe.set_zero_linger()?;
                 let mut byte = [0u8; 1];
                 match tokio::time::timeout(Duration::from_millis(1500), probe.read(&mut byte)).await {
                     // Still open, or the far side spoke first: it got through.
@@ -401,18 +405,19 @@ impl Forward {
 
 impl Drop for Forward {
     fn drop(&mut self) {
-        let Some(pid) = self.child.id() else { return };
-        // SAFETY: a plain signal to ssh's own process group, made at spawn; its ProxyCommand ends
-        // with its stdin.
+        // ready() may already have reaped an early exit. Never signal a recycled PID.
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        // SAFETY: ssh leads its own group, created at spawn. Its PID remains reserved
+        // until wait(). Stop the forward and its ProxyCommand even if they ignore TERM.
         #[cfg(unix)]
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+        if unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
+            let _ = self.child.kill();
         }
         #[cfg(not(unix))]
-        {
-            let _ = pid;
-            let _ = self.child.start_kill();
-        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
