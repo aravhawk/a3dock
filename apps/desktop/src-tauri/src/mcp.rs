@@ -7,7 +7,8 @@ use crate::app::App;
 use crate::machine::login::Cancelled;
 use crate::machine::signin::Agent;
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::State;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{HOST, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -102,18 +103,34 @@ enum Call {
     },
 }
 
+// Keep Axum's 2 MiB ceiling explicit. The limit applies as the body streams in,
+// including requests with no Content-Length, before allocating a JSON tree.
+const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+
 fn router<T: Tools>(tools: Arc<T>) -> Router {
     // Only POST is routed, so GET gets 405.
-    Router::new().route("/mcp", post(handle::<T>)).with_state(tools)
+    Router::new()
+        .route("/mcp", post(handle::<T>))
+        .layer(DefaultBodyLimit::max(MAX_MESSAGE_BYTES))
+        .with_state(tools)
 }
 
-async fn handle<T: Tools>(State(tools): State<Arc<T>>, headers: HeaderMap, body: String) -> Response {
+async fn handle<T: Tools>(State(tools): State<Arc<T>>, headers: HeaderMap, body: Bytes) -> Response {
     if !from_local_process(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Ok(request) = serde_json::from_str::<Value>(&body) else {
+    let Ok(Json(request)) = Json::<Value>::from_bytes(&body) else {
         return Json(reply(Value::Null, Err((-32700, "parse error".into())))).into_response();
     };
+    // MCP uses JSON-RPC 2.0 with named parameters and string or integer IDs.
+    // Notifications omit the ID. Reject malformed envelopes before running a tool.
+    if request["jsonrpc"] != "2.0"
+        || request["method"].as_str().is_none_or(str::is_empty)
+        || request.get("id").is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+        || request.get("params").is_some_and(|params| !params.is_object())
+    {
+        return Json(reply(Value::Null, Err((-32600, "invalid request".into())))).into_response();
+    }
     match dispatch(tools, request).await {
         Some(response) => Json(response).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
@@ -787,6 +804,33 @@ mod tests {
         assert_eq!((status, body.as_str()), (StatusCode::ACCEPTED, ""));
         let ok = &[("host", "localhost:47730")];
         assert_eq!(post(ok, json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn http_rejects_malformed_and_oversized_mcp_messages_before_dispatch() {
+        let url = serve_echo().await;
+        let client = reqwest::Client::new();
+        let error = |code, message: &str| reply(Value::Null, Err((code, message.into())));
+        let bad = client.post(&url).body("{").send().await.unwrap();
+        assert_eq!(bad.json::<Value>().await.unwrap(), error(-32700, "parse error"));
+        for message in [
+            json!({"jsonrpc":"1.0", "id":1, "method":"ping"}),
+            json!({"jsonrpc":"2.0", "id":null, "method":"ping"}),
+            json!({"jsonrpc":"2.0", "id":{}, "method":"ping"}),
+            json!({"jsonrpc":"2.0", "id":1, "method":42}),
+            json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":[]}),
+        ] {
+            let response = client.post(&url).json(&message).send().await.unwrap();
+            assert_eq!(response.json::<Value>().await.unwrap(), error(-32600, "invalid request"), "{message}");
+        }
+        // A valid ping with whitespace padding, streamed without a Content-Length.
+        let ping = br#"{"jsonrpc":"2.0","id":"request","method":"ping"}"#;
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(vec![b' '; MAX_MESSAGE_BYTES - ping.len() + 1]),
+            Ok(ping.to_vec()),
+        ]);
+        let response = client.post(url).body(reqwest::Body::wrap_stream(chunks)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

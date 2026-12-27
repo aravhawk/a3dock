@@ -16,6 +16,29 @@ fn new_vm(name: &str) -> NewInstance {
     new
 }
 
+#[tokio::test]
+async fn create_rejects_invalid_resource_quantities_without_making_a_vm() {
+    let fake = FakeAgent37::start().await;
+    let http = reqwest::Client::new();
+    for resources in [
+        json!({"cpu":2, "memory":4}),
+        json!({"cpu":0, "memory":4, "disk":10}),
+        json!({"cpu":2, "memory":{"gb":4}, "disk":10}),
+        json!({"cpu":2, "memory":4, "disk":u64::from(u32::MAX) + 1}),
+    ] {
+        let response = http
+            .post(format!("{}/instances", fake.endpoints().api))
+            .bearer_auth(fake::FAKE_KEY)
+            .json(&json!({"resources":resources}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{resources}");
+        assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "invalid_request");
+    }
+    assert!(fake.instances().is_empty());
+}
+
 /// A create whose answer is lost (a gateway timeout) is sent again with the same
 /// `Idempotency-Key`, and Agent37 answers with the instance the first one made: one VM, not two.
 #[tokio::test]
