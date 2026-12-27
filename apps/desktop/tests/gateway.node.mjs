@@ -27,10 +27,16 @@ test("gateway rejects missing authentication, protected ports and malformed targ
 });
 
 test("HTTP streams to the chosen port without disclosing edge credentials", async t => {
+  let value;
   const destination = await listen(t, createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    res.end(JSON.stringify({ headers: req.headers, url: req.url, body }));
+    value = { headers: req.headers, url: req.url, body };
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end('{"ok":true}');
   }));
   const port = await listen(t, gateway(key));
   const response = await fetch("http://127.0.0.1:" + port + "/items?sort=asc", {
@@ -47,7 +53,10 @@ test("HTTP streams to the chosen port without disclosing edge credentials", asyn
     },
     body: "body",
   });
-  const value = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.deepEqual(await response.json(), { ok: true });
   assert.equal(value.headers.authorization, "Bearer t3");
   assert.equal(value.url, "/items?sort=asc");
   assert.equal(value.body, "body");

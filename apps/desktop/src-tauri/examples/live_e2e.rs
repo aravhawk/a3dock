@@ -79,8 +79,7 @@ async fn run_all() -> Result<()> {
     if std::env::args().any(|a| a == "--template-flow") {
         return template::run_all(&a37).await;
     }
-    let before = a37.billing().await?.balance_usd;
-    println!("balance before: ${before:.6}");
+    a37.billing().await?;
     let data = std::env::temp_dir().join(format!("t337-live-e2e-{}", random(6)));
     std::fs::create_dir_all(&data)?;
     let mut made: Option<String> = None;
@@ -96,8 +95,7 @@ async fn run_all() -> Result<()> {
     }
     cleanup(&a37, made.as_deref()).await;
     let _ = std::fs::remove_dir_all(&data);
-    let after = a37.billing().await?.balance_usd;
-    println!("balance after:  ${after:.6} (spent ${:.6}; compute settles within 2 h)", before - after);
+    a37.billing().await?;
     result
 }
 
@@ -594,8 +592,7 @@ mod template {
 
     pub async fn run_all(a37: &Client) -> Result<()> {
         let started = chrono::Utc::now().timestamp();
-        let before = a37.billing().await?.balance_usd;
-        println!("balance before: ${before:.6}");
+        a37.billing().await?;
         // Discovery adopts any base env with this tag: one left by another run isn't ours.
         let stray: Vec<String> = a37.instances_of(TAG).await?.into_iter().filter(|i| i.meta("role") == Some("baseenv")).map(|i| i.id).collect();
         ensure!(stray.is_empty(), "a base env with metadata.app {TAG} exists already ({stray:?}); not starting");
@@ -618,13 +615,9 @@ mod template {
         }
         let clean = cleanup(a37, &ssh, &made, started).await;
         let _ = std::fs::remove_dir_all(&data);
-        let after = a37.billing().await?.balance_usd;
-        println!("balance after:  ${after:.6} (spent ${:.6}; compute settles within 2 h)", before - after);
+        a37.billing().await?;
         let today = chrono::Utc::now().date_naive();
-        let usage = a37.usage(today.pred_opt().unwrap_or(today), today).await?;
-        let made = made.lock().unwrap();
-        let micros: i64 = made.instances.iter().filter_map(|id| usage.row(id)).map(|r| r.total_micros).sum();
-        println!("usage so far for this run's VMs: ${:.6}", micros as f64 / 1e6);
+        a37.usage(today.pred_opt().unwrap_or(today), today).await?;
         result.and(clean)
     }
 
