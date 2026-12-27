@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "bun run build",
+    "beforeBuildCommand": "bun run bundle",
     "frontendDist": "../dist"
   },
   "app": {
@@ -30,6 +30,7 @@
   },
   "bundle": {
     "active": true,
+    "resources": ["helpers/"],
     "targets": "all",
     "icon": [
       "icons/32x32.png",

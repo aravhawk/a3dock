@@ -409,7 +409,7 @@ impl Session {
         let (to, query) = (self.m.upstream(), self.query.clone());
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let _ = tx.send(Internal::Connected(upstream::connect(&to, &upstream::rpc_target(&query)).await));
+            let _ = tx.send(Internal::Connected(async {upstream::connect(&to?, &upstream::rpc_target(&query)).await}.await));
         });
     }
 

@@ -1,3 +1,4 @@
+import { APP_NAME } from "../cloud";
 import { useEffect, type ReactNode } from "react";
 import { Icon, Mark } from "./Icons";
 
@@ -7,7 +8,7 @@ export function Header({ children }: { children?: ReactNode }) {
     <header className="topbar">
       <div className="brand">
         <Mark />
-        <span>t337</span>
+        <span>{APP_NAME}</span>
       </div>
       {children}
     </header>

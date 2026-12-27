@@ -649,7 +649,7 @@ mod template {
 
     /// `saved`: the base env's file, read for a save's new template name.
     async fn steps(app: &Arc<App>, a37: &Client, made: &Arc<Mutex<Made>>, saved: &std::path::Path) -> Result<()> {
-        let env = app.base_env().clone();
+        let env = app.base_env().expect("Agent37 base env").clone();
         let t = Instant::now();
         env.resume_on_launch().await?;
         ensure!(env.view() == (None, None), "a base env or template before the run: {:?}", env.view());

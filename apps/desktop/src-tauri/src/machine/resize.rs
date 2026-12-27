@@ -124,6 +124,7 @@ impl MachineRuntime {
 
     /// Its disk for the UI: none until its usage was read once.
     pub fn disk_view(&self) -> Option<DiskView> {
+        if !self.shared.cloud.capabilities().disk_resize { return None; }
         let size_gb = self.instance()?.resources.disk;
         let usage = self.disk.lock().unwrap().usage?;
         let held = self.watchdog_status().is_none_or(|w| !unattended(&w, self.since_user_action()));
@@ -138,6 +139,7 @@ impl MachineRuntime {
     /// New size: an idle machine is moved onto it now, woken first if asleep; a working one, or
     /// one where an agent waits on the user, once it next goes idle (the run loop).
     pub async fn resize(&self, size: &str) -> Result<()> {
+        if !self.shared.cloud.capabilities().resize { anyhow::bail!("This provider cannot resize a machine."); }
         let wanted = provision::size(size)?;
         if self.record().size != size {
             self.update_record(|m| m.size = size.to_owned());
@@ -164,6 +166,7 @@ impl MachineRuntime {
     /// Applies what waits for an idle machine (a new size) or an unattended one (a bigger disk),
     /// and warns, once each time, of a disk filling up.
     pub(super) async fn maintain(&self, s: &WatchdogStatus) {
+        if !self.shared.cloud.capabilities().disk_resize { return; }
         let Some(instance) = self.instance().filter(|i| i.status == Status::Running) else { return };
         let usage = s.disk.or(self.disk.lock().unwrap().usage);
         let grow = unattended(s, self.since_user_action());
@@ -232,7 +235,7 @@ impl MachineRuntime {
         // meanwhile), but its power moves only once Agent37 took it: a refusal changes nothing.
         *self.resizing.lock().unwrap() = Some(Resizing { disk: to.disk.is_some() });
         self.shared.changed();
-        if let Err(e) = self.shared.a37.resize(&id, &to).await {
+        if let Err(e) = self.shared.cloud.resize(&id, &to).await {
             *self.resizing.lock().unwrap() = None;
             self.shared.changed();
             return Err(e);
@@ -266,7 +269,7 @@ impl MachineRuntime {
     /// Agent37 reads `updating` until the VM runs on its new shape.
     async fn until_resized(&self, to: &Resize, started: Instant) -> Result<()> {
         loop {
-            if let Some(i) = self.shared.a37.instance(&self.id()).await? {
+            if let Some(i) = self.shared.cloud.instance(&self.id()).await? {
                 let r = i.resources;
                 let shaped = to.cpu.is_none_or(|c| c == r.cpu)
                     && to.memory.is_none_or(|m| m == r.memory)

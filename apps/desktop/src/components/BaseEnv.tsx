@@ -122,9 +122,6 @@ export function BaseEnvView({ baseEnv, pending, onStep, onCancelLogin, onTermina
           <section className="section">
             <h2 className="section-title">
               Checklist
-              <span className="count">
-                {steps.length - open.length}/{steps.length}
-              </span>
             </h2>
             <ul className="card group">
               {steps.map((s) => (

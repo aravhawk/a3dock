@@ -203,7 +203,7 @@ async fn untracked_instances_are_reported_never_deleted() {
     assert!(notifications(&mut l).is_empty(), "told once");
     assert!(l.fake.instance(&lost).is_some(), "never deleted");
     // Deleted meanwhile in the dashboard: no longer listed.
-    l.app.a37().delete_instance(&lost).await.unwrap();
+    l.app.provider().delete_instance(&lost).await.unwrap();
     l.app.poll_power().await.unwrap();
     assert!(ids(&l).is_empty());
 }
@@ -389,7 +389,7 @@ impl Launched {
     }
 
     fn base_env(&self) -> Option<crate::baseenv::BaseEnvView> {
-        self.app.base_env().view().0
+        self.app.base_env().expect("Agent37 base env").view().0
     }
 }
 
@@ -402,7 +402,7 @@ impl Launched {
 async fn the_base_env_makes_the_template_machines_start_from() {
     let fake = FakeAgent37::start().await;
     let mut l = launch("baseenv", fake, None).await;
-    let env = l.app.base_env().clone();
+    let env = l.app.base_env().expect("Agent37 base env").clone();
     env.resume_on_launch().await.unwrap();
     assert_eq!(env.view(), (None, None));
     let Err(e) = l.app.create_machine("dev", "small", true, Vec::new()).await else { panic!("made without a template") };
@@ -474,7 +474,7 @@ async fn the_base_env_makes_the_template_machines_start_from() {
 async fn shutdown_ends_a_base_env_sign_in() {
     let fake = FakeAgent37::start().await;
     let l = launch("baseenv-shutdown", fake, None).await;
-    let env = l.app.base_env().clone();
+    let env = l.app.base_env().expect("Agent37 base env").clone();
     env.start(false).await.unwrap();
     let signing_in = tokio::spawn({
         let env = env.clone();

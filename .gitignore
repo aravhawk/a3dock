@@ -29,3 +29,6 @@ dist-ssr
 .envrc
 .dev.vars
 .vercel
+
+# Standalone Modal SDK helper built before bundling
+/apps/desktop/src-tauri/helpers/modal-client*

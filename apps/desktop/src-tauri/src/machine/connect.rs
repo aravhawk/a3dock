@@ -49,7 +49,7 @@ impl MachineRuntime {
         // A turn may have started while the user was in the browser; a retry then needs no
         // browser, the sign-in is saved.
         self.ensure_no_turn().await?;
-        self.shared.a37.exec_ok(&self.id(), "/root/.t337/boot.sh restart-t3").await?;
+        self.shared.cloud.exec_ok(&self.id(), "/root/.t337/boot.sh restart-t3").await?;
         let state = self.until_tunnel().await?;
         // A webhook sent while the machine sleeps is then held by T3 Connect's relay and run as
         // it wakes, instead of failing.
@@ -93,7 +93,7 @@ impl MachineRuntime {
 
     /// T3's `/api/connect/*` routes on the machine.
     async fn connect_api(&self, method: Method, route: &str, body: Option<Value>) -> Result<Value> {
-        let mut req = self.t3(method, &format!("/api/connect/{route}")).timeout(Duration::from_secs(15));
+        let mut req = self.t3(method, &format!("/api/connect/{route}"))?.timeout(Duration::from_secs(15));
         if let Some(body) = body {
             req = req.json(&body);
         }

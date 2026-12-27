@@ -1,0 +1,62 @@
+[
+  {
+    "id": "agent37", "name": "Agent37", "keyUrl": "https://www.agent37.com/",
+    "sleep": "Memory", "idleCost": "Disk and snapshots $0.08/GB-month.", "session": "No fixed cap", "wake": "About 1 s",
+    "transport": "Private edge and SSH",
+    "capabilities": {"autoSleep":true,"instantWake":true,"snapshotsOrBaseEnv":true,"baseEnv":true,"diskResize":true,"resize":true,"billingAndCost":true,"wallet":true,"apiKeyAuth":true,"sshExecTransport":true,"previews":true}
+  },
+  {
+    "id": "boat", "name": "Boat", "keyUrl": "https://boat.dev/",
+    "sleep": "Disk", "idleCost": "Stopped disk included for at least 14 days. Saved snapshots use plan quota.", "session": "Trial 2 h · paid no TTL", "wake": "Cold boot",
+    "transport": "Commands and private host", "template": "Saved snapshot name",
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"billingAndCost":true,"apiKeyAuth":true,"sshExecTransport":true,"previews":true}
+  },
+  {
+    "id": "instabox", "name": "InstaBox", "keyUrl": "https://instabox.sh/",
+    "sleep": "Memory", "idleCost": "Snapshots free. Disk beyond included storage $0.08/GiB-month.", "session": "Free 2–8 h · paid configurable", "wake": "Warm resume",
+    "transport": "Exec and private port", "template": "Template ID or snapshot ID",
+    "capabilities": {"autoSleep":true,"instantWake":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"billingAndCost":true,"oauthAuth":true,"apiKeyAuth":true,"sshExecTransport":true,"secretProxy":true,"previews":true}
+  },
+  {
+    "id": "daytona", "name": "Daytona", "keyUrl": "https://app.daytona.io/dashboard/keys",
+    "sleep": "Memory", "idleCost": "No compute while paused. Storage uses workspace allowance and rates.", "session": "Workspace TTL", "wake": "VM resume",
+    "transport": "Toolbox and private preview", "template": "Linux VM snapshot name",
+    "capabilities": {"autoSleep":true,"instantWake":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"apiKeyAuth":true,"sshExecTransport":true,"previews":true}
+  },
+  {
+    "id": "e2b", "name": "E2B", "keyUrl": "https://e2b.dev/dashboard",
+    "sleep": "Memory", "idleCost": "Compute stops on pause. Check storage terms on compatible hosts.", "session": "Hobby 1 h · Pro 24 h", "wake": "Warm resume",
+    "transport": "envd and protected traffic", "template": "Template ID or alias",
+    "capabilities": {"autoSleep":true,"instantWake":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"apiKeyAuth":true,"sshExecTransport":true,"previews":true}
+  },
+  {
+    "id": "sprites", "name": "Fly.io Sprites", "keyUrl": "https://sprites.dev/",
+    "sleep": "Memory", "idleCost": "Cold storage including suspend images $0.02/GiB-month. Idle after 30 s.", "session": "No fixed cap", "wake": "Warm or cold",
+    "transport": "Sprites 2 exec and private service", "template": "Sprite/checkpoint",
+    "capabilities": {"billingAndCost":true,"nativeSpendLimit":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"autoSleep":true,"instantWake":true,"apiKeyAuth":true,"sshExecTransport":true,"previews":true}
+  },
+  {
+    "id": "blaxel", "name": "Blaxel", "keyUrl": "https://app.blaxel.ai/",
+    "sleep": "Memory", "idleCost": "Snapshot and volume storage billed. Standby after ~15 s without connections.", "session": "Workspace lifecycle", "wake": "Under 25 ms warm",
+    "transport": "Sandbox API and port proxy", "template": "Sandbox image with sandbox-api",
+    "capabilities": {"autoSleep":true,"instantWake":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"apiKeyAuth":true,"sshExecTransport":true,"previews":true}
+  },
+  {
+    "id": "modal", "name": "Modal", "keyUrl": "https://modal.com/settings/tokens",
+    "sleep": "None", "idleCost": "Compute, including any GPU, bills until termination. Session storage is ephemeral.", "session": "Up to 24 h", "wake": "No resume",
+    "transport": "Modal SDK and TLS tunnel", "template": "Debian-based registry image",
+    "capabilities": {"snapshotsOrBaseEnv":true,"templateBuilder":true,"apiKeyAuth":true,"sshExecTransport":true,"gpu":true,"previews":true}
+  },
+  {
+    "id": "vercel", "name": "Vercel Sandbox", "keyUrl": "https://vercel.com/account/settings/tokens",
+    "sleep": "Disk", "idleCost": "Snapshots $0.08/GB-month on paid plans. Hobby storage quota applies.", "session": "Hobby 45 min · paid 24 h", "wake": "New session",
+    "transport": "Session commands and port route", "template": "Snapshot ID",
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"apiKeyAuth":true,"sshExecTransport":true,"previews":true}
+  },
+  {
+    "id": "ssh", "name": "Custom SSH / Hetzner", "keyUrl": "",
+    "sleep": "None", "idleCost": "VPS charges continue while idle or disconnected. Detaching keeps the server.", "session": "Host dependent", "wake": "Always on",
+    "transport": "OpenSSH with host key checking",
+    "capabilities": {"sshExecTransport":true,"previews":true}
+  }
+]

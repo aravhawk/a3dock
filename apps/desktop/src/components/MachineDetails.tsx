@@ -1,3 +1,5 @@
+import { capabilities, costSource, currentProvider, providerFor } from "../cloud";
+import { PortPreviews } from "./PortPreviews";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useMachineDetails, useLatestThread } from "../api";
 import type { MachineDetails as Details, LocalProject, MachineLogin, MachineView, UiState } from "../types";
@@ -80,7 +82,9 @@ export function MachineDetails({
       <SubHeader title={m.name} onBack={onBack} />
       <div className="view-body">
         <Glance m={m} state={state} d={d} />
-        {gone ? null : <Power m={m} busy={busy} onAction={onAction} />}
+        {(m.sleepWarning || m.budgetWarning) && <p role="alert" className="note is-danger">{m.sleepWarning || m.budgetWarning}</p>}
+        {!gone && capabilities(m).autoSleep && <Power idle={state.settings.idleMinutes} m={m} busy={busy} onAction={onAction} />}
+        {!gone && capabilities(m).previews && <div className="card group"><PortPreviews machine={m} /></div>}
         {gone ? null : (
           <>
             <SignIns m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
@@ -145,7 +149,7 @@ function Glance({ m, state, d }: { m: MachineView; state: UiState; d: Details | 
   const detail = useDetail(m);
   const rest = detail.split(" · ");
   if (rest[0] === STATE_LABELS[m.state]) rest.shift();
-  const size = sizeOf(state.sizes, m.size);
+  const size = capabilities(m).resize && sizeOf(state.sizes, m.size);
   return (
     <section className="card glance" aria-label={`${m.name}: ${detail}`}>
       <div className="glance-state">
@@ -153,19 +157,21 @@ function Glance({ m, state, d }: { m: MachineView; state: UiState; d: Details | 
         <span className="glance-detail">{rest.join(" · ")}</span>
       </div>
       <p className="glance-spec">
-        <span className="badge">{m.size}</span>
+        <span className="badge provider-badge">{currentProvider(state).name}</span>
+        {!size && <span>{currentProvider(state).session}</span>}
         {size ? (
           <span>
             {size.spec} · {hourly(size.hourly)} awake
           </span>
         ) : null}
       </p>
-      <div className="stats">
-        <Stat label="Today" value={d && money(d.costToday)} />
-        <Stat label="This month" value={d && money(d.costMonth)} />
-        <Stat label="Awake today" value={d && duration(d.awakeSecsToday)} />
-      </div>
-      {m.state === "missing" ? null : <DiskMeter m={m} perGb={state.diskMonthlyPerGb} />}
+      {costSource(state) && <div className="stats">
+        <Stat label={costSource(state) === "estimated" ? "Est. today" : "Today"} value={d && money(d.costToday)} />
+        <Stat label={costSource(state) === "estimated" ? "Est. month" : "This month"} value={d && money(d.costMonth)} />
+        {!(["sprites", "instabox"].includes(m.provider)) && <Stat label="Awake today" value={d && duration(d.awakeSecsToday)} />}
+      </div>}
+      {m.state !== "missing" && capabilities(m).diskResize ? <DiskMeter m={m} perGb={state.diskMonthlyPerGb} /> :
+        <p className="hint glance-charge">{currentProvider(state).idleCost}</p>}
     </section>
   );
 }
@@ -242,7 +248,7 @@ function Section({ title, count, children }: { title: string; count?: number; ch
   );
 }
 
-function Power({ m, busy, onAction }: { m: MachineView; busy: boolean; onAction: (a: Action) => void }) {
+function Power({ m, idle, busy, onAction }: { m: MachineView; idle: number; busy: boolean; onAction: (a: Action) => void }) {
   const power = powerAction(m);
   // optimistic, so the switch moves on click; the next state is the source of truth
   const [want, setWant] = useState<boolean | null>(null);
@@ -257,7 +263,7 @@ function Power({ m, busy, onAction }: { m: MachineView; busy: boolean; onAction:
         <span className="line-text">
           <span className="line-title">Auto sleep</span>
           <span className="hint">
-            {on ? "Sleeps 3 min after agents finish. Asleep bills only the disk." : "Stays up and bills until you turn this on."}
+            {on ? "Sleeps after " + idle + " min idle. " + providerFor(m.provider).wake + "." : "Stays up and bills until you turn this on."}
           </span>
         </span>
         <input
@@ -509,7 +515,7 @@ function MachineMore({
 }) {
   const ref = useRef<HTMLDetailsElement>(null);
   const [deleteArmed, armDelete] = useArmed();
-  const size = sizeOf(state.sizes, m.size);
+  const size = capabilities(m).resize && sizeOf(state.sizes, m.size);
 
   // a refused delete (from here or the list) must be visible
   useEffect(() => {
@@ -523,11 +529,11 @@ function MachineMore({
       onToggle={(e) => e.currentTarget.open && e.currentTarget.scrollIntoView({ block: "nearest" })}
     >
       <summary className="line">
-        <span className="line-main line-title">Size and delete</span>
-        <span className="muted">{size ? `${m.size} · ${hourly(size.hourly)}` : m.size}</span>
+        <span className="line-main line-title">{size ? "Size and delete" : m.provider === "ssh" ? "Detach host" : "Delete machine"}</span>
+        {size && <span className="muted">{m.size} · {hourly(size.hourly)}</span>}
         <Icon name="chevron" size={14} />
       </summary>
-      <div className="line is-stacked">
+      {size && <div className="line is-stacked">
         <div className="segmented is-tall" role="radiogroup" aria-label="Size">
           {state.sizes.map((s) => (
             <button
@@ -545,14 +551,15 @@ function MachineMore({
           ))}
         </div>
         <span className="hint">{resizeHint(m)}</span>
-      </div>
+      </div>}
+      {m.provider === "ssh" && <p className="line hint">Leaves the server, files, installed tools and hosting charges in place.</p>}
       <div className="line is-stacked">
         <button
           className={`btn btn-sm self-start ${deleteArmed ? "btn-danger" : "btn-danger-outline"}`}
           disabled={busy}
           onClick={() => armDelete(() => onAction(ACTIONS.del))}
         >
-          {deleteArmed ? "Click again to delete forever" : "Delete machine…"}
+          {m.provider === "ssh" ? (deleteArmed ? "Confirm detach" : "Detach host…") : deleteArmed ? "Click again to delete forever" : "Delete machine…"}
         </button>
         {deleteError ? (
           <DeleteErrorNote

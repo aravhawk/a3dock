@@ -35,7 +35,7 @@ impl MachineRuntime {
         }
         let slept_at = self.slept_at()?;
         let capture = self.cache.lock().unwrap().capture.clone().filter(|c| c.confirmed)?;
-        let gap = slept_at - (chrono::DateTime::from_timestamp_millis(capture.at)? + self.shared.a37.clock_offset());
+        let gap = slept_at - (chrono::DateTime::from_timestamp_millis(capture.at)? + self.shared.cloud.clock_offset());
         (gap >= -CLOCK_SKEW && gap <= CAPTURE_TO_STOP_MAX).then_some(capture)
     }
 
@@ -117,7 +117,7 @@ impl MachineRuntime {
             reads.into_iter().map(|(key, payload)| (key, ("projects.readFile".to_owned(), payload))).unzip();
         let answers = tokio::time::timeout_at(
             deadline,
-            upstream::call_many(&self.upstream(), requests),
+            upstream::call_many(&self.upstream()?, requests),
         )
         .await??;
         let mut cache = self.cache.lock().unwrap();
@@ -141,7 +141,7 @@ impl MachineRuntime {
         if !self.cache.lock().unwrap().streams.contains_key(&key) {
             return;
         }
-        let up = self.upstream();
+        let Ok(up) = self.upstream() else { return };
         let first = upstream::subscribe_until(&up, TAG, json!({}), CAPTURE_BUDGET, |list| Some(list.clone()));
         let list = tokio::time::timeout_at(deadline, first).await;
         let mut cache = self.cache.lock().unwrap();
@@ -156,7 +156,7 @@ impl MachineRuntime {
     /// A read of the machine's orchestration state over HTTP.
     async fn orchestration_get(&self, path: &str) -> Result<reqwest::Response> {
         let res = self
-            .t3(reqwest::Method::GET, &format!("/api/orchestration/{path}"))
+            .t3(reqwest::Method::GET, &format!("/api/orchestration/{path}"))?
             .header("x-t3-orchestration-protocol", "2")
             .timeout(Duration::from_secs(30))
             .send()

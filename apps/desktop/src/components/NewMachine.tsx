@@ -1,3 +1,4 @@
+import { currentProvider, sizeSpecs, type LaunchOptions } from "../cloud";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import type { SizeId, UiState } from "../types";
 import { cleanName, hourly, money, NAME_RE, shortDate, sizeOf, suggestName } from "../machine";
@@ -10,6 +11,7 @@ export interface NewMachineChoice {
   size: SizeId;
   template: boolean;
   projects: string[];
+  options: LaunchOptions;
 }
 
 interface Props {
@@ -19,6 +21,15 @@ interface Props {
 }
 
 export function NewMachine({ state, onCreate, onBack }: Props) {
+  const provider = currentProvider(state);
+  const caps = provider.capabilities;
+  const [source, setSource] = useState(state.catalog.active);
+  const [custom, setCustom] = useState("");
+  const [secrets, setSecrets] = useState("");
+  const [gpu, setGpu] = useState("");
+  const image = source === "@custom" ? custom.trim() : source;
+  const specs = sizeSpecs[provider.id];
+  const showSize = caps.resize || (specs && !(image && ["daytona", "blaxel"].includes(provider.id)));
   const taken = state.machines.map((m) => m.name);
   const [name, setName] = useState(() => suggestName(taken));
   const [size, setSize] = useState<SizeId>("small");
@@ -27,7 +38,7 @@ export function NewMachine({ state, onCreate, onBack }: Props) {
   const projects = useLocalProjects();
   const [picked, setPicked] = useState<string[]>([]);
   const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
-  const rate = sizeOf(state.sizes, size)?.hourly;
+  const rate = caps.resize ? sizeOf(state.sizes, size)?.hourly : undefined;
 
   useEffect(() => {
     input.current?.select();
@@ -39,16 +50,22 @@ export function NewMachine({ state, onCreate, onBack }: Props) {
       ? "Start with a letter or number"
       : taken.includes(name)
         ? "You already have a machine with this name"
+        : source === "@custom" && !image ? "Enter a template reference"
         : null;
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!problem) onCreate({ name, size, template: fromTemplate && !!state.template, projects: picked });
+    if (!problem) onCreate({
+      name, size: showSize ? size : "small", template: fromTemplate && !!state.template, projects: picked,
+      options: { template: image, secrets: secrets.trim().split(/[\s,]+/).filter(Boolean), gpu },
+    });
   };
 
   return (
     <form className="view" onSubmit={submit}>
-      <SubHeader title="New machine" onBack={onBack} />
+      <SubHeader title={provider.id === "ssh" ? "Attach host" : "New machine"} onBack={onBack}>
+        <span className="badge provider-badge">{provider.name}</span>
+      </SubHeader>
       <div className="view-body">
         <div className="field">
           <label className="section-title" htmlFor="machine-name">
@@ -70,19 +87,47 @@ export function NewMachine({ state, onCreate, onBack }: Props) {
           </span>
         </div>
 
-        <fieldset className="field">
+        {provider.template && <label className="field">
+          <span className="section-title">Template</span>
+          <select className="input" value={source} onChange={(e) => setSource(e.target.value)}>
+            <option value="">Provider default</option>
+            {state.catalog.images.map((i) => <option key={i.reference} value={i.reference}>{i.name}</option>)}
+            <option value="@custom">Use another image…</option>
+          </select>
+        </label>}
+        {source === "@custom" && <label className="field">
+          <span className="section-title">{provider.template}</span>
+          <input className="input mono" value={custom} autoComplete="off" onChange={(e) => setCustom(e.target.value)} />
+          {provider.id === "instabox" && <span className="hint">Prefix a snapshot ID with “snapshot:”.</span>}
+        </label>}
+        {caps.secretProxy && <label className="field">
+          <span className="section-title">Org Secrets (optional)</span>
+          <input className="input mono" placeholder="SECRET_NAME, OTHER_NAME" value={secrets} autoComplete="off"
+            pattern="[A-Za-z0-9_, ]*" title="Enter secret names only" onChange={(e) => setSecrets(e.target.value)} />
+          <span className="hint">Names only. InstaBox supplies the values through its proxy.</span>
+        </label>}
+        {caps.gpu && <label className="field">
+          <span className="section-title">GPU</span>
+          <select className="input" value={gpu} onChange={(e) => setGpu(e.target.value)}>
+            <option value="">CPU only</option>
+            {["T4", "L4", "A10G", "A100", "H100"].map((model) => <option key={model}>{model}</option>)}
+          </select>
+        </label>}
+        {showSize && <fieldset className="field">
           <legend className="section-title">Size</legend>
           <div className="sizes" role="radiogroup">
             {state.sizes.map((s) => (
               <label key={s.id} className={`card size${size === s.id ? " is-on" : ""}`}>
                 <input type="radio" name="size" value={s.id} checked={size === s.id} onChange={() => setSize(s.id)} />
-                <span className="size-name capitalize">{s.id}</span>
-                <span className="size-spec">{s.spec}</span>
-                <span className="size-price">{hourly(s.hourly)} awake</span>
+                {specs ? <span className="size-name">{specs[s.id === "small" ? 0 : 1]}</span> : <>
+                  <span className="size-name capitalize">{s.id}</span>
+                  <span className="size-spec">{s.spec}</span>
+                  <span className="size-price">{hourly(s.hourly)} awake</span>
+                </>}
               </label>
             ))}
           </div>
-        </fieldset>
+        </fieldset>}
 
         {state.template ? (
           <label className="card line is-toggle">
@@ -138,16 +183,16 @@ export function NewMachine({ state, onCreate, onBack }: Props) {
               />
             </div>
           </div>
-          <span className="hint">Cloned from git once it's up, .env files included.</span>
+          <span className="hint">Includes the current branch, local commits and .env files. Other uncommitted changes stay here.</span>
         </fieldset>
       </div>
       <div className="view-foot">
         <p className="foot-note">
-          {rate === undefined ? "" : `${hourly(rate)} while awake · `}disk {money(state.diskMonthlyPerGb)}/GB a month, also
-          while asleep
+          {rate === undefined ? provider.idleCost :
+            hourly(rate) + " while awake · Disk " + money(state.diskMonthlyPerGb) + "/GB monthly, including sleep"}
         </p>
         <button type="submit" className="btn btn-primary btn-lg" disabled={!!problem}>
-          Create machine
+          {provider.id === "ssh" ? "Attach host" : "Create machine"}
         </button>
       </div>
     </form>

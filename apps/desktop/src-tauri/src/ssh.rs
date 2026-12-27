@@ -58,6 +58,7 @@ pub fn hostname() -> String {
 #[derive(Clone, Debug)]
 pub struct Ssh {
     client: Client,
+    account: Option<String>,
     /// `<app data dir>/ssh`: the keypair.
     dir: PathBuf,
     /// Where `open_terminal` writes its scripts.
@@ -74,6 +75,7 @@ impl Ssh {
         let exe = std::env::current_exe().context("finding this app's executable")?;
         Ok(Self {
             client,
+            account: None,
             dir: app_data_dir.join("ssh"),
             data_dir: app_data_dir.to_owned(),
             tunnel_exe: exe,
@@ -82,6 +84,11 @@ impl Ssh {
     }
 
     /// Tunnels through `exe tunnel %h` instead, for a binary other than the app (tests, examples).
+    pub(crate) fn with_account(mut self, account:&str) -> Self {
+        self.account=(account!="default").then(||account.to_owned());
+        self
+    }
+
     pub fn with_tunnel_exe(mut self, exe: PathBuf) -> Self {
         self.tunnel_exe = exe;
         self
@@ -142,7 +149,8 @@ impl Ssh {
     /// character.
     fn proxy_command(&self) -> String {
         let exe = self.tunnel_exe.to_string_lossy().replace('%', "%%");
-        format!("{} tunnel %h", shell_quote(&exe))
+        let account = self.account.as_ref().map(|a|format!(" {}",shell_quote(a))).unwrap_or_default();
+        format!("{} tunnel %h{account}", shell_quote(&exe))
     }
 
     /// The options every connection takes, then the host.
@@ -502,7 +510,9 @@ pub fn tunnel_main(args: &[std::ffi::OsString]) -> i32 {
     let run = || -> Result<()> {
         let host = args.first().and_then(|h| h.to_str()).ok_or_else(|| anyhow!("usage: t337 tunnel <instance-id>.agent37.app"))?;
         let id = instance_id_from_host(host).ok_or_else(|| anyhow!("{host} is not an Agent37 instance host"))?;
-        let key = KeyStore::new(&keychain::app_data_dir()?)
+        let mut profile = crate::cloud::Profile::legacy();
+        if let Some(account)=args.get(1).and_then(|a|a.to_str()) {profile.account=account.into();}
+        let key = KeyStore::for_profile(&keychain::app_data_dir()?,&profile)?
             .key()?
             .ok_or_else(|| anyhow!("no Agent37 key: set one up in t337 first"))?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;

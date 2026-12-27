@@ -8,6 +8,7 @@
 //   ?projects=0|error                 T3 Code has no projects with a remote / listing them fails
 // A key starting with "sk_live_" is accepted; "sk_live_other…" is another workspace's (needs confirm).
 import type { Backend } from "./api";
+import { accountId, APP_NAME, defaultProfile, providers, providerFor, type Profile, type ProviderId } from "./cloud";
 import { OTHER_WORKSPACE } from "./types";
 import type {
   BaseEnvStep,
@@ -44,6 +45,8 @@ const disk = (usedGb: number, sizeGb: number, warning: NonNullable<MachineView["
 });
 
 const machine = (m: Seed): MachineView => ({
+  provider: "agent37",
+  budgetWarning: null, sleepWarning: null, monthCost: null,
   wakeError: null,
   countdown: null,
   ...agents(true),
@@ -254,19 +257,44 @@ function seed(): UiState {
         : seedMachines();
   const setup = (params.get("setup") as Setup | null) ?? "ready";
   const baseEnv = params.get("baseEnv");
+  const provider = providers.find((p) => p.id === params.get("provider")) ?? providers[0];
+  const profile = defaultProfile(provider.id, []);
+  const configured = setup === "ready" || setup === "installT3";
+  const preview = params.has("warning");
+  for (const [index, m] of machines.entries()) {
+    m.provider = provider.id;
+    m.monthCost = provider.capabilities.billingAndCost ? [2.14, 0.43, 4.27][index] ?? null : null;
+    if (!provider.capabilities.autoSleep) { m.state = "idle"; m.countdown = null; m.detail = "Running"; }
+    if (!provider.capabilities.diskResize) m.disk = null;
+    if (preview && !index) {
+      m.state = "idle";
+      m.detail = "Waiting for sleep confirmation";
+      m.sleepWarning = "Sleep unconfirmed. This machine may still be billing.";
+    }
+  }
+  const profiles: Profile[] = configured ? [profile] : [];
+  for (const other of params.get("accounts")?.split(",") ?? []) {
+    if (providers.some((p) => p.id === other) && other !== provider.id) profiles.push(defaultProfile(other as ProviderId, []));
+  }
+  const saved = provider.capabilities.templateBuilder && params.has("template");
   return {
     setup,
+    providers, appName: APP_NAME, oauthClientId: null, activeProfile: configured ? profile : null,
+    accounts: profiles.map((profile,i) => ({ profile, machines: i ? 0 : machines.length, awake: i ? 0 : machines.filter((m) => m.state === "working" || m.state === "idle").length, warnings: !i && preview ? 1 : 0, ready: true })),
+    catalog: { active: saved ? "sample" : "", draft: null,
+      images: saved ? [{ name: "Web development", reference: "sample", source: null, savedAt: Date.now() / 1000 }] : [] },
+    templateBusy: false,
     setupBusy: params.get("busy") === "1",
-    account: setup === "apiKey" || setup === "starting" ? null : { ...ACCOUNT },
+    account: provider.capabilities.wallet && configured ? { ...ACCOUNT } : null,
     machines,
     costs: { today: 0.21, month: 6.84 },
-    settings: { startAtLogin: true },
+    settings: { startAtLogin: true, idleMinutes: 3, sleepOnLimit: true, monthlyLimit: null, hourlyRate: null, machineLimits: {} },
     sizes: [
       { id: "small", spec: "2 vCPU · 4 GB", hourly: HOURLY.small },
       { id: "large", spec: "4 vCPU · 8 GB", hourly: HOURLY.large },
     ],
     diskMonthlyPerGb: 0.08,
-    template: params.get("template") === "1" ? { ...TEMPLATE } : null,
+    template: provider.capabilities.baseEnv && params.get("template") === "1" ? { ...TEMPLATE } : null,
     baseEnv: baseEnv ? baseEnvSeed(baseEnv) : null,
     mcp: params.get("mcp") === "mixed" ? { claudeCode: true, codex: null } : { claudeCode: false, codex: false },
   };
@@ -322,30 +350,93 @@ export function mockBackend(): Backend {
     state.setup = setupOrder[setupOrder.indexOf(state.setup) + 1] ?? "ready";
   };
 
+  const synced = new Set<string>();
+  const workspaces = new Map<string, UiState>();
+  const switchTo = (profile: Profile) => {
+    if (state.activeProfile) workspaces.set(accountId(state.activeProfile), structuredClone(state));
+    const workspace = workspaces.get(accountId(profile));
+    const next = workspace ?? {
+      ...seed(), machines: [], account: providerFor(profile.provider).capabilities.wallet ? { ...ACCOUNT } : null,
+      costs: { today: 0, month: 0 }, catalog: { active: "", draft: null, images: [] }, template: null, baseEnv: null,
+    };
+    state = { ...next, setup: state.setup, activeProfile: profile, accounts: state.accounts };
+  };
+
   const handlers: { [C in CommandName]: (a: CommandArgs<C>) => Promise<unknown> } = {
     get_state: async () => structuredClone(state),
 
-    async set_api_key({ key, confirm }) {
-      await wait(900);
-      if (!key.startsWith("sk_live_")) throw "Agent37 doesn't accept this key. Copy it again from the dashboard.";
-      if (key.startsWith("sk_live_other") && !confirm) {
-        throw `${OTHER_WORKSPACE}. Keep your current key to go on using them, or use this one anyway: they stay listed, and come back with a key for their workspace.`;
+    async set_api_key({ key, profile, confirm }) {
+      await wait(350);
+      if (profile.provider === "agent37" && !key.startsWith("sk_live_")) throw "Agent37 doesn't accept this key. Copy it again from the dashboard.";
+      if (profile.provider === "agent37" && key.startsWith("sk_live_other") && !confirm) {
+        throw OTHER_WORKSPACE + ". Keep your current key or confirm to continue.";
       }
-      state.account = { ...ACCOUNT };
+      if (!state.accounts.some((a) => accountId(a.profile) === accountId(profile))) {
+        state.accounts.push({ profile, machines: 0, awake: 0, warnings: 0, ready: true });
+      }
+      switchTo(profile);
       nextSetup();
       emit();
     },
 
-    async clear_api_key() {
-      await wait(500);
-      state.setup = "apiKey";
-      state.account = null;
+    async select_account({ id }) {
+      const account = state.accounts.find((a) => accountId(a.profile) === id);
+      if (!account) throw "Unknown account";
+      switchTo(account.profile);
       emit();
     },
 
+    async clear_api_key() {
+      const old = state.activeProfile;
+      state.accounts = state.accounts.filter((a) => !old || accountId(a.profile) !== accountId(old));
+      if (state.accounts.length) switchTo(state.accounts[0].profile);
+      else { state.setup = "apiKey"; state.account = null; state.activeProfile = null; }
+      emit();
+    },
+
+    async template_action({ request }) {
+      const catalog = state.catalog;
+      switch (request.action) {
+        case "start":
+          catalog.draft = { id: "setup", tag: "draft", name: request.name, prepared: true, tools: request.tools,
+            lastOpen: Date.now() / 1000, paused: false, cleanup: false, warning: false };
+          break;
+        case "open": if (catalog.draft) catalog.draft.paused = false; break;
+        case "pause": if (catalog.draft) catalog.draft.paused = true; break;
+        case "save":
+          if (!catalog.draft) throw "No draft";
+          catalog.active = "image-" + Date.now();
+          catalog.images.push({ reference: catalog.active, name: catalog.draft.name, source: null, savedAt: Date.now() / 1000 });
+          catalog.draft = null;
+          break;
+        case "discard": catalog.draft = null; break;
+        case "select": catalog.active = request.reference; break;
+      }
+      emit();
+    },
+    async developer_targets() {
+      return state.accounts.flatMap(({ profile }) => {
+        const account = accountId(profile);
+        const active = state.activeProfile && accountId(state.activeProfile) === account;
+        const images = active ? state.catalog.images : workspaces.get(account)?.catalog.images ?? [];
+        return [...images, { name: "Default image", reference: "" }].map(({ name, reference }) =>
+          ({ name, target: { account, reference }, enabled: synced.has(account + "/" + reference) }));
+      });
+    },
+    async sync_developer({ targets, settings }) {
+      for (const t of targets) {
+        const id = t.account + "/" + t.reference;
+        if (settings) synced.add(id); else synced.delete(id);
+      }
+      return targets.length;
+    },
+    async git_identity() { return ["Sample", "sample@example.invalid"]; },
+    async listening_ports() { return [3000, 5173]; },
+    async open_preview() {},
+
     async create_machine({ name, size, template, projects }) {
       if (state.machines.some((m) => m.name === name)) throw `a machine called "${name}" already exists`;
-      const row = machine({ id: "", name, size, state: "creating", detail: "Creating the machine…", paired: false, disk: null, github: null });
+      const row = machine({ provider: state.activeProfile?.provider ?? "agent37", id: "", name, size, state: "creating", detail: "Creating the machine…", paired: false, disk: null, github: null });
       state.machines = [...state.machines, row];
       emit();
       const progress = ["Creating the machine…", "Installing T3 Code…", "Starting T3 Code…", "Asking T3 Code to add it…"];
@@ -504,7 +595,7 @@ export function mockBackend(): Backend {
       return {
         id,
         costToday,
-        costMonth: extra.month + costToday,
+        costMonth: m.monthCost ?? extra.month + costToday,
         awakeSecsToday: awake,
         createdAt: Math.floor(Date.now() / 1000) - extra.days * 86400,
       };

@@ -24,36 +24,43 @@ use crate::process::command;
 use tokio::sync::OnceCell;
 
 pub const MCP_PORT: u16 = 47730;
-const NAME: &str = "t337";
+const NAME: &str = crate::branding::NAME;
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Longer calls answer early and finish in the background, staying under clients' tool
 /// timeouts (Codex: 60 s).
 const WAIT: Duration = Duration::from_secs(40);
 
-const INSTRUCTIONS: &str = "t337 runs remote T3 Code machines (Agent37 VMs) for the user. \
-Machines sleep on their own when no agent works and wake when used, in about a second; the user pays per minute awake, \
-and for their disks while asleep. \
-Address a machine by its name or id from list_machines. \
-add_project puts one of the user's projects on a machine, as T3 Code's own \"Add to another machine\" \
-does. Each machine is also a linked environment of the user's T3 Code (t3_environment_links lists it): \
-work there with T3's own tools and that environmentId, e.g. delegate_task or t3_thread_launch.";
+const INSTRUCTIONS: &str = "Manage remote T3 Code machines. list_machines gives account IDs, current machines, \
+capabilities, sleep behavior and cost information. Pass account to address a different connected workspace. \
+Use machine name or ID within that account. Check capabilities before requesting sleep or resizing. \
+A linked machine is also available to T3 Code as an environment.";
 
 pub fn url() -> String {
     format!("http://127.0.0.1:{MCP_PORT}/mcp")
 }
 
-pub async fn serve(app: Arc<App>) -> Result<()> {
+pub async fn serve(app: Arc<App>) -> Result<()> { listen(app).await }
+
+pub async fn serve_fleet(fleet: Arc<crate::fleet::Fleet>) -> Result<()> { listen(fleet).await }
+
+async fn listen<T:Tools>(tools:Arc<T>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", MCP_PORT))
         .await
         .with_context(|| format!("listening on port {MCP_PORT}"))?;
-    axum::serve(listener, router(app)).await?;
+    axum::serve(listener, router(tools)).await?;
     Ok(())
 }
 
 /// What `tools/call` runs; a trait so the protocol is testable without a real app.
 trait Tools: Send + Sync + 'static {
     fn call(self: Arc<Self>, call: Call) -> impl Future<Output = Result<String>> + Send;
+    fn scoped(self: Arc<Self>, account:Option<String>, call:Call) -> impl Future<Output=Result<String>> + Send {
+        async move {
+        if account.is_some() {bail!("This server manages a single account.");}
+        self.call(call).await
+        }
+    }
 }
 
 /// `tools/call` params: the tool's name and its arguments.
@@ -121,12 +128,13 @@ fn from_local_process(headers: &HeaderMap) -> bool {
 async fn dispatch<T: Tools>(tools: Arc<T>, request: Value) -> Option<Value> {
     let id = request.get("id")?.clone();
     let params = request.get("params").cloned().unwrap_or(Value::Null);
+    let account = params["arguments"]["account"].as_str().map(str::to_owned);
     let result = match request["method"].as_str().unwrap_or_default() {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_list() })),
         "tools/call" => match parse_call(params) {
-            Ok(call) => Ok(match tools.call(call).await {
+            Ok(call) => Ok(match tools.scoped(account,call).await {
                 Ok(text) => content(text, false),
                 Err(e) => content(format!("{e:#}"), true),
             }),
@@ -171,10 +179,10 @@ fn tool_list() -> Value {
     let sizes = crate::machine::provision::sizes();
     let size = |description: &str| {
         let ids: Vec<&str> = sizes.iter().map(|s| s.id).collect();
-        let specs: Vec<String> = sizes.iter().map(|s| format!("{}: {}, ${:.4}/h awake", s.id, s.spec, s.hourly)).collect();
-        json!({ "type": "string", "enum": ids, "description": format!("{description} ({})", specs.join("; ")) })
+        json!({ "type":"string", "enum":ids, "description":format!("{description}. Exact resources and pricing depend on the provider.") })
     };
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+    let tool = |name: &str, description: &str, mut properties: Value, required: &[&str]| {
+        properties["account"]=json!({"type":"string","description":"Provider/account ID from list_machines. Defaults to the selected account."});
         json!({
             "name": name,
             "description": description,
@@ -368,6 +376,24 @@ impl Call {
     }
 }
 
+impl Tools for crate::fleet::Fleet {
+    async fn call(self:Arc<Self>,call:Call)->Result<String> {self.scoped(None,call).await}
+
+    async fn scoped(self:Arc<Self>, account:Option<String>,call:Call)->Result<String> {
+        let app=self.app(account.as_deref())?;
+        let listing=matches!(call,Call::ListMachines{});
+        let result=app.call(call).await?;
+        if !listing {return Ok(result);}
+        let mut response:Value=serde_json::from_str(&result)?;
+        response["accounts"]=json!(self.accounts().iter().map(|a|json!({
+            "id":a.profile.id(),"provider":a.profile.provider,"machines":a.machines,"awake":a.awake,
+            "billingWarnings":a.warnings,"ready":a.ready,
+        })).collect::<Vec<_>>());
+        response["account"]=json!(account.or_else(||self.active().map(|p|p.id())));
+        Ok(response.to_string())
+    }
+}
+
 impl Tools for App {
     async fn call(self: Arc<Self>, call: Call) -> Result<String> {
         let pending = call.pending();
@@ -392,12 +418,12 @@ impl Tools for App {
 async fn run(app: &Arc<App>, call: Call) -> Result<String> {
     Ok(match call {
         Call::ListMachines {} => {
-            let (base_env, template) = app.base_env().view();
-            json!({ "machines": app.views(), "costs": app.costs(), "untracked": app.untracked(), "template": template, "baseEnv": base_env })
+            let (base_env, template) = app.base_env().map(|e| e.view()).unwrap_or_default();
+            json!({ "provider": app.provider().id().info(), "catalog":app.templates.view(), "machines": app.views(), "costs": app.costs(), "untracked": app.untracked(), "template": template, "baseEnv": base_env })
                 .to_string()
         }
         Call::CreateMachine { name, size, template, projects } => {
-            let template = template.unwrap_or(app.template().is_some());
+            let template = template.unwrap_or(app.has_template());
             let m = app.create_machine(&name, size.as_deref().unwrap_or("small"), template, projects).await?;
             format!(
                 "Created {} ({}). T3 Code now asks the user to add it as a backend; tell them to confirm.",
@@ -449,7 +475,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             format!("GitHub is signed in on {}.", m.record().name)
         }
         Call::OpenTerminal { machine } => {
-            app.open_terminal(&machine)?;
+            app.open_terminal(&machine).await?;
             format!("Opened a terminal on {machine}.")
         }
         Call::TurnOnConnect { machine } => {

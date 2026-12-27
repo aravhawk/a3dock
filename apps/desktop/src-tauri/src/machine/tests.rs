@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::agent37::fake::{ExecReply, FakeAgent37, FAKE_KEY};
-use crate::agent37::{Endpoints, ExecResult, Resources};
+use crate::agent37::{Client, Endpoints, ExecResult, Resources, KEY_HEADER};
 use axum::extract::ws::{Message as WsMsg, WebSocketUpgrade};
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -234,8 +234,9 @@ pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str,
     let a37 = client(&fake, &url);
     let (events_tx, events) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
-        ssh: Ssh::new(a37.clone(), &dir).unwrap(),
-        a37,
+        ssh: Some(Ssh::new(a37.clone(), &dir).unwrap()),
+        cloud: a37.into(),
+        spend: Default::default(),
         app_tag: "t337-test".into(),
         t3: desktop(&dir, desktop_version),
         settings: RwLock::new(Settings::default()),
@@ -440,7 +441,7 @@ async fn a_fast_laptop_clock_keeps_the_capture() {
     h.set_status(drained);
     let run = tokio::spawn(h.machine.clone().run());
     until("asleep", 10, || h.machine.power() == Power::Stopped).await;
-    let offset = h.machine.shared.a37.clock_offset().num_seconds();
+    let offset = h.machine.shared.cloud.clock_offset().num_seconds();
     assert!((-122..=-118).contains(&offset), "{offset}");
     assert!(h.machine.fresh_capture().is_some(), "the capture holds");
     run.abort();
@@ -677,7 +678,7 @@ async fn the_disk_grows_while_idle_and_warns_once() {
     assert_eq!(h.machine.power(), Power::Running);
 
     // At the most a machine gets: no more growth, and the user is told once.
-    let resized = h.machine.shared.a37.resize(&id, &crate::agent37::Resize { disk: Some(30), ..Default::default() }).await;
+    let resized = h.machine.shared.cloud.resize(&id, &crate::agent37::Resize { disk: Some(30), ..Default::default() }).await;
     resized.unwrap();
     h.machine.refresh_power().await.unwrap();
     h.machine.refresh_power().await.unwrap();

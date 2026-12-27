@@ -1,15 +1,15 @@
 import type { UiState } from "../types";
 import { money } from "../machine";
 
-export function Costs({ costs, account }: { costs: UiState["costs"]; account: UiState["account"] }) {
+export function Costs({ costs, account, estimated }: { estimated: boolean; costs: UiState["costs"]; account: UiState["account"] }) {
   return (
     <footer className="costs" aria-label="Costs">
       <div className="stat">
-        <span className="stat-label">Today</span>
+        <span className="stat-label">{estimated ? "Est. today" : "Today"}</span>
         <span className="stat-value">{money(costs.today)}</span>
       </div>
       <div className="stat">
-        <span className="stat-label">This month</span>
+        <span className="stat-label">{estimated ? "Est. month" : "This month"}</span>
         <span className="stat-value">{money(costs.month)}</span>
       </div>
       {account ? (

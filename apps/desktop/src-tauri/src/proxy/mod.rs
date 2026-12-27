@@ -6,6 +6,7 @@ pub mod cache;
 pub mod classify;
 pub mod link;
 pub mod media;
+pub mod preview;
 pub mod session;
 pub mod threads;
 pub mod upstream;
@@ -367,26 +368,26 @@ async fn relay(m: &MachineRuntime, parts: Parts, body: Body, route: Relay) -> Re
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let send = || {
-        let mut rb = m.edge(parts.method.clone(), crate::machine::provision::T3_PORT, &route.target).body(body.clone());
+    let send = || async {
+        let mut rb = m.edge(parts.method.clone(), crate::machine::provision::T3_PORT, &route.target)?.body(body.clone());
         for (k, v) in &parts.headers {
             // The credential is the route's, and the body's length is what is sent here.
             let replaced = k == header::AUTHORIZATION || k == header::CONTENT_LENGTH;
-            if !replaced && !HOP_BY_HOP.contains(&k.as_str()) {
+            if !replaced && !HOP_BY_HOP.contains(&k.as_str()) && crate::cloud::forward_header(k.as_str()) {
                 rb = rb.header(k, v);
             }
         }
         if let Some(authorization) = &route.authorization {
-            rb = rb.header(header::AUTHORIZATION, authorization);
+            rb = rb.header(m.auth_header(), authorization);
         }
-        rb.send()
+        Ok::<_,anyhow::Error>(rb.send().await?)
     };
     let first = send().await;
     // Maybe never reached T3: the edge answers for a machine whose T3 doesn't (booting, a
     // gateway error). If it fell asleep since the last poll, wake it and send once more.
     let unreached = match &first {
         Ok(r) => matches!(r.status(), StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT),
-        Err(e) => e.is_connect(),
+        Err(e) => e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect()),
     };
     let res = if unreached && !matches!(m.refresh_power().await, Ok(Power::Running)) {
         if let Err(res) = wake(m, route.wake, &route.target).await {

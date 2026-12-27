@@ -4,7 +4,7 @@
 
 mod edge;
 mod error;
-mod exec;
+pub(crate) mod exec;
 mod job;
 pub mod pricing;
 mod types;

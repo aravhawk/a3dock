@@ -19,8 +19,9 @@
 // it asks Agent37 for a one-shot cron shortly before, which wakes the VM (only VMs made from a
 // workspace template accept crons; the status says so, and the laptop then wakes it itself).
 
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { readdirSync, readFileSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { availableParallelism, homedir } from "node:os";
@@ -171,6 +172,7 @@ const DUE_SOON_MS = 5 * 60_000;
 const OVERDUE_MS = 2 * 60_000;
 /** When T3 next starts work on its own, ms since epoch; null for never. A cron or t337 wakes the machine for it. */
 let nextDueAt = null;
+let rateLimitedUntil = null;
 const dueSoon = () => nextDueAt !== null && nextDueAt - Date.now() < DUE_SOON_MS;
 
 // Events only a person causes, from any client: T3 Code through t337, but also a phone or
@@ -212,12 +214,14 @@ function readT3State() {
     };
     const recovering = `FROM orchestration_v2_projection_threads
       WHERE deleted_at IS NULL AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1`;
+    const resets = times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`).filter((t) => Number.isFinite(t) && t > Date.now());
+    rateLimitedUntil = resets.length ? Math.min(...resets) : null;
     const due = [
       // Parsed here, not compared as text: T3 notes expanded years sort first.
       ...times(`SELECT next_run_at AS t FROM scheduled_tasks
         WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'`),
       ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending'`),
-      ...times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`),
+      ...resets,
       ...times(`SELECT json_extract(payload_json, '$.snoozedUntil') AS t ${recovering}`),
       Number(readFileSafe(TEST_DUE_PATH).trim() || NaN),
     ].filter((t) => Number.isFinite(t) && Date.now() - t < OVERDUE_MS);
@@ -517,6 +521,7 @@ async function ping() {
 }
 
 function pingIfDue() {
+  if (config.portable) return;
   if (phase !== "drained" && Date.now() - (keepalive.lastPingAt ?? 0) >= PING_EVERY_MS) ping();
 }
 
@@ -565,7 +570,7 @@ function cronSchedule(ms) {
 
 /** The minute the cron should fire, or null for none: going to sleep with work due later. */
 function wantedCron() {
-  if (phase === "active" || nextDueAt === null) return null;
+  if (config.budgetHold || phase === "active" || nextDueAt === null) return null;
   const at = Math.floor((nextDueAt - CRON_LEAD_MS) / 60_000) * 60_000;
   // Due sooner, it holds the machine up instead (dueSoon).
   return at > Date.now() + 60_000 ? at : null;
@@ -573,6 +578,7 @@ function wantedCron() {
 
 /** Makes the cron match wantedCron(): one at a time. */
 function syncCron() {
+  if (config.portable) return;
   cronSync ??= reconcileCron()
     .catch((e) => {
       wakeCron.state = "failed";
@@ -642,9 +648,13 @@ async function tick() {
   pingIfDue();
   sampleCpu();
   await refreshWorking();
-  if (!held()) {
+  if (!held() && config.canSleep !== false) {
     const idleMs = now - lastActivityAt;
-    if (phase === "active" && idleMs >= config.sleepAfterSecs * 1000) drain();
+    // Long usage resets can be hours away. Keep the busy and hold checks above, then
+    // drain after a short grace so a reset never cuts off another thread or build.
+    const waiting = config.sleepOnLimit !== false && rateLimitedUntil > now + CRON_LEAD_MS;
+    const idleSecs = waiting ? Math.min(30, config.sleepAfterSecs) : config.sleepAfterSecs;
+    if (phase === "active" && (config.budgetHold || idleMs >= idleSecs * 1000)) drain();
     else if (phase === "draining" && drainStartedAt === drainBefore && (acked || now - drainStartedAt >= DRAIN_GRACE_MS)) {
       // The cron goes in before the pings stop: the app may sleep the VM as soon as it reads "drained".
       await syncCron();
@@ -695,6 +705,9 @@ function status() {
     keepAwakeSecs: Number.isFinite(keepAwakeUntil) ? Math.max(0, Math.ceil((keepAwakeUntil - Date.now()) / 1000)) : 0,
     idleSecs: Math.floor((Date.now() - lastActivityAt) / 1000),
     sleepAfterSecs: config.sleepAfterSecs,
+    sleepOnLimit: config.sleepOnLimit !== false,
+    budgetHold: Boolean(config.budgetHold),
+    rateLimitedUntil,
     idleTimeoutSecs: config.idleTimeoutSecs,
     nextDueAt,
     workDue: dueSoon(),
@@ -713,6 +726,7 @@ function status() {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let body = "";
+    req.setEncoding("utf8");
     req.on("data", (c) => {
       body += c;
       if (body.length > 64_000) req.destroy();
@@ -739,6 +753,43 @@ const server = createServer(async (req, res) => {
     if (req.method === "GET" && req.url === "/status?fresh") {
       // The delete guard: agents as of now, not as of the last tick.
       await refreshWorking();
+      return reply(200, status());
+    }
+    // The desktop stages this one-use installer only for an opted-in, new
+    // machine. Claim it atomically. Error text, the body and CLI output are private.
+    if (req.method === "POST" && req.url === "/developer") {
+      const installer = join(DIR, "developer.once.mjs");
+      try {
+        renameSync(join(DIR, "developer.mjs"), installer);
+      } catch {
+        return reply(404);
+      }
+      try {
+        const body = await readBody(req);
+        const ok = await new Promise((resolve) => {
+          const child = spawn(process.execPath, [installer], { stdio: ["pipe", "ignore", "ignore"], timeout: 100000 });
+          child.on("error", () => resolve(false));
+          child.on("exit", (code) => resolve(code === 0));
+          child.stdin.on("error", () => resolve(false));
+          child.stdin.end(body);
+        });
+        return reply(ok ? 204 : 422);
+      } catch {
+        return reply(400);
+      } finally {
+        rmSync(installer, { force: true });
+      }
+    }
+    if (req.method === "POST" && req.url === "/policy") {
+      const { sleepAfterSecs, sleepOnLimit, budgetHold } = JSON.parse(await readBody(req));
+      if (!Number.isInteger(sleepAfterSecs) || sleepAfterSecs < 60 || sleepAfterSecs > 86400 ||
+          typeof sleepOnLimit !== "boolean" || typeof budgetHold !== "boolean") {
+        return reply(400, { error: "Invalid idle policy" });
+      }
+      const updated = { ...config, sleepAfterSecs, sleepOnLimit, budgetHold };
+      writeFileSync(CONFIG_PATH + ".policy", JSON.stringify(updated), { mode: 0o600 });
+      renameSync(CONFIG_PATH + ".policy", CONFIG_PATH);
+      Object.assign(config, updated);
       return reply(200, status());
     }
     if (req.method === "POST" && req.url === "/activity") {
@@ -826,7 +877,9 @@ async function loop() {
   setTimeout(loop, TICK_MS);
 }
 
-server.listen(PORT, "0.0.0.0", () => log(`watchdog on ${PORT}, sleep after ${config.sleepAfterSecs}s`));
-keepaliveServer.listen(KEEPALIVE_PORT, "0.0.0.0");
-deleteLeftoverCrons();
+server.listen(PORT, config.portable ? "127.0.0.1" : "0.0.0.0", () => log(`watchdog on ${PORT}, sleep after ${config.sleepAfterSecs}s`));
+if (!config.portable) {
+  keepaliveServer.listen(KEEPALIVE_PORT, "0.0.0.0");
+  deleteLeftoverCrons();
+}
 loop();

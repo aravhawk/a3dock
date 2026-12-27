@@ -11,7 +11,9 @@ set -euo pipefail
 [ $# = 6 ] || { echo "usage: provision.sh <t3-version|-> <sleep-after-secs> <mint:0|1> <name> <instance-id> <idle-timeout-secs>" >&2; exit 2; }
 version="$1" sleep_after="$2" mint_upstream="$3" name="$4" instance="$5" idle_timeout="$6"
 secret="${T337_SECRET:?T337_SECRET is required}"
-keepalive="${T337_KEEPALIVE_URL:?T337_KEEPALIVE_URL is required}"
+keepalive="${T337_KEEPALIVE_URL:-}"
+provider="${T337_PROVIDER:-agent37}"
+[ "$provider" != agent37 ] || [ -n "$keepalive" ] || { echo "Missing Agent37 keepalive" >&2; exit 1; }
 [[ "$sleep_after" =~ ^[0-9]+$ && "$idle_timeout" =~ ^[0-9]+$ ]] || { echo "sleep and idle timeout must be seconds" >&2; exit 2; }
 
 export HOME=/root
@@ -22,6 +24,11 @@ dir="$HOME/.t337"
 entrypoint=/usr/local/bin/agent37-entrypoint.sh
 mkdir -p "$dir" "$HOME/.t3/userdata"
 chmod 700 "$dir"
+if [ "$provider" != agent37 ]; then
+  bash "$here/portable.sh"
+  export PATH="$dir/node/bin:$PATH"
+  printf '%s\n' "$provider" >"$dir/provider"
+fi
 
 # install_if_changed SRC DST MODE: installs by rename (a running bash keeps reading the old
 # file); true if it changed.
@@ -87,7 +94,7 @@ node -e '
 # The machine's name, as other devices show it (T3 Connect, linked environments). T3 reads it
 # from here as it starts; without it, they show the instance id.
 machine_info="PRETTY_HOSTNAME=$name"
-if [ "$(cat /etc/machine-info 2>/dev/null || true)" != "$machine_info" ]; then
+if [ "$provider" != ssh ] && [ "$(cat /etc/machine-info 2>/dev/null || true)" != "$machine_info" ]; then
   printf '%s\n' "$machine_info" >/etc/machine-info
   restart_t3=1
 fi
@@ -100,7 +107,12 @@ install_if_changed "$here/watchdog.mjs" "$dir/watchdog.mjs" 600 && watchdog_chan
 install_if_changed "$here/boot.sh" "$dir/boot.sh" 700 && supervisor_changed=1
 install_if_changed "$here/tools.sh" "$dir/tools.sh" 700 || true
 bash "$dir/tools.sh" ensure-profile
-patch_entrypoint
+gateway_changed=0
+if [ "$provider" = agent37 ]; then
+  patch_entrypoint
+else
+  install_if_changed "$here/gateway.mjs" "$dir/gateway.mjs" 600 && gateway_changed=1
+fi
 
 [ "$supervisor_changed" = 0 ] || "$dir/boot.sh" stop-supervisor
 "$dir/boot.sh" start
@@ -118,16 +130,21 @@ if [ -z "$watchdog_token" ]; then
   watchdog_token="$("$t3" auth session issue --token-only --ttl 3650d --label t337-watchdog --scope orchestration:read)"
 fi
 SECRET="$secret" TOKEN="$watchdog_token" SLEEP="$sleep_after" INSTANCE="$instance" KEEPALIVE="$keepalive" \
-  IDLE="$idle_timeout" node -e '
+  PROVIDER="$provider" IDLE="$idle_timeout" node -e '
   const e = process.env;
   require("fs").writeFileSync(process.argv[1], JSON.stringify({
     secret: e.SECRET, t3Token: e.TOKEN, sleepAfterSecs: Number(e.SLEEP), instanceId: e.INSTANCE,
-    keepaliveUrl: e.KEEPALIVE, idleTimeoutSecs: Number(e.IDLE)
+    keepaliveUrl: e.KEEPALIVE, idleTimeoutSecs: Number(e.IDLE),
+    portable: e.PROVIDER !== "agent37", loopbackOnly: e.PROVIDER === "ssh", canSleep: e.T337_CAN_SLEEP !== "0"
   }, null, 2), { mode: 0o600 });
 ' "$dir/config.new"
 install_if_changed "$dir/config.new" "$config" 600 && watchdog_changed=1
 rm -f "$dir/config.new"
 [ "$watchdog_changed" = 0 ] || "$dir/boot.sh" restart-watchdog
+
+if [ "$provider" != agent37 ] && [ "$gateway_changed" = 1 ]; then
+  "$dir/boot.sh" restart-gateway
+fi
 
 upstream_token=""
 if [ "$mint_upstream" = 1 ]; then

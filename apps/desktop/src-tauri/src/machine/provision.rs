@@ -1,7 +1,8 @@
 //! Creating and upgrading machines: everything that runs on the VM goes through `provision.sh`,
 //! which is idempotent. docs/vm-protocol.md is the contract.
 
-use crate::agent37::{self, pricing, Client, Instance, NewInstance};
+use crate::agent37::{self, pricing, NewInstance};
+use crate::cloud::{Instance, Launch, LaunchOptions, Provider};
 use crate::baseenv::TemplateRecord;
 use crate::proxy::auth::random_token;
 use crate::store::Machine;
@@ -9,6 +10,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use serde::Deserialize;
 
+pub(crate) const PORTABLE_SH: &str = include_str!("portable.sh");
+pub(crate) const GATEWAY_MJS: &str = include_str!("gateway.mjs");
 const PROVISION_SH: &str = include_str!("provision.sh");
 const WATCHDOG_MJS: &str = include_str!("watchdog.mjs");
 pub const BOOT_SH: &str = include_str!("boot.sh");
@@ -32,9 +35,12 @@ const PROVISION_TIMEOUT_SECS: u64 = 600;
 /// Identifies the provisioning scripts; a machine provisioned with others gets them on wake, or
 /// in place while it runs.
 pub fn revision() -> String {
-    let scripts = [PROVISION_SH, BOOT_SH, WATCHDOG_MJS, TOOLS_SH];
-    let hash = fnv1a(scripts.iter().flat_map(|s| s.bytes()).chain(SLEEP_AFTER_SECS.to_string().bytes()));
-    format!("{hash:016x}")
+    static REVISION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let scripts = [PROVISION_SH, BOOT_SH, WATCHDOG_MJS, TOOLS_SH, PORTABLE_SH, GATEWAY_MJS];
+        let hash = fnv1a(scripts.iter().flat_map(|s| s.bytes()).chain(SLEEP_AFTER_SECS.to_string().bytes()));
+        format!("{hash:016x}")
+    });
+    REVISION.clone()
 }
 
 /// FNV-1a: stable across builds, unlike std's hasher.
@@ -116,13 +122,21 @@ fn script(s: &Setup) -> Result<String> {
 
 /// Uploads the scripts as a file (the watchdog secret must not appear in any command line) and
 /// runs `provision.sh`, once: a retried exec returns the first run's result.
-pub async fn run(a37: &Client, s: &Setup<'_>) -> Result<Provisioned> {
+pub async fn run(cloud: &Provider, s: &Setup<'_>) -> Result<Provisioned> {
     let run = format!("t337-provision-{}", random_token());
     let remote = format!("/tmp/{run}.sh");
-    a37.upload(s.instance, script(s)?.as_bytes(), &remote, 0o600).await?;
+    let mut content = script(s)?;
+    if cloud.agent37().is_none() {
+        let b64 = |s:&str| base64::engine::general_purpose::STANDARD.encode(s);
+        let extra = format!(
+            "echo {} | base64 -d > \"$d/portable.sh\"\necho {} | base64 -d > \"$d/gateway.mjs\"\nexport T337_PROVIDER={} T337_CAN_SLEEP={}\n",
+            b64(PORTABLE_SH), b64(GATEWAY_MJS), cloud.id().as_str(), u8::from(cloud.capabilities().auto_sleep));
+        content = content.replacen("T337_SECRET=", &(extra + "T337_SECRET="), 1);
+    }
+    cloud.upload(s.instance, content.as_bytes(), &remote, 0o600).await?;
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(PROVISION_TIMEOUT_SECS),
-        a37.exec_named_ok(s.instance, &format!("bash {remote}"), &run),
+        cloud.exec_named_ok(s.instance, &format!("bash {remote}"), &run),
     )
     .await
     .map_err(|_| anyhow!("provisioning the machine took over {} minutes", PROVISION_TIMEOUT_SECS / 60))??;
@@ -136,8 +150,8 @@ pub async fn run(a37: &Client, s: &Setup<'_>) -> Result<Provisioned> {
 
 /// Downloads T3 `t3_version` beside the running one, so the wake that moves the machine there
 /// only switches and restarts T3. One per wake: T3 prunes old versions only as it starts.
-pub async fn stage(a37: &Client, instance: &str, t3_version: &str) -> Result<()> {
-    a37.exec_ok(instance, &format!("/root/.t337/tools.sh stage-t3 {}", shell_word(t3_version)?)).await.map(drop)
+pub async fn stage(cloud: &Provider, instance: &str, t3_version: &str) -> Result<()> {
+    cloud.exec_ok(instance, &format!("/root/.t337/tools.sh stage-t3 {}", shell_word(t3_version)?)).await.map(drop)
 }
 
 /// Only `[A-Za-z0-9._-]` reaches the remote shell.
@@ -149,7 +163,8 @@ fn shell_word(s: &str) -> Result<&str> {
 }
 
 /// The keepalive port's public URL: made now, or read back when it exists already.
-pub async fn keepalive_url(a37: &Client, instance: &str) -> Result<String> {
+pub async fn keepalive_url(cloud: &Provider, instance: &str) -> Result<String> {
+    let Some(a37) = cloud.agent37() else { return Ok(String::new()) };
     match a37.create_public_port(instance, KEEPALIVE_PORT, Some("t337 keepalive")).await {
         Ok(port) => Ok(port.url),
         Err(e) if agent37::is_code(&e, "public_port_exists") => a37
@@ -199,17 +214,21 @@ pub fn new_instance(m: &NewMachine) -> Result<NewInstance> {
 /// half a minute, most of it T3's install. On failure after `created`, the caller deletes the
 /// instance.
 pub async fn create(
-    a37: &Client,
+    cloud: &Provider,
     m: &NewMachine<'_>,
+    options: &LaunchOptions,
     created: impl FnOnce(&Instance),
     progress: impl Fn(&str),
 ) -> Result<Machine> {
     let new = new_instance(m)?;
-    progress("Creating the VM on Agent37");
-    let instance = a37.create_instance(&new, m.machine_tag).await.context("creating the machine on Agent37")?;
+    let provider = &cloud.id().info().name;
+    progress(&format!("Creating the machine on {provider}"));
+    let request = Launch { app: m.app_tag, tag: m.machine_tag, size:m.size, options, vm:&new };
+    let instance = cloud.create(&request).await.with_context(|| format!("creating the machine on {provider}"))?;
     created(&instance);
     let id = instance.id.as_str();
-    let keepalive = keepalive_url(a37, id).await?;
+    cloud.wait_ready(&instance).await?;
+    let keepalive = keepalive_url(cloud, id).await?;
     progress("Installing T3 Code");
     let secret = random_token();
     let setup = Setup {
@@ -220,7 +239,8 @@ pub async fn create(
         keepalive_url: &keepalive,
         mint_upstream_token: true,
     };
-    let provisioned = run(a37, &setup).await?;
+    let provisioned = run(cloud, &setup).await?;
+    cloud.prepare(id).await?;
     Ok(Machine {
         id: id.to_owned(),
         name: m.name.to_owned(),
@@ -237,7 +257,7 @@ pub async fn create(
         created_at: chrono::Utc::now().timestamp(),
         next_due_at: None,
         connect: false,
-        from_template: m.template.is_some(),
+        from_template: m.template.is_some() || !options.template.is_empty(),
         github: None,
     })
 }

@@ -142,7 +142,7 @@ impl MachineRuntime {
         timeouts: Timeouts,
     ) -> Result<()> {
         self.cancellable(prepare).await?;
-        let (a37, id) = (&self.shared.a37, self.id());
+        let (a37, id) = (&self.shared.cloud, self.id());
         let mut job = a37.start_job(&id, &format!("exec /root/.t337/tools.sh login {what}")).await?;
         let followed = self.cancellable(self.follow_login(&mut job, name, &timeouts)).await;
         // Not after a cold boot meanwhile: its pid may be any process's by then.

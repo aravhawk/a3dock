@@ -1,7 +1,7 @@
-// Mirrors docs/ui-contract.md exactly.
+import type { AccountView, Catalog, Choice, Developer, LaunchOptions, Profile, Provider, ProviderId, Target, TemplateAction } from "./cloud";
 
 /**
- * apiKey: no working Agent37 API key yet (set_api_key).
+ * apiKey: no connected provider yet (set_api_key).
  * installT3: T3 Code's desktop app isn't on this computer.
  */
 export type Setup = "starting" | "ready" | "apiKey" | "installT3";
@@ -23,6 +23,10 @@ export type MachineState =
 export type SizeId = "small" | "large";
 
 export interface MachineView {
+  provider: ProviderId;
+  sleepWarning: string | null;
+  budgetWarning: string | null;
+  monthCost: number | null;
   id: string;
   name: string;
   size: SizeId;
@@ -107,6 +111,11 @@ export interface Countdown {
 
 export interface Settings {
   startAtLogin: boolean;
+  idleMinutes: number;
+  sleepOnLimit: boolean;
+  monthlyLimit: number | null;
+  hourlyRate: number | null;
+  machineLimits: Record<string, number>;
 }
 
 export interface Size {
@@ -159,6 +168,13 @@ export interface Account {
 }
 
 export interface UiState {
+  providers: Provider[];
+  activeProfile: Profile | null;
+  accounts: AccountView[];
+  appName: string;
+  oauthClientId: string | null;
+  catalog: Catalog;
+  templateBusy: boolean;
   setup: Setup;
   setupBusy: boolean;
   account: Account | null;
@@ -187,11 +203,18 @@ export type SetupAction = "installT3" | "recheck";
 export interface Commands {
   get_state: [undefined, UiState];
   /** Checks the key with Agent37, then keeps it in the OS keychain. Rejects with Agent37's reason, or OTHER_WORKSPACE… unless `confirm`. */
-  set_api_key: [{ key: string; confirm?: boolean }, void];
+  set_api_key: [{ key: string; profile: Profile; confirm?: boolean; oauthClient?: string }, void];
+  select_account: [{ id: string }, void];
+  listening_ports: [{ id: string }, number[]];
+  open_preview: [{ id: string; port: number }, void];
+  template_action: [{ request: TemplateAction }, void];
+  developer_targets: [undefined, Choice[]];
+  sync_developer: [{ targets: Target[]; settings: Developer | null }, number];
+  git_identity: [undefined, [string, string]];
   /** Forgets the key (Settings → Sign out). Machines keep running on Agent37. */
   clear_api_key: [undefined, void];
   /** template: true = start from the user's template (the default when they have one) */
-  create_machine: [{ name: string; size: SizeId; template: boolean; projects?: string[] }, void]; // projects: LocalProject ids to add once up
+  create_machine: [{ name: string; size: SizeId; template: boolean; projects?: string[]; options?: LaunchOptions }, void]; // projects: LocalProject ids to add once up
   local_projects: [undefined, LocalProject[]]; // pinned first, then most recent
   add_project: [{ id: string; projectId: string }, void]; // resolves once cloned
   wake_machine: [{ id: string }, void];
