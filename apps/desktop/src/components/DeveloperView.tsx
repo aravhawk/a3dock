@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { call, errorText } from "../api";
 import { providerFor, type Choice, type Developer, type ProviderId } from "../cloud";
 import { Spinner } from "./common";
@@ -15,7 +15,17 @@ const empty: Developer = {
   claudeKey: "", codexKey: "", githubToken: "", gitName: "", gitEmail: "", publicKey: "", signCommits: false,
 };
 
+/** Accept a single OpenSSH public key. Discard its optional identifying comment. */
+export async function readPublicKey(file: File): Promise<string> {
+  if (!file.name.endsWith(".pub") || file.size > 16_384) throw new Error("Choose an OpenSSH .pub file.");
+  const text = (await file.text()).trim();
+  const key = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521))[ \t]+([A-Za-z0-9+/]+=*)(?:[ \t]+[^\r\n]*)?$/.exec(text);
+  if (!key) throw new Error("Choose a file containing one public SSH key.");
+  return key[1] + " " + key[2];
+}
+
 export function DeveloperView({ onBack }: { onBack: () => void }) {
+  const picker = useRef<HTMLInputElement>(null);
   const [choices, setChoices] = useState<Choice[] | null>(null);
   const [selected, setSelected] = useState<number[]>([]);
   const [include, setInclude] = useState<string[]>([]);
@@ -79,6 +89,21 @@ export function DeveloperView({ onBack }: { onBack: () => void }) {
             {include.includes(key) && <input className="input mono" type={key === "publicKey" ? "text" : "password"}
               autoComplete="off" spellCheck={false} placeholder={label} aria-label={label}
               value={config[key]} onChange={(e) => change({ [key]: e.target.value })} />}
+            {key === "publicKey" && include.includes(key) && <>
+              <input ref={picker} type="file" hidden accept=".pub" aria-label="SSH public key file" onChange={async (event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (!file) return;
+                try {
+                  change({ publicKey: await readPublicKey(file) });
+                } catch (e) {
+                  change({ publicKey: "" });
+                  setError(errorText(e));
+                }
+              }} />
+              <button type="button" className="btn btn-link self-start" onClick={() => picker.current?.click()}>Choose a .pub file…</button>
+              <span className="hint">Adds the public key to authorized_keys. SSH access also requires a provider SSH endpoint.</span>
+            </>}
           </div>)}
           <div className="line is-stacked">
             <label className="summary-line">Git identity

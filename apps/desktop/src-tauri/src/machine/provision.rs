@@ -69,7 +69,7 @@ pub fn sizes() -> Vec<SizeInfo> {
 }
 
 pub fn size(id: &str) -> Result<&'static pricing::Size> {
-    pricing::size(id).ok_or_else(|| anyhow!("unknown size {id}; t337 offers small and large"))
+    pricing::size(id).ok_or_else(|| anyhow!("unknown size {id}; {} offers small and large", crate::branding::NAME))
 }
 
 /// How long a machine stays up after the last agent turn and the last action through t337.
@@ -79,7 +79,7 @@ pub const SLEEP_AFTER_SECS: u64 = 180;
 
 /// The machine's VM, as Agent37's dashboard lists it.
 pub fn instance_name(name: &str) -> String {
-    format!("t337: {name}")
+    format!("{}: {name}", crate::branding::NAME)
 }
 
 /// What `provision.sh` needs to set a machine up or upgrade it.
@@ -127,10 +127,14 @@ pub async fn run(cloud: &Provider, s: &Setup<'_>) -> Result<Provisioned> {
     let remote = format!("/tmp/{run}.sh");
     let mut content = script(s)?;
     if cloud.agent37().is_none() {
-        let b64 = |s:&str| base64::engine::general_purpose::STANDARD.encode(s);
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
         let extra = format!(
             "echo {} | base64 -d > \"$d/portable.sh\"\necho {} | base64 -d > \"$d/gateway.mjs\"\nexport T337_PROVIDER={} T337_CAN_SLEEP={}\n",
-            b64(PORTABLE_SH), b64(GATEWAY_MJS), cloud.id().as_str(), u8::from(cloud.capabilities().auto_sleep));
+            b64(PORTABLE_SH),
+            b64(GATEWAY_MJS),
+            cloud.id().as_str(),
+            u8::from(cloud.capabilities().auto_sleep)
+        );
         content = content.replacen("T337_SECRET=", &(extra + "T337_SECRET="), 1);
     }
     cloud.upload(s.instance, content.as_bytes(), &remote, 0o600).await?;
@@ -165,7 +169,7 @@ fn shell_word(s: &str) -> Result<&str> {
 /// The keepalive port's public URL: made now, or read back when it exists already.
 pub async fn keepalive_url(cloud: &Provider, instance: &str) -> Result<String> {
     let Some(a37) = cloud.agent37() else { return Ok(String::new()) };
-    match a37.create_public_port(instance, KEEPALIVE_PORT, Some("t337 keepalive")).await {
+    match a37.create_public_port(instance, KEEPALIVE_PORT, Some(&format!("{} keepalive", crate::branding::NAME))).await {
         Ok(port) => Ok(port.url),
         Err(e) if agent37::is_code(&e, "public_port_exists") => a37
             .public_ports(instance)
@@ -221,9 +225,9 @@ pub async fn create(
     progress: impl Fn(&str),
 ) -> Result<Machine> {
     let new = new_instance(m)?;
-    let provider = &cloud.id().info().name;
+    let provider = &cloud.info().name;
     progress(&format!("Creating the machine on {provider}"));
-    let request = Launch { app: m.app_tag, tag: m.machine_tag, size:m.size, options, vm:&new };
+    let request = Launch { app: m.app_tag, tag: m.machine_tag, size: m.size, options, vm: &new };
     let instance = cloud.create(&request).await.with_context(|| format!("creating the machine on {provider}"))?;
     created(&instance);
     let id = instance.id.as_str();

@@ -18,7 +18,7 @@ export HOME=/root
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 [ ! -x /root/.t337/node/bin/node ] || export PATH="/root/.t337/node/bin:$PATH"
 DIR=/root/.t337
-if [ "$1" != install ] && [ -r "$DIR/developer.env" ]; then . "$DIR/developer.env"; fi
+if [ "${1:-}" != install ] && [ -r "$DIR/developer.env" ]; then . "$DIR/developer.env"; fi
 JOBS="$DIR/jobs"
 # Where a login's localhost callback is reachable from Agent37's edge while it runs.
 RELAY_PORT=3776
@@ -64,6 +64,10 @@ install_codex() {
 # dropped after, so a snapshot of the base env doesn't carry 50 MB of them.
 install_ssh_keygen() {
   command -v ssh-keygen >/dev/null && return
+  if command -v dnf >/dev/null; then
+    dnf install -y -q openssh-clients >"$DIR/install-ssh.log" 2>&1 || die "openssh-clients install failed"
+    return
+  fi
   apt-get update -qq >"$DIR/install-ssh.log" 2>&1 &&
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-client >>"$DIR/install-ssh.log" 2>&1 ||
     { tail -n 20 "$DIR/install-ssh.log" >&2; die "openssh-client install failed"; }
@@ -75,7 +79,7 @@ version_of() {
     gh) gh --version 2>/dev/null | sed -n '1s/^gh version \([^ ]*\).*/\1/p' ;;
     claude) claude --version 2>/dev/null | sed -n '1s/^\([^ ]*\).*/\1/p' ;;
     codex) codex --version 2>/dev/null | sed -n '1s/^codex-cli \(.*\)$/\1/p' ;;
-    ssh-keygen) dpkg-query -W -f '${Version}' openssh-client 2>/dev/null ;;
+    ssh-keygen) dpkg-query -W -f '${Version}' openssh-client 2>/dev/null || rpm -q openssh-clients 2>/dev/null || printf 'installed' ;;
   esac
 }
 

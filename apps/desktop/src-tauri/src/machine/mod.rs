@@ -91,6 +91,18 @@ pub enum Power {
     Missing,
 }
 
+fn watchdog_warning(provider: &crate::cloud::ProviderInfo, idle_minutes: u32) -> String {
+    let name = &provider.name;
+    if !provider.capabilities.auto_sleep {
+        return format!("The watchdog still isn't responding after reinstall. {name} has no automatic pause. Check the machine and its charges.");
+    }
+    format!(
+        "The watchdog still isn't responding after reinstall. {} will check for idle T3 sessions after {idle_minutes} min of inactivity. \
+         {name} may pause the machine during a run while this computer sleeps.",
+        crate::branding::NAME
+    )
+}
+
 impl Power {
     pub fn of(status: &Status) -> Self {
         match status {
@@ -184,6 +196,8 @@ pub struct WatchdogStatus {
     pub idle_secs: u64,
     pub sleep_after_secs: u64,
     #[serde(default)]
+    pub idle_target_secs: Option<u64>,
+    #[serde(default)]
     pub sleep_on_limit: Option<bool>,
     #[serde(default)]
     pub budget_hold: bool,
@@ -272,10 +286,12 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn budget_warning(&self,id:Option<&str>) -> Option<&'static str> {
-        let settings=self.settings.read().unwrap();
-        if !settings.limited() {return None;}
-        settings.budget_warning(&self.spend.lock().unwrap(),id,chrono::Utc::now())
+    pub fn budget_warning(&self, id: Option<&str>) -> Option<&'static str> {
+        let settings = self.settings.read().unwrap();
+        if !settings.limited() {
+            return None;
+        }
+        settings.budget_warning(&self.spend.lock().unwrap(), id, chrono::Utc::now())
     }
 
     pub fn key_vouched(&self) -> bool {
@@ -285,7 +301,7 @@ impl Shared {
     pub fn changed(&self) {
         let _ = self.events.send(Event::Changed);
     }
-    /// Saved by the event loop, the state file's one writer.
+    /// Queue a routine update for the event loop.
     pub fn persist(&self) {
         let _ = self.events.send(Event::Persist);
     }
@@ -554,7 +570,7 @@ impl MachineRuntime {
             if !self.shared.key_vouched() {
                 // Another workspace's key, maybe: not gone for that.
                 if !self.not_in_workspace.swap(true, Ordering::SeqCst) {
-                    tracing::warn!("{} isn't in this key's Agent37 workspace", self.id());
+                    tracing::warn!("{} isn't in this key's {} workspace", self.id(), self.provider().id().info().name);
                     self.shared.changed();
                 }
                 return self.power();
@@ -607,14 +623,21 @@ impl MachineRuntime {
         self.power()
     }
 
-    pub fn provider(&self) -> &Provider { &self.shared.cloud }
+    pub fn provider(&self) -> &Provider {
+        &self.shared.cloud
+    }
 
-    pub fn budget_warning(&self) -> Option<&'static str> {self.shared.budget_warning(Some(&self.id()))}
+    pub fn budget_warning(&self) -> Option<&'static str> {
+        self.shared.budget_warning(Some(&self.id()))
+    }
 
     pub fn month_cost(&self) -> Option<f64> {
-        let id=self.id();
-        let (_,month)=crate::app::periods(chrono::Utc::now());
-        self.shared.spend.lock().unwrap().get(&id).filter(|r| r.at>0 && r.day>=month).map(|r|r.month)
+        if !self.provider().capabilities().billing_and_cost && self.shared.settings.read().unwrap().hourly_rate.is_none() {
+            return None;
+        }
+        let id = self.id();
+        let (_, month) = crate::app::periods(chrono::Utc::now());
+        self.shared.spend.lock().unwrap().get(&id).filter(|r| r.at > 0 && r.day >= month).map(|r| r.month)
     }
 
     pub fn upstream_url(&self) -> String {
@@ -631,17 +654,17 @@ impl MachineRuntime {
     }
 
     pub fn upstream(&self) -> Result<upstream::Endpoint> {
-        Ok(upstream::Endpoint { edge:self.route(provision::T3_PORT)?, token:self.upstream_token() })
+        Ok(upstream::Endpoint { edge: self.route(provision::T3_PORT)?, token: self.upstream_token() })
     }
 
-    pub(crate) fn route(&self, port:u16) -> Result<crate::cloud::Edge> {
-        let record=self.record.read().unwrap();
-        self.provider().edge(&record.id,port,&record.watchdog_secret)
+    pub(crate) fn route(&self, port: u16) -> Result<crate::cloud::Edge> {
+        let record = self.record.read().unwrap();
+        self.provider().edge(&record.id, port, &record.watchdog_secret)
     }
 
     pub(crate) fn edge(&self, method: Method, port: u16, path: &str) -> Result<reqwest::RequestBuilder> {
-        let edge=self.route(port)?;
-        Ok(self.shared.http.request(method,format!("{}{path}",edge.url)).headers(edge.headers))
+        let edge = self.route(port)?;
+        Ok(self.shared.http.request(method, format!("{}{path}", edge.url)).headers(edge.headers))
     }
 
     pub(crate) fn auth_header(&self) -> &'static str {
@@ -649,7 +672,9 @@ impl MachineRuntime {
     }
 
     pub(crate) fn t3(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
-        Ok(self.edge(method, provision::T3_PORT, path)?.header(self.auth_header(), format!("Bearer {}",self.upstream_token())))
+        Ok(self
+            .edge(method, provision::T3_PORT, path)?
+            .header(self.auth_header(), format!("Bearer {}", self.upstream_token())))
     }
 
     /// The machine's own descriptor, never an edge error page. Cached for while it sleeps.
@@ -682,7 +707,9 @@ impl MachineRuntime {
     }
 
     async fn wake(&self, why: &str, cooldown: bool) -> Result<()> {
-        if self.power() != Power::Running && let Some(reason)=self.budget_warning() {
+        if self.power() != Power::Running
+            && let Some(reason) = self.budget_warning()
+        {
             bail!("{reason}. Change the cap or wait for the next UTC month.");
         }
         let asked = Instant::now();
@@ -759,7 +786,9 @@ impl MachineRuntime {
             match power {
                 Power::Running => break,
                 Power::Stopped | Power::Failed => {
-                    if let Some(reason)=self.budget_warning() { bail!("{reason}. Wake blocked."); }
+                    if let Some(reason) = self.budget_warning() {
+                        bail!("{reason}. Wake blocked.");
+                    }
                     tracing::info!("starting {id}");
                     self.set_power(Power::Starting);
                     // Read while it wakes, and on every wake: T3 Code updates itself while this
@@ -773,7 +802,10 @@ impl MachineRuntime {
                         let vm = crate::cloud::machine(&id, ack.status.clone(), &Value::Null)?;
                         self.provider().wait_ready(&vm).await?;
                         // Idempotent on RAM resume. A disk-only restore needs the supervisor back.
-                        self.provider().exec_ok(&id,"/root/.t337/boot.sh start").await.context("starting T3 after resume")?;
+                        self.provider()
+                            .exec_ok(&id, "/root/.t337/boot.sh start")
+                            .await
+                            .context("starting T3 after resume")?;
                     }
                     if let Some(i) = self.instance.lock().unwrap().as_mut() {
                         i.status = ack.status;
@@ -1120,7 +1152,10 @@ impl MachineRuntime {
         // These routes reply after the watchdog's own T3 check, which allows itself 10 s.
         let refreshes = matches!(path, "/status?fresh" | "/drain" | "/sleep-ack" | "/sleep-check");
         let timeout = Duration::from_secs(if refreshes { 15 } else { 6 });
-        let mut req = self.edge(method, provision::WATCHDOG_PORT, path)?.header(self.auth_header(), format!("Bearer {secret}")).timeout(timeout);
+        let mut req = self
+            .edge(method, provision::WATCHDOG_PORT, path)?
+            .header(self.auth_header(), format!("Bearer {secret}"))
+            .timeout(timeout);
         if let Some(body) = body {
             req = req.json(&body);
         }
@@ -1139,7 +1174,9 @@ impl MachineRuntime {
     /// "Sleep now": asks the watchdog to drain; the run loop puts it to sleep once drained.
     /// Refused while an agent works.
     pub async fn sleep_now(&self) -> Result<()> {
-        if !self.provider().capabilities().auto_sleep { bail!("This provider cannot pause a machine."); }
+        if !self.provider().capabilities().auto_sleep {
+            bail!("This provider cannot pause a machine.");
+        }
         if !self.awake_now().await? {
             return Ok(());
         }
@@ -1158,7 +1195,9 @@ impl MachineRuntime {
     /// `Some(0)` ends it. The watchdog enforces it, so it holds with the laptop closed too. Wakes a
     /// sleeping machine to start.
     pub async fn keep_awake(&self, minutes: Option<u32>) -> Result<()> {
-        if !self.provider().capabilities().auto_sleep { bail!("This provider does not auto-sleep."); }
+        if !self.provider().capabilities().auto_sleep {
+            bail!("This provider does not auto-sleep.");
+        }
         if minutes.is_some_and(|m| m > MAX_KEEP_AWAKE_MINUTES) {
             bail!("keep awake takes at most {MAX_KEEP_AWAKE_MINUTES} minutes, or until stopped");
         }
@@ -1302,7 +1341,9 @@ impl MachineRuntime {
         Ok(true)
     }
 
-    pub fn sleep_warning(&self) -> Option<String> { self.sleep_warning.lock().unwrap().clone() }
+    pub fn sleep_warning(&self) -> Option<String> {
+        self.sleep_warning.lock().unwrap().clone()
+    }
 
     async fn pause_and_confirm(&self) -> Result<()> {
         *self.sleeping.lock().unwrap() = true;
@@ -1310,12 +1351,19 @@ impl MachineRuntime {
         let result = self.provider().verified_sleep(&self.id()).await;
         *self.sleeping.lock().unwrap() = false;
         match result {
-            Ok(vm) => { self.observe(Some(&vm)); Ok(()) }
+            Ok(vm) => {
+                self.observe(Some(&vm));
+                Ok(())
+            }
             Err(error) => {
-                if matches!(self.refresh_power().await, Ok(Power::Stopped | Power::Missing)) { return Ok(()); }
+                if matches!(self.refresh_power().await, Ok(Power::Stopped | Power::Missing)) {
+                    return Ok(());
+                }
                 let warning = "Sleep unconfirmed. This machine may still be billing.".to_owned();
                 let first = self.sleep_warning.lock().unwrap().replace(warning.clone()).is_none();
-                if first { self.shared.notify(self.record().name,warning.clone()); }
+                if first {
+                    self.shared.notify(self.record().name, warning.clone());
+                }
                 self.shared.changed();
                 Err(error.context(warning))
             }
@@ -1333,7 +1381,9 @@ impl MachineRuntime {
         tracing::info!("putting {id} to sleep without its watchdog");
         *self.slept_unwatched.lock().unwrap() = true;
         let result = self.pause_and_confirm().await;
-        if result.is_err() { *self.slept_unwatched.lock().unwrap() = false; }
+        if result.is_err() {
+            *self.slept_unwatched.lock().unwrap() = false;
+        }
         result
     }
 
@@ -1376,19 +1426,15 @@ impl MachineRuntime {
                 }
             }
             Some(at) if at.elapsed() >= WATCHDOG_DEAD => {
-                tracing::warn!("the watchdog on {} still doesn't answer: t337 looks after its sleep", self.id());
+                tracing::warn!("the watchdog on {} still doesn't answer after reinstall", self.id());
                 {
                     let mut h = self.watchdog_health.lock().unwrap();
                     h.given_up = true;
                     h.last_unwatched = None;
                 }
                 if !std::mem::replace(&mut *self.watchdog_dead_told.lock().unwrap(), true) {
-                    self.shared.notify(
-                        format!("{}'s watchdog isn't answering", self.record().name),
-                        "t337 reinstalled it and it still doesn't answer, so t337 can't see what runs there. \
-                         It puts the machine to sleep once nothing runs in T3 and nobody has used it for 3 minutes. \
-                         While this computer sleeps, Agent37 may put it to sleep mid-run.",
-                    );
+                    let message = watchdog_warning(self.provider().info(), self.shared.settings.read().unwrap().idle_minutes);
+                    self.shared.notify(format!("{}'s watchdog isn't answering", self.record().name), message);
                 }
                 self.shared.changed();
             }
@@ -1427,8 +1473,10 @@ impl MachineRuntime {
             self.on_watchdog_status(s).await;
             return true;
         }
-        if !self.provider().capabilities().auto_sleep { return true; }
-        let idle = u64::from(self.shared.settings.read().unwrap().idle_minutes)*60;
+        if !self.provider().capabilities().auto_sleep {
+            return true;
+        }
+        let idle = u64::from(self.shared.settings.read().unwrap().idle_minutes) * 60;
         let unused = self.since_user_action().is_none_or(|d| d.as_secs() >= idle);
         if !unused {
             return true;
@@ -1452,7 +1500,7 @@ impl MachineRuntime {
         tracing::info!("this computer slept for about {}s: reading {} again", gap.as_secs(), self.id());
         self.shared.power_poll.notify_one();
         if let Err(e) = self.refresh_power().await {
-            tracing::warn!("reading {} on Agent37: {e:#}", self.id());
+            tracing::warn!("reading {} on {}: {e:#}", self.id(), self.provider().id().info().name);
         }
     }
 
@@ -1490,10 +1538,13 @@ impl MachineRuntime {
             }
             last_turn = now;
             if watchdog_failures >= 2 {
+                // Expiring preview credentials and local tunnels are renewed here,
+                // never by replaying a user's request or a provider mutation.
+                self.provider().invalidate(&self.id());
                 // Maybe asleep by now: Agent37 sleeps a VM its watchdog stopped pinging for.
                 watchdog_failures = 0;
                 if let Err(e) = self.refresh_power().await {
-                    tracing::warn!("reading {} on Agent37: {e:#}", self.id());
+                    tracing::warn!("reading {} on {}: {e:#}", self.id(), self.provider().id().info().name);
                 }
             }
             // Rechecked under the wake lock.
@@ -1522,8 +1573,11 @@ impl MachineRuntime {
             let running = self.power() == Power::Running && self.resizing().is_none();
             let came_up = running && !was_running;
             was_running = running;
-            if running && !self.is_quiet() && let Err(e) = self.provider().prepare(&self.id()).await {
-                tracing::warn!("opening the route to {}: {e:#}",self.id());
+            if running
+                && !self.is_quiet()
+                && let Err(e) = self.provider().prepare(&self.id()).await
+            {
+                tracing::warn!("opening the route to {}: {e:#}", self.id());
                 tokio::time::sleep(WATCHDOG_POLL).await;
                 continue;
             }
@@ -1581,7 +1635,7 @@ impl MachineRuntime {
                 {
                     self.shared.notify(
                         format!("{} won't go to sleep", self.record().name),
-                        format!("{why} t337 tries again every few minutes; until it sleeps it bills as if awake."),
+                        format!("{why} Retrying every few minutes. Billing may continue until the provider confirms sleep."),
                     );
                 }
             }
@@ -1599,19 +1653,25 @@ impl MachineRuntime {
         let upgrade = active && !s.agents_unknown && self.record().provision_revision != provision::revision();
         let keepalive_failing = active && s.keepalive.failures > 2;
         let status = s.clone();
-        let settings=self.shared.settings.read().unwrap().clone();
-        let budget=self.budget_warning().is_some();
-        let idle=u64::from(settings.idle_minutes)*60;
-        if self.provider().capabilities().auto_sleep && !upgrade &&
-            (s.sleep_after_secs!=idle || s.sleep_on_limit.unwrap_or(true)!=settings.sleep_on_limit || s.budget_hold!=budget) {
-            let policy=json!({"sleepAfterSecs":idle,"sleepOnLimit":settings.sleep_on_limit,"budgetHold":budget});
-            if let Err(e)=self.watchdog_post("/policy",policy).await {
-                tracing::warn!("applying idle policy to {}: {e:#}",self.id());
+        let settings = self.shared.settings.read().unwrap().clone();
+        let budget = self.budget_warning().is_some();
+        let idle = u64::from(settings.idle_minutes) * 60;
+        if self.provider().capabilities().auto_sleep
+            && !upgrade
+            && (s.sleep_after_secs != idle
+                || s.sleep_on_limit.unwrap_or(true) != settings.sleep_on_limit
+                || s.budget_hold != budget)
+        {
+            let policy = json!({"sleepAfterSecs":idle,"sleepOnLimit":settings.sleep_on_limit,"budgetHold":budget});
+            if let Err(e) = self.watchdog_post("/policy", policy).await {
+                tracing::warn!("applying idle policy to {}: {e:#}", self.id());
             }
         }
         self.on_watchdog_status(s).await;
         if active && budget && self.provider().capabilities().auto_sleep && !status.busy && !status.agents_unknown {
-            if let Err(e)=self.sleep_now().await { tracing::warn!("requesting sleep at spend limit: {e:#}"); }
+            if let Err(e) = self.sleep_now().await {
+                tracing::warn!("requesting sleep at spend limit: {e:#}");
+            }
             return;
         }
         if self.is_quiet() {
@@ -1649,7 +1709,9 @@ impl MachineRuntime {
     /// record holds the URL the watchdog has: it takes the new one only once provisioning gave
     /// it to the watchdog, so a failed try is noticed and made again on the next.
     async fn repair_keepalive(&self) -> Result<()> {
-        if self.provider().agent37().is_none() { return Ok(()); }
+        if self.provider().agent37().is_none() {
+            return Ok(());
+        }
         let url = provision::keepalive_url(&self.shared.cloud, &self.id()).await?;
         if url == self.record().keepalive_url {
             return Ok(());

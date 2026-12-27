@@ -22,7 +22,8 @@ async function tauriBackend(): Promise<Backend> {
 
 let backendPromise: Promise<Backend> | null = null;
 function backend(): Promise<Backend> {
-  backendPromise ??= inTauri ? tauriBackend() : import("./mock").then((m) => m.mockBackend());
+  if (!inTauri && !import.meta.env.DEV) return Promise.reject(new Error("Open the desktop app to connect to a provider."));
+  backendPromise ??= import.meta.env.DEV && !inTauri ? import("./mock").then((m) => m.mockBackend()) : tauriBackend();
   return backendPromise;
 }
 
@@ -60,7 +61,7 @@ export function useUiState(): { state: UiState | null; loadError: string | null;
         (s) => alive && !pushed && setState(s),
         (e) => alive && setLoadError(errorText(e)),
       );
-    })();
+    })().catch((e) => alive && setLoadError(errorText(e)));
     return () => {
       alive = false;
       unsubscribe?.();

@@ -83,7 +83,7 @@ pub async fn check_setup(keys: &KeyStore) -> (Setup, Option<Client>, Option<T3De
 
 /// How `set_api_key` refuses a key none of the tracked machines is in: the UI offers to use
 /// it anyway (`confirm`) on an error that starts so.
-pub const OTHER_WORKSPACE: &str = "None of your t337 machines are in this key's Agent37 workspace";
+pub use crate::branding::OTHER_WORKSPACE;
 /// At most this many tracked instances are looked up with a new key.
 const KEY_CHECKS: usize = 10;
 
@@ -166,6 +166,7 @@ pub struct MachineView {
     pub sleep_warning: Option<String>,
     pub budget_warning: Option<String>,
     pub month_cost: Option<f64>,
+    pub data_disk_gib: Option<u32>,
     pub id: String,
     pub name: String,
     pub size: String,
@@ -242,8 +243,18 @@ pub struct MachineUsage {
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Costs {
+    /// The UI can distinguish an unavailable meter from a real, settled zero.
+    pub source: Option<CostSource>,
+    pub current: bool,
     pub today: f64,
     pub month: f64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum CostSource {
+    Billed,
+    Estimated,
 }
 
 /// A machine being created: it holds its name and local port until it exists.
@@ -298,6 +309,7 @@ pub struct App {
     pub templates: crate::templates::Templates,
     pub shared: Arc<Shared>,
     store: Store,
+    saving: Mutex<()>,
     pub(crate) data_dir: PathBuf,
     pub(crate) profile: Profile,
     machines: RwLock<Vec<Running>>,
@@ -362,17 +374,25 @@ impl App {
         base_env: Option<BaseEnvSetup>,
     ) -> Result<Arc<Self>> {
         let identity = key_id(a37.key());
-        let workspace=Workspace { profile:Profile::legacy(), credential_id:identity, ports:Default::default() };
+        let workspace = Workspace { profile: Profile::legacy(), credential_id: identity, ports: Default::default() };
         Self::with_provider(a37.into(), workspace, t3, data_dir, events, app_tag, base_env)
     }
 
     pub fn with_provider(
-        cloud: Provider, workspace: Workspace, t3: T3Desktop, data_dir: PathBuf,
-        events: mpsc::UnboundedSender<Event>, app_tag: &str, base_env: Option<BaseEnvSetup>,
+        cloud: Provider,
+        workspace: Workspace,
+        t3: T3Desktop,
+        data_dir: PathBuf,
+        events: mpsc::UnboundedSender<Event>,
+        app_tag: &str,
+        base_env: Option<BaseEnvSetup>,
     ) -> Result<Arc<Self>> {
-        let Workspace {profile, credential_id, ports}=workspace;
+        let Workspace { profile, credential_id, ports } = workspace;
+        if profile.provider != cloud.id() {
+            bail!("This connection belongs to another provider.");
+        }
         let store = Store::new(&data_dir);
-        let state = store.load().context("reading t337 state")?;
+        let state = store.load().context("reading machine state")?;
         // A machine saved meanwhile owns its instance.
         let doomed: Vec<Doomed> = state
             .doomed
@@ -386,28 +406,28 @@ impl App {
         let key_id = if vouched { Some(current_key) } else { state.key_id.clone() };
         let (ssh, base_env) = if let Some(a37) = cloud.agent37() {
             let ssh = Ssh::new(a37.clone(), &data_dir)?.with_account(&profile.account);
-        let BaseEnvSetup { forwarder, mut options } =
-            base_env.unwrap_or_else(|| BaseEnvSetup { forwarder: Arc::new(ssh.clone()), options: baseenv::Options::default() });
-        options.app = app_tag.to_owned();
-        let changed = events.clone();
-        let base_env = BaseEnv::with_options(
-            a37.clone(),
-            forwarder,
-            Arc::new(JsonFile(data_dir.join(BASE_ENV_FILE))),
-            move || {
-                let _ = changed.send(Event::Changed);
-            },
-            open_web_page,
-            options,
-        )
-        .context("reading t337's base env state")?;
+            let BaseEnvSetup { forwarder, mut options } =
+                base_env.unwrap_or_else(|| BaseEnvSetup { forwarder: Arc::new(ssh.clone()), options: baseenv::Options::default() });
+            options.app = app_tag.to_owned();
+            let changed = events.clone();
+            let base_env = BaseEnv::with_options(
+                a37.clone(),
+                forwarder,
+                Arc::new(JsonFile(data_dir.join(BASE_ENV_FILE))),
+                move || {
+                    let _ = changed.send(Event::Changed);
+                },
+                open_web_page,
+                options,
+            )
+            .context("reading the base env state")?;
             (Some(ssh), Some(base_env))
         } else {
-            (None,None)
+            (None, None)
         };
-        let spend=Arc::new(Mutex::new(state.spend));
+        let spend = Arc::new(Mutex::new(state.spend));
         let shared = Arc::new(Shared {
-            spend:spend.clone(),
+            spend: spend.clone(),
             cloud,
             ssh,
             app_tag: app_tag.to_owned(),
@@ -421,15 +441,16 @@ impl App {
         });
         let app = Arc::new(Self {
             profile,
-            templates:crate::templates::Templates::load(&data_dir)?,
+            templates: crate::templates::Templates::load(&data_dir)?,
             shared,
             store,
+            saving: Mutex::new(()),
             data_dir,
             machines: RwLock::new(Vec::new()),
             creating: Mutex::new(Vec::new()),
             costs_at: Mutex::new(None),
             spend,
-            observed:Default::default(),
+            observed: Default::default(),
             retired_ports: Mutex::new(state.retired_ports),
             doomed: Mutex::new(doomed),
             base_env,
@@ -459,7 +480,7 @@ impl App {
         if self.shared.key_vouched.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        tracing::info!("the Agent37 key reaches this app's instances");
+        tracing::info!("the credential reaches this account's machines");
         *self.key_id.lock().unwrap() = Some(self.credential_id.clone());
         self.shared.persist();
     }
@@ -469,7 +490,9 @@ impl App {
     /// ends here (`check_key_change` refuses while one runs).
     pub fn shutdown(&self) {
         self.templates.disconnect();
-        if let Some(env) = &self.base_env { env.cancel_login(); }
+        if let Some(env) = &self.base_env {
+            env.cancel_login();
+        }
         self.tasks.lock().unwrap().drain(..).for_each(|t| t.abort());
         for r in self.machines.write().unwrap().drain(..) {
             r.tasks.iter().for_each(JoinHandle::abort);
@@ -529,7 +552,7 @@ impl App {
                     Ok(instance) => {
                         m.observe(instance.as_ref());
                     }
-                    Err(e) => tracing::warn!("reading {} on Agent37: {e:#}", m.id()),
+                    Err(e) => tracing::warn!("reading {} on {}: {e:#}", m.id(), provider.id().info().name),
                 },
             }
         }
@@ -558,12 +581,12 @@ impl App {
             (doomed.iter().filter_map(|d| d.instance.clone()).collect(), doomed.iter().filter_map(|d| d.tag.clone()).collect())
         };
         let base_env = self.base_env.as_ref().and_then(BaseEnv::instance_id);
-        let templates=self.templates.view();
+        let templates = self.templates.view();
         let untracked: Vec<Untracked> = listed
             .iter()
             .filter(|i| {
                 let tag = i.meta("machine").unwrap_or_default();
-                !templates.owns(&i.id,tag)
+                !templates.owns(&i.id, tag)
                     && !machines.contains(&i.id)
                     && !creating_ids.contains(&i.id)
                     && !doomed_ids.contains(&i.id)
@@ -586,14 +609,12 @@ impl App {
         };
         for u in &new {
             let name = u.name.as_deref().unwrap_or(&u.id);
-            tracing::warn!("{name} ({}, {}) carries t337's tag on Agent37 but isn't tracked here", u.id, u.status);
+            let provider = &self.provider().info().name;
+            let product = crate::branding::NAME;
+            tracing::warn!("{name} ({}, {}) carries {product}'s tag on {provider} but isn't tracked here", u.id, u.status);
             self.shared.notify(
-                "A VM t337 isn't tracking",
-                format!(
-                    "{name} ({}) carries t337's tag on Agent37 but isn't one of your machines here. It bills for its disk \
-                     until it is deleted. If no other computer's t337 uses it, delete it in Agent37's dashboard.",
-                    u.id
-                ),
+                format!("A VM {product} isn't tracking"),
+                format!("{name} ({}) may be billing on {provider}. Check whether another computer uses it before removing it in the provider dashboard.", u.id),
             );
         }
         let changed = {
@@ -611,8 +632,9 @@ impl App {
     async fn follow_costs(self: Arc<Self>) {
         loop {
             self.refresh_costs().await;
-            let settings=self.settings();
-            let interval=if settings.limited() || settings.hourly_rate.is_some() { Duration::from_secs(60) } else { COSTS_EVERY };
+            let settings = self.settings();
+            let interval =
+                if settings.limited() || settings.hourly_rate.is_some() { Duration::from_secs(60) } else { COSTS_EVERY };
             tokio::select! {
                 _ = self.shared.costs_stale.notified() => {}
                 _ = tokio::time::sleep(interval) => {}
@@ -659,6 +681,7 @@ impl App {
                 match provider.instance(id).await {
                     Ok(_) if provider.id() == ProviderId::Ssh => true,
                     Ok(None) => self.shared.key_vouched(),
+                    Ok(Some(vm)) if vm.status == crate::cloud::Status::Deleted => true,
                     Ok(Some(_)) => {
                         self.vouch_for_key();
                         false
@@ -690,7 +713,11 @@ impl App {
         };
         let mut doomed = self.doomed.lock().unwrap();
         for tag in tags {
-            let made: Vec<String> = listed.iter().filter(|i| i.belongs_to(&self.shared.app_tag) && i.meta("machine") == Some(tag.as_str())).map(|i| i.id.clone()).collect();
+            let made: Vec<String> = listed
+                .iter()
+                .filter(|i| self.shared.cloud.matches_launch(i, &self.shared.app_tag, &tag))
+                .map(|i| i.id.clone())
+                .collect();
             let key = format!("tag:{tag}");
             // Not looked for under a key that may be another workspace's.
             let looked = reaping.get(&key).is_some_and(|p| p.deleted) && self.shared.key_vouched();
@@ -731,9 +758,12 @@ impl App {
         p.deleted = true;
         if !p.told && p.since.elapsed() >= REAP_WARN {
             p.told = true;
+            let provider = &self.provider().info().name;
             self.shared.notify(
-                "Agent37 hasn't confirmed a delete",
-                format!("The VM {id} may still be on Agent37, billing for its disk. t337 keeps trying; you can also delete it in Agent37's dashboard."),
+                format!("{provider} hasn't confirmed a delete"),
+                format!(
+                    "The VM {id} may still be billing on {provider}. Retrying automatically. Check the provider dashboard."
+                ),
             );
         }
         false
@@ -756,7 +786,7 @@ impl App {
             if let Err(e) = proxy::serve(proxy_machine.clone()).await {
                 tracing::error!("proxy on port {port} failed: {e:#}");
                 proxy_machine.shared.notify(
-                    "t337",
+                    crate::branding::NAME,
                     format!("{} cannot listen on port {port}: {e}", proxy_machine.record().name),
                 );
             }
@@ -781,8 +811,16 @@ impl App {
         self.shared.settings.read().unwrap().clone()
     }
 
-    /// Only the event loop calls this on `Event::Persist`: one writer for the state file.
+    /// Most updates are queued on the event loop. Allocation also checkpoints
+    /// synchronously, so serialize the whole snapshot, including reading it.
     pub fn save(&self) {
+        if let Err(e) = self.save_state() {
+            tracing::error!("saving state: {e:#}");
+        }
+    }
+
+    fn save_state(&self) -> Result<()> {
+        let _guard = self.saving.lock().unwrap();
         // One lock at a time: a guard in a field initializer would live until the end of the `let`.
         let spend = self.spend.lock().unwrap().clone();
         let retired_ports = self.retired_ports.lock().unwrap().clone();
@@ -795,23 +833,41 @@ impl App {
         let doomed = self.doomed.lock().unwrap().iter().cloned().chain(creating).collect();
         let key_id = self.key_id.lock().unwrap().clone();
         let state = State { machines, settings: self.settings(), spend, retired_ports, doomed, key_id };
-        if let Err(e) = self.store.save(&state) {
-            tracing::error!("saving state: {e:#}");
-        }
+        self.store.save(&state)
     }
 
     pub async fn update_settings(&self, settings: Settings) -> Result<()> {
-        let caps=self.provider().capabilities();
+        let caps = self.provider().capabilities();
         settings.validate(caps)?;
-        let old=self.settings();
+        let old = self.settings();
         if caps.native_spend_limit {
+            // Record each acknowledged change. If the next machine rejects the update,
+            // the panel and a subsequent retry must see what the provider actually saved.
             for m in self.machines() {
-                let id=m.id();
-                let limit=settings.machine_limits.get(&id);
-                if limit != old.machine_limits.get(&id) {
-                    self.provider().set_limit(&id,limit.copied()).await?;
+                let id = m.id();
+                let limit = settings.machine_limits.get(&id);
+                if limit == old.machine_limits.get(&id) {
+                    continue;
                 }
+                self.provider()
+                    .set_limit(&id, limit.copied())
+                    .await
+                    .with_context(|| format!("Saving the limit on {}. Earlier changes still apply.", m.record().name))?;
+                {
+                    let mut current = self.shared.settings.write().unwrap();
+                    if let Some(limit) = limit {
+                        current.machine_limits.insert(id, *limit);
+                    } else {
+                        current.machine_limits.remove(&id);
+                    }
+                }
+                self.shared.persist();
+                self.shared.changed();
             }
+        }
+        if old.hourly_rate != settings.hourly_rate {
+            self.observed.lock().unwrap().clear();
+            *self.costs_at.lock().unwrap() = None;
         }
         *self.shared.settings.write().unwrap() = settings;
         self.shared.persist();
@@ -825,6 +881,9 @@ impl App {
     fn reserve(&self, name: &str, tag: &str) -> Result<u16> {
         let mut creating = self.creating.lock().unwrap();
         let records: Vec<_> = self.machines().iter().map(|m| m.record()).collect();
+        if self.provider().id() == ProviderId::Ssh && (!records.is_empty() || !creating.is_empty()) {
+            bail!("A custom SSH account manages one existing host. Add another SSH profile for a second host.");
+        }
         let names = records.iter().map(|m| &m.name).chain(creating.iter().map(|c| &c.name));
         if names.into_iter().any(|n| n.eq_ignore_ascii_case(name)) {
             bail!("a machine called {name} already exists");
@@ -836,7 +895,7 @@ impl App {
             .chain(creating.iter().map(|c| c.port))
             .chain(retired.iter().copied())
             .collect();
-        let mut ports=self.ports.lock().unwrap();
+        let mut ports = self.ports.lock().unwrap();
         let port = (FIRST_PORT..FIRST_PORT + PORTS)
             .find(|p| !ports.contains(p) && !used.contains(p) && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
             .ok_or_else(|| anyhow!("no free local port"))?;
@@ -852,7 +911,7 @@ impl App {
             c.instance = Some(instance.to_owned());
         }
         self.track_spend(instance, instance);
-        self.shared.persist();
+        self.save();
     }
 
     fn set_creating_step(&self, name: &str, step: &str) {
@@ -875,16 +934,22 @@ impl App {
     }
 
     pub async fn launch(
-        self: &Arc<Self>, name: &str, size: &str, template: bool, projects: Vec<String>, mut options: LaunchOptions,
+        self: &Arc<Self>,
+        name: &str,
+        size: &str,
+        template: bool,
+        projects: Vec<String>,
+        mut options: LaunchOptions,
     ) -> Result<Arc<MachineRuntime>> {
         if template && self.provider().capabilities().template_builder && options.template.is_empty() {
             options.template = self.templates.view().active;
-            if options.template.is_empty() { bail!("Save a template first, or use the default image."); }
+            if options.template.is_empty() {
+                bail!("Save a template first, or use the default image.");
+            }
         }
         options.validate(self.provider().id())?;
-        if let Some(reason)=self.shared.budget_warning(None) { bail!("{reason}. Adjust the cap or wait for the next UTC month."); }
-        if self.provider().id()==ProviderId::Ssh && (!self.machines().is_empty() || !self.creating.lock().unwrap().is_empty()) {
-            bail!("A custom SSH account manages one existing host. Add another SSH profile for a second host.");
+        if let Some(reason) = self.shared.budget_warning(None) {
+            bail!("{reason}. Adjust the cap or wait for the next UTC month.");
         }
         if !valid_name(name) {
             bail!("machine names are 1-32 lowercase letters, digits or dashes, starting with a letter or digit");
@@ -894,13 +959,17 @@ impl App {
             true => Some(self.template().ok_or_else(|| anyhow!("there is no base env template yet; set one up, or start from plain Ubuntu"))?),
             false => None,
         };
-        let reference=template.as_ref().map_or(options.template.as_str(),|t|t.snapshot_id.as_str());
-        let developer=self.developer_settings(reference)?;
+        let reference = template.as_ref().map_or(options.template.as_str(), |t| t.snapshot_id.as_str());
+        let developer = self.developer_settings(reference)?;
         let tag = format!("{}-{}", APP_TAG, random_tag());
         let port = self.reserve(name, &tag)?;
         self.shared.changed();
         let result = async {
             let version = self.shared.t3.version().await?;
+            // If a provider allocates a VM but the response is lost, the next
+            // launch must already know the tag to look up. A queued write can
+            // lose the race with the outgoing request.
+            self.save_state().context("Saving the machine reservation before allocation")?;
             let new = provision::NewMachine {
                 name,
                 size,
@@ -919,8 +988,8 @@ impl App {
             )
             .await?;
             let machine = self.runtime(record);
-            if let Some(settings)=developer {
-                self.set_creating_step(name,"Applying developer settings");
+            if let Some(settings) = developer {
+                self.set_creating_step(name, "Applying developer settings");
                 settings.apply(&machine).await?;
             }
             // Before pairing: T3 Code's onboarding needs the descriptor and session right away.
@@ -947,7 +1016,7 @@ impl App {
                 None => false,
             }
         };
-        self.shared.persist();
+        self.save();
         self.shared.changed();
         self.shared.costs_stale.notify_one();
         if failed {
@@ -1023,7 +1092,7 @@ impl App {
         // it gone. Its usage stays counted: Agent37 keeps a deleted instance's rows.
         self.provider().invalidate(id);
         self.shared.settings.write().unwrap().machine_limits.remove(id);
-        if self.provider().id()==ProviderId::Ssh {
+        if self.provider().id() == ProviderId::Ssh {
             self.provider().delete_instance(id).await?;
         } else {
             self.doomed.lock().unwrap().push(Doomed { instance: Some(record.id.clone()), tag: None });
@@ -1061,8 +1130,9 @@ impl App {
             views.push(MachineView {
                 provider: self.provider().id(),
                 sleep_warning: None,
-                budget_warning:None,
-                month_cost:None,
+                budget_warning: None,
+                month_cost: None,
+                data_disk_gib: None,
                 id: String::new(),
                 name: c.name.clone(),
                 size: String::new(),
@@ -1092,7 +1162,19 @@ impl App {
     /// and the template's included.
     pub fn costs(&self) -> Costs {
         let (day, month) = periods(chrono::Utc::now());
-        let mut costs = Costs::default();
+        let caps = self.provider().capabilities();
+        let source = if caps.billing_and_cost && !caps.estimated_cost {
+            Some(CostSource::Billed)
+        } else if caps.estimated_cost || self.settings().hourly_rate.is_some() {
+            Some(CostSource::Estimated)
+        } else {
+            None
+        };
+        let mut costs = Costs {
+            current: source.is_some() && self.costs_at.lock().unwrap().is_some_and(|t| t.elapsed() <= COSTS_EVERY * 2),
+            source,
+            ..Default::default()
+        };
         for spend in self.spend.lock().unwrap().values() {
             let u = usage(spend, day, month);
             costs.today += u.today;
@@ -1130,39 +1212,66 @@ impl App {
         let first = chrono::Datelike::with_day(&today, 1).unwrap_or(today);
         let provider = &self.shared.cloud;
         if !provider.capabilities().billing_and_cost {
-            if let Some(hourly)=self.settings().hourly_rate {
-                let machines=self.machines();
+            if let Some(hourly) = self.settings().hourly_rate {
+                let mut machines: Vec<_> =
+                    self.machines().into_iter().map(|m| (m.id(), m.power() == Power::Running)).collect();
+                if let Some(draft) = self.templates.view().draft
+                    && let Some(id) = draft.id
                 {
-                    let mut observed=self.observed.lock().unwrap();
-                    let mut spend=self.spend.lock().unwrap();
-                    for m in machines {
-                        let id=m.id();
-                        let seconds=observed.remove(&id).map_or(0,|t| t.elapsed().as_secs() as i64);
-                        if m.power()==Power::Running {observed.insert(id.clone(),Instant::now());}
-                        let row=spend.entry(id.clone()).or_insert_with(|| Spend {
-                            machine:id,at:0,day:0,today:0.0,month:0.0,awake_secs_today:0,
+                    // Never count an offline or unreachable setup VM as running.
+                    let running =
+                        matches!(provider.instance(&id).await, Ok(Some(vm)) if vm.status == crate::cloud::Status::Running);
+                    machines.push((id, running));
+                }
+                {
+                    let mut observed = self.observed.lock().unwrap();
+                    let mut spend = self.spend.lock().unwrap();
+                    let live: HashSet<_> = machines.iter().map(|(id, _)| id.clone()).collect();
+                    observed.retain(|id, _| live.contains(id));
+                    spend.retain(|id, s| live.contains(id) || s.day >= periods(now).1);
+                    for (id, running) in machines {
+                        let seconds = observed.remove(&id).map_or(0, |t| t.elapsed().as_secs() as i64);
+                        if running {
+                            observed.insert(id.clone(), Instant::now());
+                        }
+                        let row = spend.entry(id.clone()).or_insert_with(|| Spend {
+                            machine: id,
+                            at: 0,
+                            day: 0,
+                            today: 0.0,
+                            month: 0.0,
+                            awake_secs_today: 0,
                         });
-                        crate::budget::accrue(row,hourly,seconds,now);
+                        crate::budget::accrue(row, hourly, seconds, now);
                     }
                 }
-                *self.costs_at.lock().unwrap()=Some(Instant::now());
+                *self.costs_at.lock().unwrap() = Some(Instant::now());
                 self.shared.persist();
                 self.shared.changed();
             }
             return;
         }
         let mut ids: HashSet<_> = self.spend.lock().unwrap().keys().cloned().collect();
-        ids.extend(self.machines().iter().map(|m|m.id()));
+        ids.extend(self.machines().iter().map(|m| m.id()));
+        ids.extend(self.templates.view().billable_ids().map(str::to_owned));
         let ids: Vec<_> = ids.into_iter().collect();
-        let (day_rows, month_rows) = match tokio::try_join!(provider.usage(today, today, &ids), provider.usage(first, today, &ids)) {
-            Ok(rows) => rows,
-            Err(e) => return tracing::warn!("reading usage: {e:#}"),
-        };
+        let (day_rows, month_rows) =
+            match tokio::try_join!(provider.usage(today, today, &ids), provider.usage(first, today, &ids)) {
+                Ok(rows) => rows,
+                Err(e) => return tracing::warn!("reading usage: {e:#}"),
+            };
         // What is this app's: its machines, what it deleted, the base env VM and the template's
         // snapshot (its storage, a row by its snapshot id). A replaced template's and a deleted
         // base env's rows stay in `spend` while they bill this month.
-        let base_env: Vec<String> =
-            self.base_env.as_ref().and_then(BaseEnv::instance_id).into_iter().chain(self.template().map(|t| t.snapshot_id)).filter(|id| !id.is_empty()).collect();
+        let base_env: Vec<String> = self
+            .base_env
+            .as_ref()
+            .and_then(BaseEnv::instance_id)
+            .into_iter()
+            .chain(self.template().map(|t| t.snapshot_id))
+            .chain(self.templates.view().billable_ids().map(str::to_owned))
+            .filter(|id| !id.is_empty())
+            .collect();
         let mut ours: HashMap<String, String> =
             self.spend.lock().unwrap().iter().map(|(id, s)| (id.clone(), s.machine.clone())).collect();
         ours.extend(self.machines().iter().map(|m| (m.id(), m.id())));
@@ -1176,6 +1285,10 @@ impl App {
         let (day, month) = periods(now);
         let mut spend = self.spend.lock().unwrap();
         for (id, machine) in ours {
+            if day_rows.unavailable(&id) || month_rows.unavailable(&id) {
+                // Retain the last confirmed charge until the UTC month rolls over.
+                continue;
+            }
             let (d, m) = (day_rows.row(&id), month_rows.row(&id));
             if d.is_none() && m.is_none() && !(spend.contains_key(&id) && live.contains(&id)) {
                 spend.remove(&id);
@@ -1198,7 +1311,9 @@ impl App {
         self.shared.changed();
     }
 
-    pub fn provider(&self) -> &Provider { &self.shared.cloud }
+    pub fn provider(&self) -> &Provider {
+        &self.shared.cloud
+    }
 
     pub fn ssh(&self) -> Option<&Ssh> {
         self.shared.ssh.as_ref()
@@ -1222,8 +1337,12 @@ impl App {
     /// when it ends (a setup, a save, a sign-in): it would finish after the next app on the new
     /// key loaded that state, and write over it.
     pub fn check_key_change(&self) -> Result<()> {
-        if self.templates.busy() || self.templates.view().draft.is_some() { bail!("Finish or discard the open template before changing accounts."); }
-        if !self.creating.lock().unwrap().is_empty() { bail!("A machine is being created. Wait for it to finish first."); }
+        if self.templates.busy() || self.templates.view().draft.is_some() {
+            bail!("Finish or discard the open template before changing accounts.");
+        }
+        if !self.creating.lock().unwrap().is_empty() {
+            bail!("A machine is being created. Wait for it to finish first.");
+        }
         let Some(env) = self.base_env.as_ref().and_then(|e| e.view().0) else { return Ok(()) };
         if env.login.is_some() {
             bail!("a sign-in is open on your base env; finish or cancel it first");
@@ -1247,8 +1366,10 @@ impl App {
     /// The instance `open_terminal` reaches for `id`, and its window's title.
     fn terminal_target(&self, id: &str) -> Result<(String, String)> {
         match self.machine(id) {
-            Ok(m) => Ok((m.id(), format!("t337 · {}", m.record().name))),
-            Err(_) if self.base_env.as_ref().and_then(BaseEnv::instance_id).as_deref() == Some(id) => Ok((id.to_owned(), "t337 · base env".to_owned())),
+            Ok(m) => Ok((m.id(), format!("{} · {}", crate::branding::NAME, m.record().name))),
+            Err(_) if self.base_env.as_ref().and_then(BaseEnv::instance_id).as_deref() == Some(id) => {
+                Ok((id.to_owned(), format!("{} · base env", crate::branding::NAME)))
+            }
             Err(e) => Err(e),
         }
     }
@@ -1375,7 +1496,7 @@ impl App {
 
 fn view(m: &MachineRuntime) -> MachineView {
     let r = m.record();
-    let provider = &m.provider().id().info().name;
+    let provider = &m.provider().info().name;
     let agents = m.cache.lock().unwrap().agents();
     let watchdog = m.watchdog_status();
     let mut countdown = None;
@@ -1392,7 +1513,15 @@ fn view(m: &MachineRuntime) -> MachineView {
         _ if m.resizing().is_some() => (Waking, "Resizing · back in a few seconds".to_owned()),
         // Its last status, a countdown maybe, is stale: none shown.
         (Power::Running, _) if m.watchdog_unanswered() => (Idle, "Watchdog not answering".to_owned()),
-        (Power::Running, Some(w)) if w.agents_unknown => (Working, "T3 not answering · stays up 30m max".to_owned()),
+        (Power::Running, Some(w)) if w.agents_unknown => (
+            Working,
+            if m.provider().capabilities().auto_sleep {
+                "T3 not answering · stays up 30m max"
+            } else {
+                "T3 not answering · running"
+            }
+            .to_owned(),
+        ),
         (Power::Running, Some(w)) if w.cpu_busy => (Working, "Working · busy CPU".to_owned()),
         (Power::Running, Some(w)) if w.busy => (Working, working_line(w.working_threads, w.working_subagents)),
         (Power::Running, Some(w)) if w.phase == WatchdogPhase::Active && w.keep_awake_forever => {
@@ -1407,8 +1536,15 @@ fn view(m: &MachineRuntime) -> MachineView {
         }
         (Power::Running, Some(_)) if !m.provider().capabilities().auto_sleep => (Idle, "Running · no auto-sleep".to_owned()),
         (Power::Running, Some(w)) if w.phase == WatchdogPhase::Active => {
-            let left = w.sleep_after_secs.saturating_sub(w.idle_secs);
-            let template = if w.waiting_threads > 0 { "Waiting on you · sleeps in {left}" } else { "Idle · sleeps in {left}" };
+            let target = w.idle_target_secs.unwrap_or(w.sleep_after_secs);
+            let left = target.saturating_sub(w.idle_secs);
+            let template = if target < w.sleep_after_secs {
+                "Rate limited · sleeps in {left}"
+            } else if w.waiting_threads > 0 {
+                "Waiting on you · sleeps in {left}"
+            } else {
+                "Idle · sleeps in {left}"
+            };
             (Idle, count_down(template, left, w.received))
         }
         (Power::Running, Some(_)) | (Power::Stopping, _) => (Sleeping, "Going to sleep".to_owned()),
@@ -1422,15 +1558,20 @@ fn view(m: &MachineRuntime) -> MachineView {
             let why = m.instance().and_then(|i| i.status_reason).and_then(|r| r.message);
             (Unknown, why.map_or(format!("Failed on {provider} · Wake to retry"), |w| format!("Failed on {provider}: {w}")))
         }
-        (Power::Unknown, _) if m.not_in_workspace() => (Unknown, "Not in this key's Agent37 workspace".to_owned()),
+        (Power::Unknown, _) if m.not_in_workspace() => (Unknown, format!("Not in this key's {provider} workspace")),
         (Power::Unknown, _) => (Unknown, "Checking".to_owned()),
     };
     let running_watchdog = watchdog.as_ref().filter(|_| m.power() == Power::Running && !m.watchdog_unanswered());
     MachineView {
-        provider:m.provider().id(),
-        sleep_warning:m.sleep_warning(),
-        budget_warning:m.budget_warning().map(str::to_owned),
-        month_cost:m.month_cost(),
+        provider: m.provider().id(),
+        sleep_warning: m.sleep_warning(),
+        budget_warning: m.budget_warning().map(str::to_owned),
+        month_cost: m.month_cost(),
+        data_disk_gib: if m.provider().capabilities().online_disk_growth {
+            m.instance().map(|vm| vm.resources.disk).filter(|n| *n > 0)
+        } else {
+            None
+        },
         id: r.id.clone(),
         name: r.name.clone(),
         size: r.size.clone(),
@@ -1500,7 +1641,7 @@ fn human_secs(s: u64) -> String {
 pub fn open_web_page(url: &str) -> Result<()> {
     let parsed = url::Url::parse(url).map_err(|_| anyhow!("not a web address: {url}"))?;
     if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        bail!("t337 opens only https pages");
+        bail!("Only HTTPS pages can be opened.");
     }
     // For headless runs (the live end-to-end check): nobody is at this browser.
     if std::env::var_os("T337_NO_BROWSER").is_some() {

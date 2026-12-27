@@ -25,7 +25,7 @@ entrypoint=/usr/local/bin/agent37-entrypoint.sh
 mkdir -p "$dir" "$HOME/.t3/userdata"
 chmod 700 "$dir"
 if [ "$provider" != agent37 ]; then
-  bash "$here/portable.sh"
+  bash "$here/portable.sh" >&2
   export PATH="$dir/node/bin:$PATH"
   printf '%s\n' "$provider" >"$dir/provider"
 fi
@@ -142,8 +142,20 @@ install_if_changed "$dir/config.new" "$config" 600 && watchdog_changed=1
 rm -f "$dir/config.new"
 [ "$watchdog_changed" = 0 ] || "$dir/boot.sh" restart-watchdog
 
-if [ "$provider" != agent37 ] && [ "$gateway_changed" = 1 ]; then
-  "$dir/boot.sh" restart-gateway
+if [ "$provider" != agent37 ]; then
+  if [ "$gateway_changed" = 1 ]; then "$dir/boot.sh" restart-gateway; fi
+  # The supervisor consumes a restart request before the service is listening.
+  # Wait for both local services so a one-time developer enrollment never races them.
+  ready=0
+  for _ in {1..150}; do
+    if [ "$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' http://127.0.0.1:3777/)" = 403 ] &&
+       [ "$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' http://127.0.0.1:3774/status)" = 401 ]; then
+      ready=1
+      break
+    fi
+    sleep .1
+  done
+  [ "$ready" = 1 ] || { echo "The local gateway or watchdog did not start." >&2; exit 1; }
 fi
 
 upstream_token=""

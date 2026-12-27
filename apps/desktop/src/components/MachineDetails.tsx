@@ -1,7 +1,7 @@
-import { capabilities, costSource, currentProvider, providerFor } from "../cloud";
+import { capabilities, costSource, currentProvider } from "../cloud";
 import { PortPreviews } from "./PortPreviews";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useMachineDetails, useLatestThread } from "../api";
+import { call, errorText, useMachineDetails, useLatestThread } from "../api";
 import type { MachineDetails as Details, LocalProject, MachineLogin, MachineView, UiState } from "../types";
 import {
   ACTIONS,
@@ -83,7 +83,7 @@ export function MachineDetails({
       <div className="view-body">
         <Glance m={m} state={state} d={d} />
         {(m.sleepWarning || m.budgetWarning) && <p role="alert" className="note is-danger">{m.sleepWarning || m.budgetWarning}</p>}
-        {!gone && capabilities(m).autoSleep && <Power idle={state.settings.idleMinutes} m={m} busy={busy} onAction={onAction} />}
+        {!gone && capabilities(m).autoSleep && <Power wake={currentProvider(state).wake} idle={state.settings.idleMinutes} m={m} busy={busy} onAction={onAction} />}
         {!gone && capabilities(m).previews && <div className="card group"><PortPreviews machine={m} /></div>}
         {gone ? null : (
           <>
@@ -107,7 +107,7 @@ export function MachineDetails({
             <>
               {m.t3Version ? <span>T3 {m.t3Version}</span> : null}
               <span>Created {shortDate(d.createdAt * 1000)}</span>
-              {m.fromTemplate ? <span>From base env</span> : null}
+              {m.fromTemplate ? <span>{capabilities(m).baseEnv ? "From base env" : "From template"}</span> : null}
               <span className="selectable details-id">{m.id}</span>
             </>
           ) : (
@@ -166,13 +166,49 @@ function Glance({ m, state, d }: { m: MachineView; state: UiState; d: Details | 
         ) : null}
       </p>
       {costSource(state) && <div className="stats">
-        <Stat label={costSource(state) === "estimated" ? "Est. today" : "Today"} value={d && money(d.costToday)} />
-        <Stat label={costSource(state) === "estimated" ? "Est. month" : "This month"} value={d && money(d.costMonth)} />
-        {!(["sprites", "instabox"].includes(m.provider)) && <Stat label="Awake today" value={d && duration(d.awakeSecsToday)} />}
+        <Stat label={costSource(state) === "estimated" ? "Est. today" : "Today"} value={m.monthCost == null ? "—" : d && money(d.costToday)} />
+        <Stat label={costSource(state) === "estimated" ? "Est. month" : "This month"} value={m.monthCost == null ? "—" : d && money(d.costMonth)} />
+        {!(["sprites", "instabox"].includes(m.provider)) && <Stat label="Awake today" value={m.monthCost == null ? "—" : d && duration(d.awakeSecsToday)} />}
       </div>}
-      {m.state !== "missing" && capabilities(m).diskResize ? <DiskMeter m={m} perGb={state.diskMonthlyPerGb} /> :
+      {m.state !== "missing" && capabilities(m).diskResize && !capabilities(m).onlineDiskGrowth ? <DiskMeter m={m} perGb={state.diskMonthlyPerGb} /> :
         <p className="hint glance-charge">{currentProvider(state).idleCost}</p>}
+      {m.dataDiskGib && capabilities(m).onlineDiskGrowth && m.state !== "missing" ?
+        <DataDisk key={m.id} m={m} current={m.dataDiskGib} /> : null}
     </section>
+  );
+}
+
+function DataDisk({ m, current }: { m: MachineView; current: number }) {
+  const [size, setSize] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const enabled = (m.state === "idle" || m.state === "working") && !m.budgetWarning && !m.sleepWarning;
+  const valid = Number.isInteger(Number(size)) && Number(size) > current && Number(size) <= 1024;
+
+  return (
+    <details className="glance-charge data-disk">
+      <summary>Data disk · {current} GiB</summary>
+      <p className="hint">Paid plans can grow /data online. Additional storage may cost extra, including during sleep. You can’t shrink it here.</p>
+      {current < 1024 && (enabled ? <form className="foot-row" onSubmit={async (event) => {
+        event.preventDefault();
+        if (!valid || busy) return;
+        setBusy(true);
+        setError("");
+        try {
+          await call("grow_disk", { id: m.id, gib: Number(size) });
+          setSize("");
+        } catch (e) {
+          setError(errorText(e));
+        } finally {
+          setBusy(false);
+        }
+      }}>
+        <input type="number" min={current + 1} max={1024} required step={1} className="input" aria-label="New size in GiB"
+          placeholder="New size (GiB)" value={size} disabled={busy} onChange={(e) => setSize(e.target.value)} />
+        <button className="btn btn-outline" disabled={busy || !valid}>{busy ? "Growing…" : "Grow disk"}</button>
+      </form> : <p className="hint">A running machine with no billing warnings is required.</p>)}
+      {error && <p role="alert" className="hint is-error">{error}</p>}
+    </details>
   );
 }
 
@@ -186,7 +222,7 @@ function Stat({ label, value }: { label: string; value: string | null }) {
 }
 
 const DISK_WARNINGS = {
-  nearlyFull: "Almost full. t337 grows it once nobody is using it.",
+  nearlyFull: "Almost full. The disk will grow when the machine is idle.",
   atMax: "At the 30 GB maximum. Free up space.",
   growing: "Growing disk, restarting…",
 } as const;
@@ -248,7 +284,7 @@ function Section({ title, count, children }: { title: string; count?: number; ch
   );
 }
 
-function Power({ m, idle, busy, onAction }: { m: MachineView; idle: number; busy: boolean; onAction: (a: Action) => void }) {
+function Power({ m, idle, wake, busy, onAction }: { m: MachineView; idle: number; wake: string; busy: boolean; onAction: (a: Action) => void }) {
   const power = powerAction(m);
   // optimistic, so the switch moves on click; the next state is the source of truth
   const [want, setWant] = useState<boolean | null>(null);
@@ -263,7 +299,7 @@ function Power({ m, idle, busy, onAction }: { m: MachineView; idle: number; busy
         <span className="line-text">
           <span className="line-title">Auto sleep</span>
           <span className="hint">
-            {on ? "Sleeps after " + idle + " min idle. " + providerFor(m.provider).wake + "." : "Stays up and bills until you turn this on."}
+            {on ? "Sleeps after " + idle + " min idle. " + wake + "." : "Stays up and bills until you turn this on."}
           </span>
         </span>
         <input

@@ -33,12 +33,14 @@ impl KeyStore {
     }
 
     pub(crate) fn developer(dir: &Path, account: &str) -> Self {
-        Self { dir:dir.to_owned(), account:format!("{}-{account}",crate::branding::DEVELOPER_KEYS) }
+        Self { dir: dir.to_owned(), account: format!("{}-{account}", crate::branding::DEVELOPER_KEYS) }
     }
 
     /// The key `T337_AGENT37_KEY` holds, else the stored one; None when there is neither.
     pub fn key(&self) -> Result<Option<String>> {
-        if self.account != FILE { return self.load(); }
+        if self.account != FILE {
+            return self.load();
+        }
         match std::env::var(KEY_ENV) {
             Ok(key) if !key.trim().is_empty() => Ok(Some(key.trim().to_owned())),
             _ => self.load(),

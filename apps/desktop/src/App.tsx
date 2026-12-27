@@ -60,7 +60,7 @@ export default function App() {
       </>
     );
   } else if (state?.setup === "apiKey") {
-    body = <ProviderPicker state={state} />;
+    body = <ProviderPicker key={state.activeProfile ? accountId(state.activeProfile) : "first"} state={state} />;
   } else if (!state || state.setup !== "ready") {
     body = <Setup state={state} onError={show} />;
   } else {
@@ -111,6 +111,14 @@ function Ready({
   const [view, setView] = useState<View>("list");
   const provider = currentProvider(state);
   const settings = () => setView("settings");
+  const [fromSettings, setFromSettings] = useState(false);
+  const [fromTemplates, setFromTemplates] = useState(false);
+  const navigate = (next: View) => {
+    setFromSettings(view === "settings");
+    setFromTemplates(false);
+    setView(next);
+  };
+  const returnToParent = () => setView(fromSettings ? "settings" : "list");
   const draft = state.catalog.draft;
   const warnings = state.accounts.filter((a) => a.warnings && a.profile.account && (!state.activeProfile || accountId(a.profile) !== accountId(state.activeProfile)));
   const [pickProject, setPickProject] = useState(false); // details opened to add a project there
@@ -249,11 +257,11 @@ function Ready({
   const run = (job: Promise<unknown>) => job.then(() => {}).catch((e) => toast(errorText(e)));
 
   if (view === "providers" || view === "connection") {
-    return <ProviderPicker state={state} onBack={settings} reconnect={view === "connection" && state.activeProfile ? state.activeProfile : undefined} />;
+    return <ProviderPicker state={state} onBack={returnToParent} reconnect={view === "connection" && state.activeProfile ? state.activeProfile : undefined} />;
   }
-  if (view === "templates") return <TemplatesView state={state} onBack={back} onSync={() => setView("developer")} />;
-  if (view === "developer") return <DeveloperView onBack={settings} />;
-  if (view === "spending") return <SpendingView state={state} onBack={settings} />;
+  if (view === "templates") return <TemplatesView state={state} onBack={returnToParent} onSync={() => { setFromTemplates(true); setView("developer"); }} />;
+  if (view === "developer") return <DeveloperView onBack={fromTemplates ? () => setView("templates") : returnToParent} />;
+  if (view === "spending") return <SpendingView state={state} onBack={returnToParent} />;
 
   if (selected) {
     return (
@@ -313,7 +321,7 @@ function Ready({
               throw e;
             })
           }
-          onShow={setView}
+          onShow={navigate}
           onAddMcp={addMcp}
           onBaseEnv={openBaseEnv}
           onDeleteTemplate={() => run(call("delete_template", undefined))}
@@ -324,7 +332,7 @@ function Ready({
       ) : (
         <>
           <Header>
-            <AccountSwitch state={state} onAdd={() => setView("providers")} onError={toast} />
+            <AccountSwitch state={state} onAdd={() => navigate("providers")} onError={toast} />
             <button className="btn btn-icon btn-ghost" onClick={() => setView("settings")} aria-label="Settings">
               <Icon name="settings" />
             </button>
@@ -335,7 +343,7 @@ function Ready({
                 <Icon name="alert" size={14} /> Check billing on {warnings.length} other {warnings.length === 1 ? "account" : "accounts"}
               </button>}
               {baseEnvCard}
-              {provider.capabilities.templateBuilder && <button className="card line nav-line" onClick={() => setView("templates")}>
+              {provider.capabilities.templateBuilder && <button className="card line nav-line" onClick={() => navigate("templates")}>
                 <span className="line-text">
                   <span className="line-title">{draft ? draft.name : "Templates"}</span>
                   <span className={draft && !draft.paused ? "billing-alert" : "hint"}>{draft ?
@@ -370,6 +378,7 @@ function Ready({
                     {state.machines.map((m) => (
                       <MachineRow
                         key={machineKey(m)}
+                        provider={provider}
                         machine={m}
                         sizes={state.sizes}
                         pending={pending[machineKey(m)] ?? null}
@@ -390,7 +399,7 @@ function Ready({
       )}
       {view === "list" && (costSource(state)
         ? <Costs costs={state.costs} account={state.account} estimated={costSource(state) === "estimated"} />
-        : <button className="btn btn-link cost-link" onClick={() => setView("spending")}>Set a rate to estimate costs</button>)}
+        : <button className="btn btn-link cost-link" onClick={() => navigate("spending")}>Set a rate to estimate costs</button>)}
     </>
   );
 }

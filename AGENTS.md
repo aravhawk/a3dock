@@ -6,7 +6,11 @@ t337 is a Tauri menu bar app with a Rust/Cargo backend and a Bun workspace. Use 
 | --- | --- | --- |
 | Install | Repository root | `bun install --frozen-lockfile` |
 | Develop | Repository root | `bun run dev` |
+| Typecheck and lint | `apps/desktop` | `bun run typecheck && bun run lint` |
+| Test UI and guest services | `apps/desktop` | `bun run test` |
 | Build frontend | `apps/desktop` | `bun run build` |
+| Build standalone Modal client | `apps/desktop` | `bun run build:modal` |
+| Check Rust | `apps/desktop/src-tauri` | `cargo check` |
 | Lint Rust | `apps/desktop/src-tauri` | `cargo clippy --all-targets` |
 | Test Rust | `apps/desktop/src-tauri` | `cargo test --all-targets` |
 | Build desktop app | Repository root | `bun run build:desktop` |

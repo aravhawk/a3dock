@@ -121,6 +121,7 @@ label.matrix-row span:first-child {
 }
 .provider-summary {
   align-content: start;
+  gap: 3px;
   min-height: 95px;
 }
 .provider-foot {
@@ -214,11 +215,16 @@ label.matrix-row span:first-child {
 .group > .nav-line + .nav-line {
   border-top: 1px solid var(--border);
 }
-.nav-line:first-child {
+.group > .nav-line:first-child {
   border-start-start-radius: inherit;
   border-start-end-radius: inherit;
 }
-.nav-line:last-child {
+.group > .nav-line:last-child {
   border-end-start-radius: inherit;
   border-end-end-radius: inherit;
 }
+
+.data-disk summary { cursor: pointer; font-size: 13px; }
+.data-disk > * + * { margin-top: 8px; }
+.data-disk .input { min-width: 0; flex: 1; }
+.data-disk .btn { flex-shrink: 0; }

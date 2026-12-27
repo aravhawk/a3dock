@@ -27,8 +27,22 @@ if ! printf '%s  %s\n' "$digest" "$exe" | sha256sum -c --status 2>/dev/null; the
   chmod 700 "$tmp"
   mv "$tmp" "$exe"
 fi
-rm -f "$socket"
-setsid timeout 12h "$exe" -i "$socket" -o -W -m 1 bash -l </dev/null >/dev/null 2>&1 &
+rm -f "$socket" "$dir/terminal.attached"
+# ttyd --once exits when its client disconnects, but can wait indefinitely if
+# the browser never opens. Bound that wait so it cannot keep a draft billing.
+setsid bash -c '
+  cd "$1"
+  timeout 12h "$2" -i "$3" -o -W -m 1 bash -c "touch /root/.t337/terminal.attached; cd /root; exec bash -l" &
+  server=$!
+  trap "kill -TERM $server 2>/dev/null || true" TERM INT
+  for _ in {1..120}; do
+    if [ -f terminal.attached ]; then break; fi
+    kill -0 "$server" 2>/dev/null || exit 0
+    sleep 1
+  done
+  if [ ! -f terminal.attached ]; then kill -TERM "$server" 2>/dev/null || true; fi
+  wait "$server"
+' -- "$dir" "$exe" "$socket" </dev/null >/dev/null 2>&1 &
 pid=$!
 for _ in {1..100}; do
   if curl -fsS --unix-socket "$socket" http://localhost/ >/dev/null 2>&1; then exit 0; fi

@@ -1,3 +1,4 @@
+import { APP_NAME } from "./cloud";
 import type { AccountView, Catalog, Choice, Developer, LaunchOptions, Profile, Provider, ProviderId, Target, TemplateAction } from "./cloud";
 
 /**
@@ -7,7 +8,7 @@ import type { AccountView, Catalog, Choice, Developer, LaunchOptions, Profile, P
 export type Setup = "starting" | "ready" | "apiKey" | "installT3";
 
 /** set_api_key rejects with a message starting so when the key reaches none of the machines t337 tracks (another Agent37 workspace's); `confirm: true` takes it anyway. */
-export const OTHER_WORKSPACE = "None of your t337 machines are in this key's Agent37 workspace";
+export const OTHER_WORKSPACE = `None of your ${APP_NAME} machines are in this key's Agent37 workspace`;
 
 export type MachineState =
   | "working"
@@ -27,6 +28,7 @@ export interface MachineView {
   sleepWarning: string | null;
   budgetWarning: string | null;
   monthCost: number | null;
+  dataDiskGib: number | null;
   id: string;
   name: string;
   size: SizeId;
@@ -170,6 +172,7 @@ export interface Account {
 export interface UiState {
   providers: Provider[];
   activeProfile: Profile | null;
+  activeProvider: Provider | null;
   accounts: AccountView[];
   appName: string;
   oauthClientId: string | null;
@@ -180,7 +183,7 @@ export interface UiState {
   account: Account | null;
   machines: MachineView[];
   /** dollars, all of this workspace's t337 machines and the template; deleted machines included in their period */
-  costs: { today: number; month: number };
+  costs: { today: number; month: number; current: boolean; source: "billed" | "estimated" | null };
   settings: Settings;
   sizes: Size[];
   diskMonthlyPerGb: number; // 0.08
@@ -202,7 +205,7 @@ export type SetupAction = "installT3" | "recheck";
 
 export interface Commands {
   get_state: [undefined, UiState];
-  /** Checks the key with Agent37, then keeps it in the OS keychain. Rejects with Agent37's reason, or OTHER_WORKSPACE… unless `confirm`. */
+  /** Validate a provider connection before saving it. Only Agent37 supports the workspace override. */
   set_api_key: [{ key: string; profile: Profile; confirm?: boolean; oauthClient?: string }, void];
   select_account: [{ id: string }, void];
   listening_ports: [{ id: string }, number[]];
@@ -211,7 +214,7 @@ export interface Commands {
   developer_targets: [undefined, Choice[]];
   sync_developer: [{ targets: Target[]; settings: Developer | null }, number];
   git_identity: [undefined, [string, string]];
-  /** Forgets the key (Settings → Sign out). Machines keep running on Agent37. */
+  /** Disconnect this profile and forget its credential. Remote resources remain with the provider. */
   clear_api_key: [undefined, void];
   /** template: true = start from the user's template (the default when they have one) */
   create_machine: [{ name: string; size: SizeId; template: boolean; projects?: string[]; options?: LaunchOptions }, void]; // projects: LocalProject ids to add once up
@@ -223,6 +226,7 @@ export interface Commands {
   pair_machine: [{ id: string }, void];
   delete_machine: [{ id: string; discard?: boolean }, void];
   resize_machine: [{ id: string; size: SizeId }, void];
+  grow_disk: [{ id: string; gib: number }, void];
   keep_awake: [{ id: string; minutes: number | null }, void]; // null: until stopped; 0: stop
   sign_in_agent: [{ id: string; instanceId: string }, boolean]; // false: cancelled
   sign_in_github: [{ id: string }, boolean]; // `gh auth login` on that machine; false: cancelled

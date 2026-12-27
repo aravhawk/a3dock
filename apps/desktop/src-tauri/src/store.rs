@@ -68,7 +68,14 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { start_at_login:true, idle_minutes:3, sleep_on_limit:true, monthly_limit:None, machine_limits:HashMap::new(), hourly_rate:None }
+        Self {
+            start_at_login: true,
+            idle_minutes: 3,
+            sleep_on_limit: true,
+            monthly_limit: None,
+            machine_limits: HashMap::new(),
+            hourly_rate: None,
+        }
     }
 }
 

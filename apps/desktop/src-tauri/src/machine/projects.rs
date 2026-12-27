@@ -102,11 +102,12 @@ impl MachineRuntime {
     async fn clone_project(&self, project: &Project, files: Vec<(String, String)>) -> Result<Vec<String>> {
         let up = self.upstream()?;
         let config = upstream::call(&up, "server.getConfig", json!({})).await?;
-        let head=super::handoff::Head::current(&project.path).await;
-        let requested=uuid();
-        let remote=projects::https_clone_url(&project.remote_url);
-        if let Ok(url)=url::Url::parse(&remote)
-            && (!url.username().is_empty() || url.password().is_some() || url.query().is_some()) {
+        let head = super::handoff::Head::current(&project.path).await;
+        let requested = uuid();
+        let remote = projects::https_clone_url(&project.remote_url);
+        if let Ok(url) = url::Url::parse(&remote)
+            && (!url.username().is_empty() || url.password().is_some() || url.query().is_some())
+        {
             bail!("Use a Git remote URL without embedded credentials or query parameters.");
         }
         let started = upstream::call(
@@ -147,9 +148,11 @@ impl MachineRuntime {
         }
 
         // A reused T3 project can already hold work. Only switch a new clone.
-        if project_id==requested && let Some(head)=head {
-            self.set_adding_status(&project.repo_key,"Checking out your local branch");
-            head.transfer(self,&cwd).await?;
+        if project_id == requested
+            && let Some(head) = head
+        {
+            self.set_adding_status(&project.repo_key, "Checking out your local branch");
+            head.transfer(self, &cwd).await?;
         }
         let mut failed = Vec::new();
         for (path, contents) in files {

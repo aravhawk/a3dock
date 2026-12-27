@@ -8,7 +8,7 @@ dir="$HOME/.t337"
 mkdir -p "$dir"
 chmod 700 "$dir"
 if ! (command -v curl && command -v flock && command -v git && command -v setsid &&
-      command -v xz && command -v tar && command -v ps && command -v script) >/dev/null; then
+      command -v xz && command -v tar && command -v ps && command -v ssh-keygen && command -v script) >/dev/null; then
   if command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq

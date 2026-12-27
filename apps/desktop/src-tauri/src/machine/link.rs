@@ -43,7 +43,7 @@ impl MachineRuntime {
         }
         let pairing: Pairing = self
             .t3(reqwest::Method::POST, "/api/auth/pairing-token")?
-            .json(&json!({"label": "t337 link", "scopes": SCOPES}))
+            .json(&json!({"label": format!("{} link", crate::branding::NAME), "scopes": SCOPES}))
             .timeout(Duration::from_secs(10))
             .send()
             .await?

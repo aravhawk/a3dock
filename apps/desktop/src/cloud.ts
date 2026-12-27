@@ -5,7 +5,7 @@ import branding from "../src-tauri/tauri.conf.json";
 export const APP_NAME = branding.productName;
 export type ProviderId = "agent37" | "boat" | "instabox" | "daytona" | "e2b" | "sprites" | "blaxel" | "modal" | "vercel" | "ssh";
 type Flag = "autoSleep" | "instantWake" | "snapshotsOrBaseEnv" | "baseEnv" | "templateBuilder" | "diskResize" |
-  "resize" | "billingAndCost" | "nativeSpendLimit" | "wallet" | "oauthAuth" | "apiKeyAuth" |
+  "resize" | "onlineDiskGrowth" | "billingAndCost" | "estimatedCost" | "nativeSpendLimit" | "wallet" | "oauthAuth" | "apiKeyAuth" |
   "sshExecTransport" | "previews" | "secretProxy" | "gpu";
 
 export interface Provider {
@@ -14,6 +14,7 @@ export interface Provider {
   keyUrl: string;
   sleep: "Memory" | "Disk" | "None";
   session: string;
+  sessionShort: string;
   idleCost: string;
   wake: string;
   transport: string;
@@ -72,16 +73,22 @@ export const providers = catalog as Provider[];
 const byId = new Map(providers.map((p) => [p.id, p]));
 export const providerFor = (id: ProviderId) => byId.get(id)!;
 export function currentProvider(state: UiState): Provider {
-  return state.providers.find((p) => p.id === state.activeProfile?.provider) ?? state.providers[0];
+  return state.activeProvider ?? state.providers.find((p) => p.id === state.activeProfile?.provider) ?? state.providers[0];
 }
 export const capabilities = (machine: MachineView) => providerFor(machine.provider).capabilities;
 export const accountId = (p: Profile) => p.provider + "/" + p.account;
-export const accountName = (p: Profile) => providerFor(p.provider).name + (p.account === "default" ? "" : " · " + p.account);
+export const isMinitap = (p: Profile) =>
+  p.provider === "e2b" && /^https:\/\/api\.machines\.minitap\.ai\/?$/i.test(p.endpoint);
+export const isCompatibleHost = (p: Profile) =>
+  p.provider === "e2b" && !!p.endpoint && !/^https:\/\/api\.e2b\.app\/?$/i.test(p.endpoint);
+
+export function accountName(p: Profile): string {
+  const name = isMinitap(p) ? "Minitap Machines" : isCompatibleHost(p) ? "E2B compatible" : providerFor(p.provider).name;
+  return name + (p.account === "default" ? "" : " · " + p.account);
+}
 
 export function costSource(state: UiState): "billed" | "estimated" | null {
-  const provider = currentProvider(state);
-  if (provider.capabilities.billingAndCost) return provider.id === "sprites" || provider.id === "instabox" ? "estimated" : "billed";
-  return state.settings.hourlyRate ? "estimated" : null;
+  return state.costs.source;
 }
 
 export function defaultProfile(provider: ProviderId, accounts: AccountView[]): Profile {
@@ -102,6 +109,7 @@ export function validateProfile(profile: Profile): string | null {
   if (["vercel", "blaxel"].includes(profile.provider) && !/^[a-z0-9_-]{1,64}$/i.test(profile.workspace)) {
     return "Enter your " + workspaceLabel(profile.provider)?.toLowerCase() + ".";
   }
+  if (!workspaceLabel(profile.provider) && profile.workspace) return "This provider has no workspace field.";
   if (profile.endpoint) {
     try {
       const url = new URL(profile.endpoint);

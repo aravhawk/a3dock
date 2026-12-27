@@ -214,7 +214,7 @@ impl MachineRuntime {
                     .await
                     .with_context(|| format!("relaying the {name} sign-in's callback on port {port}"))?,
             ),
-            (Some(port), None) => bail!("the {name} sign-in waits on port {port} on the machine, which t337 can't reach"),
+            (Some(port), None) => bail!("the {name} sign-in waits on port {port} on the machine, which this computer can't reach"),
             _ => None,
         };
         self.set_login_code(code);

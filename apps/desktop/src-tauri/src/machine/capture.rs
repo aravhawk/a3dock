@@ -115,11 +115,7 @@ impl MachineRuntime {
         }
         let (keys, requests): (Vec<_>, Vec<_>) =
             reads.into_iter().map(|(key, payload)| (key, ("projects.readFile".to_owned(), payload))).unzip();
-        let answers = tokio::time::timeout_at(
-            deadline,
-            upstream::call_many(&self.upstream()?, requests),
-        )
-        .await??;
+        let answers = tokio::time::timeout_at(deadline, upstream::call_many(&self.upstream()?, requests)).await??;
         let mut cache = self.cache.lock().unwrap();
         for (key, value) in keys.iter().zip(answers) {
             if let Ok(value) = value

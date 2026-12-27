@@ -1,6 +1,6 @@
 //! MCP server so coding agents on this computer (Claude Code, Codex) can drive t337:
 //! streamable HTTP on loopback, one JSON response per request. Local processes are trusted
-//! (they run as the user, who holds the Agent37 key anyway); Host and Origin checks keep web
+//! (they run as the user, who controls the connected accounts); Host and Origin checks keep web
 //! pages out.
 
 use crate::app::App;
@@ -40,11 +40,15 @@ pub fn url() -> String {
     format!("http://127.0.0.1:{MCP_PORT}/mcp")
 }
 
-pub async fn serve(app: Arc<App>) -> Result<()> { listen(app).await }
+pub async fn serve(app: Arc<App>) -> Result<()> {
+    listen(app).await
+}
 
-pub async fn serve_fleet(fleet: Arc<crate::fleet::Fleet>) -> Result<()> { listen(fleet).await }
+pub async fn serve_fleet(fleet: Arc<crate::fleet::Fleet>) -> Result<()> {
+    listen(fleet).await
+}
 
-async fn listen<T:Tools>(tools:Arc<T>) -> Result<()> {
+async fn listen<T: Tools>(tools: Arc<T>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", MCP_PORT))
         .await
         .with_context(|| format!("listening on port {MCP_PORT}"))?;
@@ -55,10 +59,12 @@ async fn listen<T:Tools>(tools:Arc<T>) -> Result<()> {
 /// What `tools/call` runs; a trait so the protocol is testable without a real app.
 trait Tools: Send + Sync + 'static {
     fn call(self: Arc<Self>, call: Call) -> impl Future<Output = Result<String>> + Send;
-    fn scoped(self: Arc<Self>, account:Option<String>, call:Call) -> impl Future<Output=Result<String>> + Send {
+    fn scoped(self: Arc<Self>, account: Option<String>, call: Call) -> impl Future<Output = Result<String>> + Send {
         async move {
-        if account.is_some() {bail!("This server manages a single account.");}
-        self.call(call).await
+            if account.is_some() {
+                bail!("This server manages a single account.");
+            }
+            self.call(call).await
         }
     }
 }
@@ -128,13 +134,17 @@ fn from_local_process(headers: &HeaderMap) -> bool {
 async fn dispatch<T: Tools>(tools: Arc<T>, request: Value) -> Option<Value> {
     let id = request.get("id")?.clone();
     let params = request.get("params").cloned().unwrap_or(Value::Null);
-    let account = params["arguments"]["account"].as_str().map(str::to_owned);
+    let account = params["arguments"].get("account");
+    if request["method"] == "tools/call" && account.is_some_and(|v| v.as_str().is_none_or(str::is_empty)) {
+        return Some(reply(id, Err((-32602, "Select an account ID from list_machines.".into()))));
+    }
+    let account = account.and_then(Value::as_str).map(str::to_owned);
     let result = match request["method"].as_str().unwrap_or_default() {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_list() })),
         "tools/call" => match parse_call(params) {
-            Ok(call) => Ok(match tools.scoped(account,call).await {
+            Ok(call) => Ok(match tools.scoped(account, call).await {
                 Ok(text) => content(text, false),
                 Err(e) => content(format!("{e:#}"), true),
             }),
@@ -182,7 +192,7 @@ fn tool_list() -> Value {
         json!({ "type":"string", "enum":ids, "description":format!("{description}. Exact resources and pricing depend on the provider.") })
     };
     let tool = |name: &str, description: &str, mut properties: Value, required: &[&str]| {
-        properties["account"]=json!({"type":"string","description":"Provider/account ID from list_machines. Defaults to the selected account."});
+        properties["account"] = json!({"type":"string","description":"Provider/account ID from list_machines. Defaults to the selected account."});
         json!({
             "name": name,
             "description": description,
@@ -192,29 +202,24 @@ fn tool_list() -> Value {
     json!([
         tool(
             "list_machines",
-            "Lists the user's t337 machines with id, size, state (working | idle | asleep | waking | \
-             sleeping | creating | missing | unknown (still checking)) and a detail line, why its last wake failed (wakeError), its agents \
-             by instanceId and whether each is signed in there (agents), whether it needs a sign-in, as no agent there is \
-             (needsSignIn), a sign-in running there (login), its T3 version (t3Version), its T3 projects (with progress while one \
-             is being added), whether T3 Connect is on (connect), its disk (usedGb, sizeGb, maxGb, warning), whether GitHub is \
-             signed in there (github), whether it was made from the user's base env template (fromTemplate), plus Agent37 costs \
-             today and this month (UTC days). `untracked` lists VMs that carry t337's tag on Agent37 but aren't machines \
-             here (id, name, status, created): they bill for their disk until deleted; t337 never deletes them on its own. \
-             `template` is the user's base env template new machines start from (savedAt, sizeGb, monthly, diskGb), or null; \
-             `baseEnv` the setup VM the user signs in on in t337's panel to make it (state, its checklist's steps, a sign-in \
-             running there), or null. The base env is set up and saved in t337's panel, not here.",
+            "Lists connected accounts, selected provider capabilities and this account's machines. \
+             Each machine reports its ID, name, size, power, work, projects, agents, T3 Connect, \
+             template, disk and available costs. A sleepWarning means billing may continue. \
+             Costs use UTC periods. Check costs.source for billed or estimated values and costs.current \
+             for freshness. Null source means no meter. Untracked machines may be in use on other computers. \
+             Configure the base environment or provider templates in the desktop app.",
             json!({}),
             &[],
         ),
         tool(
             "create_machine",
-            "Creates a new remote machine with T3 Code on it. Takes about half a minute. When it is ready, \
+            "Creates a billable remote machine with T3 Code or attaches the configured SSH host. When it is ready, \
              T3 Code shows the user a dialog to add it as a backend; tell the user to confirm it there. \
              `projects` (ids from list_projects) are then added to it as add_project does.",
             json!({
                 "name": { "type": "string", "description": "Unique machine name" },
                 "size": size("Defaults to small"),
-                "template": { "type": "boolean", "description": "Start from the user's base env template (their sign-ins and tools). Defaults to true when they have one" },
+                "template": { "type": "boolean", "description": "Use the selected account's default template. Defaults to true when one is selected." },
                 "projects": { "type": "array", "items": { "type": "string" }, "description": "Project ids from list_projects" },
             }),
             &["name"],
@@ -290,13 +295,13 @@ fn tool_list() -> Value {
             "sign_in_github",
             "Signs GitHub in on a machine with `gh auth login`, so clones and pushes there use the user's GitHub \
              account. Opens GitHub's device page in the user's browser on this computer and shows the code to \
-             type in t337's panel (list_machines' login.code has it too); the user must enter it and approve, so tell them to.",
+             type in the menu bar panel (list_machines' login.code has it too); the user must enter it and approve, so tell them to.",
             json!({ "machine": machine }),
             &["machine"],
         ),
         tool(
             "open_terminal",
-            "Opens a terminal window on this computer with a shell on the machine (SSH as root), for the user.",
+            "Opens an SSH or private browser terminal for the user on this computer.",
             json!({ "machine": machine }),
             &["machine"],
         ),
@@ -306,7 +311,7 @@ fn tool_list() -> Value {
              browser) reach it with their T3 account. Opens T3's sign-in page in the user's browser on \
              this computer; the user must approve it there, so tell them to. Restarts T3 on the \
              machine, so it refuses while an agent works there or waits on the user. A sleeping machine still wakes only \
-             through t337 on this computer (or for its own scheduled work).",
+             through the desktop app on this computer or for its own scheduled work.",
             json!({ "machine": machine }),
             &["machine"],
         ),
@@ -318,8 +323,8 @@ fn tool_list() -> Value {
         ),
         tool(
             "set_auto_sleep",
-            "Auto sleep on (default: the machine sleeps 3 minutes after its agents finish) or off (it \
-             stays up, and bills, until turned back on). Turning it off wakes a sleeping machine.",
+            "Enables the account's configured idle timer or keeps the machine awake. Disabling the timer \
+             wakes a sleeping machine and can incur charges. Requires autoSleep.",
             json!({ "machine": machine, "on": { "type": "boolean" } }),
             &["machine", "on"],
         ),
@@ -339,9 +344,8 @@ fn tool_list() -> Value {
         ),
         tool(
             "delete_machine",
-            "Permanently deletes a machine and everything on it, including work not pushed anywhere. Ask \
-             the user first. Refuses while an agent or build is working there; `discard: true` deletes \
-             anyway and loses that work.",
+            "Permanently deletes a cloud machine, including unpushed work. For Custom SSH this only detaches \
+             the server and hosting charges continue. Ask the user first. Refuses during work unless discard is true.",
             json!({ "machine": machine, "discard": { "type": "boolean", "description": "Delete even while work runs" } }),
             &["machine"],
         ),
@@ -357,7 +361,7 @@ impl Call {
                  T3 Code asks the user to add it as a backend."
             ),
             Self::SignInGithub { machine } => format!(
-                "GitHub's sign-in for {machine} is open in the browser; the user must enter the code t337 shows and \
+                "GitHub's sign-in for {machine} is open in the browser; the user must enter the code {NAME} shows and \
                  approve. list_machines shows github: true once done."
             ),
             Self::SignInAgent { machine, agent } => format!(
@@ -377,19 +381,30 @@ impl Call {
 }
 
 impl Tools for crate::fleet::Fleet {
-    async fn call(self:Arc<Self>,call:Call)->Result<String> {self.scoped(None,call).await}
+    async fn call(self: Arc<Self>, call: Call) -> Result<String> {
+        self.scoped(None, call).await
+    }
 
-    async fn scoped(self:Arc<Self>, account:Option<String>,call:Call)->Result<String> {
-        let app=self.app(account.as_deref())?;
-        let listing=matches!(call,Call::ListMachines{});
-        let result=app.call(call).await?;
-        if !listing {return Ok(result);}
-        let mut response:Value=serde_json::from_str(&result)?;
-        response["accounts"]=json!(self.accounts().iter().map(|a|json!({
-            "id":a.profile.id(),"provider":a.profile.provider,"machines":a.machines,"awake":a.awake,
-            "billingWarnings":a.warnings,"ready":a.ready,
-        })).collect::<Vec<_>>());
-        response["account"]=json!(account.or_else(||self.active().map(|p|p.id())));
+    async fn scoped(self: Arc<Self>, account: Option<String>, call: Call) -> Result<String> {
+        let app = self.app(account.as_deref())?;
+        // The user may switch accounts while the tool is running.
+        let selected = app.profile.id();
+        let listing = matches!(call, Call::ListMachines {});
+        let result = app.call(call).await?;
+        if !listing {
+            return Ok(result);
+        }
+        let mut response: Value = serde_json::from_str(&result)?;
+        response["accounts"] = json!(
+            self.accounts()
+                .iter()
+                .map(|a| json!({
+                    "id":a.profile.id(),"provider":a.profile.provider,"machines":a.machines,"awake":a.awake,
+                    "billingWarnings":a.warnings,"ready":a.ready,
+                }))
+                .collect::<Vec<_>>()
+        );
+        response["account"] = json!(selected);
         Ok(response.to_string())
     }
 }
@@ -419,7 +434,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
     Ok(match call {
         Call::ListMachines {} => {
             let (base_env, template) = app.base_env().map(|e| e.view()).unwrap_or_default();
-            json!({ "provider": app.provider().id().info(), "catalog":app.templates.view(), "machines": app.views(), "costs": app.costs(), "untracked": app.untracked(), "template": template, "baseEnv": base_env })
+            json!({ "provider": app.provider().info(), "catalog":app.templates.view(), "machines": app.views(), "costs": app.costs(), "untracked": app.untracked(), "template": template, "baseEnv": base_env })
                 .to_string()
         }
         Call::CreateMachine { name, size, template, projects } => {
@@ -488,7 +503,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             let m = app.machine(&machine)?;
             m.keep_awake(if on { Some(0) } else { None }).await?;
             match on {
-                true => format!("{} sleeps 3 minutes after its agents finish again.", m.record().name),
+                true => format!("{} uses the {}-minute idle timer again.", m.record().name, app.settings().idle_minutes),
                 false => format!("{} stays up until auto sleep is turned back on.", m.record().name),
             }
         }
@@ -507,10 +522,15 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             let record = m.record();
             app.delete_machine(&m, discard).await?;
             let name = record.name;
-            if record.client_tokens.is_empty() {
-                format!("Deleted {name}.")
+            let outcome = if app.provider().id() == crate::cloud::ProviderId::Ssh {
+                format!("Detached {name}. The host is still running and may incur charges.")
             } else {
-                format!("Deleted {name}. T3 Code still lists it until the user removes it there, under Settings → Environments.")
+                format!("Removed {name}. The app will verify deletion with the provider.")
+            };
+            if record.client_tokens.is_empty() {
+                outcome
+            } else {
+                format!("{outcome} Remove its entry in T3 Code under Settings → Environments.")
             }
         }
     })
@@ -603,6 +623,69 @@ async fn login_path() -> Option<&'static OsString> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_fleet_tool_routes_to_its_account_and_rejects_a_disconnected_target() {
+        use crate::{
+            agent37::fake::FakeAgent37,
+            app::Workspace,
+            cloud::{Profile, ProviderId, ProviderRegistry},
+            fleet::Fleet,
+            keychain::KeyStore,
+            machine::tests::{desktop, temp_dir},
+        };
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Cleanup(temp_dir("mcp-accounts"));
+        let fleet = Arc::new(Fleet::default());
+        fleet.load(&dir.0).unwrap();
+        let legacy = Profile::legacy();
+        let host = Profile {
+            provider: ProviderId::Ssh,
+            account: "work".into(),
+            workspace: "test-host".into(),
+            endpoint: String::new(),
+        };
+        let mut profiles = fleet.profiles();
+        profiles.select(host.clone()).unwrap();
+        fleet.commit(&dir.0, profiles).unwrap();
+        let fake = FakeAgent37::start().await;
+        // No SSH command is possible during inventory of an unattached host.
+        let ssh = ProviderRegistry::connect(&host, "", &KeyStore::new(&dir.0)).unwrap();
+        for (profile, provider) in [(&legacy, fake.client().into()), (&host, ssh)] {
+            let data = profile.dir(&dir.0).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+            let workspace = Workspace { profile: profile.clone(), credential_id: "fixture".into(), ports: fleet.ports() };
+            let app = App::with_provider(
+                provider,
+                workspace,
+                desktop(&data, "1.0"),
+                data,
+                tokio::sync::mpsc::unbounded_channel().0,
+                "t337-test",
+                None,
+            )
+            .unwrap();
+            fleet.insert(profile, app);
+        }
+        let list = |account| fleet.clone().scoped(account, Call::ListMachines {});
+        let selected: Value = serde_json::from_str(&list(None).await.unwrap()).unwrap();
+        assert_eq!(selected["account"], "ssh/work");
+        assert_eq!(selected["provider"]["capabilities"]["autoSleep"], false);
+        assert_eq!(selected["accounts"].as_array().unwrap().len(), 2);
+        let other: Value = serde_json::from_str(&list(Some(legacy.id())).await.unwrap()).unwrap();
+        assert_eq!(other["account"], "agent37/default");
+        assert_eq!(other["provider"]["capabilities"]["wallet"], true);
+        assert_eq!(fleet.active(), Some(host.clone()));
+        fleet.stop(&legacy.id());
+        assert!(list(Some(legacy.id())).await.is_err());
+        assert!(list(None).await.is_ok());
+        fleet.stop(&host.id());
+    }
+
     /// Echoes the parsed call; fails `sleep_machine`, and checks sizes as the app does.
     struct Echo;
 
@@ -663,6 +746,20 @@ mod tests {
         ] {
             assert_eq!(rpc("tools/call", bad).await["error"]["code"], -32602);
         }
+    }
+
+    #[tokio::test]
+    async fn every_tool_accepts_a_scope_and_invalid_accounts_never_fall_back_to_the_active_one() {
+        for t in tool_list().as_array().unwrap() {
+            assert_eq!(t["inputSchema"]["properties"]["account"]["type"], "string");
+        }
+        for account in [json!(123), json!(""), Value::Null] {
+            let r =
+                rpc("tools/call", json!({"name":"delete_machine", "arguments":{"machine":"dev", "account":account}})).await;
+            assert_eq!(r["error"]["code"], -32602);
+        }
+        let r = rpc("tools/call", json!({"name":"list_machines", "arguments":{"account":"boat/default"}})).await;
+        assert_eq!(r["result"], content("This server manages a single account.".into(), true));
     }
 
     async fn serve_echo() -> String {

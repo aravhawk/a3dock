@@ -380,7 +380,7 @@ async fn relay(m: &MachineRuntime, parts: Parts, body: Body, route: Relay) -> Re
         if let Some(authorization) = &route.authorization {
             rb = rb.header(m.auth_header(), authorization);
         }
-        Ok::<_,anyhow::Error>(rb.send().await?)
+        Ok::<_, anyhow::Error>(rb.send().await?)
     };
     let first = send().await;
     // Maybe never reached T3: the edge answers for a machine whose T3 doesn't (booting, a

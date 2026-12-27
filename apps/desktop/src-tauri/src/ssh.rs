@@ -84,8 +84,8 @@ impl Ssh {
     }
 
     /// Tunnels through `exe tunnel %h` instead, for a binary other than the app (tests, examples).
-    pub(crate) fn with_account(mut self, account:&str) -> Self {
-        self.account=(account!="default").then(||account.to_owned());
+    pub(crate) fn with_account(mut self, account: &str) -> Self {
+        self.account = (account != "default").then(|| account.to_owned());
         self
     }
 
@@ -113,7 +113,7 @@ impl Ssh {
         let _ = std::fs::remove_file(key);
         let _ = std::fs::remove_file(key.with_extension("pub"));
         let out = command("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", &format!("t337 {}", hostname()), "-f"])
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", &format!("{} {}", crate::branding::NAME, hostname()), "-f"])
             .arg(key)
             .stdin(std::process::Stdio::null())
             .output()
@@ -134,7 +134,7 @@ impl Ssh {
         if let Some(key) = self.client.ssh_key_by_fingerprint(&fp).await? {
             return Ok(key);
         }
-        match self.client.add_ssh_key(&public, &format!("{} (t337)", hostname())).await {
+        match self.client.add_ssh_key(&public, &format!("{} ({})", hostname(), crate::branding::NAME)).await {
             Ok(key) => Ok(key),
             Err(e) if agent37::is_code(&e, "ssh_key_exists") => self
                 .client
@@ -149,7 +149,7 @@ impl Ssh {
     /// character.
     fn proxy_command(&self) -> String {
         let exe = self.tunnel_exe.to_string_lossy().replace('%', "%%");
-        let account = self.account.as_ref().map(|a|format!(" {}",shell_quote(a))).unwrap_or_default();
+        let account = self.account.as_ref().map(|a| format!(" {}", shell_quote(a))).unwrap_or_default();
         format!("{} tunnel %h{account}", shell_quote(&exe))
     }
 
@@ -511,10 +511,12 @@ pub fn tunnel_main(args: &[std::ffi::OsString]) -> i32 {
         let host = args.first().and_then(|h| h.to_str()).ok_or_else(|| anyhow!("usage: t337 tunnel <instance-id>.agent37.app"))?;
         let id = instance_id_from_host(host).ok_or_else(|| anyhow!("{host} is not an Agent37 instance host"))?;
         let mut profile = crate::cloud::Profile::legacy();
-        if let Some(account)=args.get(1).and_then(|a|a.to_str()) {profile.account=account.into();}
-        let key = KeyStore::for_profile(&keychain::app_data_dir()?,&profile)?
+        if let Some(account) = args.get(1).and_then(|a| a.to_str()) {
+            profile.account = account.into();
+        }
+        let key = KeyStore::for_profile(&keychain::app_data_dir()?, &profile)?
             .key()?
-            .ok_or_else(|| anyhow!("no Agent37 key: set one up in t337 first"))?;
+            .ok_or_else(|| anyhow!("Set up an Agent37 key in {} first.", crate::branding::NAME))?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let done = runtime.block_on(tunnel(&tunnel_url(id), &key, tokio::io::stdin(), tokio::io::stdout()));
         // Stdin's reader thread may still be blocked on a read: don't wait for it.
@@ -524,7 +526,7 @@ pub fn tunnel_main(args: &[std::ffi::OsString]) -> i32 {
     match run() {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("t337 tunnel: {}", agent37::plain(&e));
+            eprintln!("{} tunnel: {}", crate::branding::NAME, agent37::plain(&e));
             1
         }
     }

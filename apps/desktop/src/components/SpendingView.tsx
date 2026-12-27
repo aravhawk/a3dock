@@ -79,7 +79,7 @@ export function SpendingView({ state, onBack }: { state: UiState; onBack: () => 
               costSource(state) === "estimated" ? "Estimates use metered usage at list prices." : "Provider charges can arrive late."}
             {" "}Limits reset monthly in UTC. Leave blank to remove a limit.
           </p>
-          {costSource(state) && <p className="hint">This month · {money(state.costs.month)}</p>}
+          {costSource(state) && <p className="hint">This month · {state.costs.current ? money(state.costs.month) : "Waiting for usage"}</p>}
         </section>
         <p className="hint">
           {caps.nativeSpendLimit && "Sprites also enforces each machine limit at list price and can stop ongoing work. "}

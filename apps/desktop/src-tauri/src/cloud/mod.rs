@@ -8,7 +8,6 @@ mod e2b;
 mod http;
 mod instabox;
 mod modal;
-pub fn resource_dir(dir: std::path::PathBuf) { let _ = modal::RESOURCES.set(dir); }
 pub mod oauth;
 mod profile;
 mod registry;
@@ -16,20 +15,50 @@ mod sprites;
 mod ssh;
 mod vercel;
 
+pub use crate::agent37::{Ack, ExecResult, Instance, Resize, Resized, Resources, Status, UsageRow};
 pub use profile::{Profile, Profiles};
 pub use registry::{ProviderCapabilities, ProviderId, ProviderInfo, ProviderRegistry};
-pub use crate::agent37::{Ack, ExecResult, Instance, Resize, Resized, Resources, Status, Usage, UsageRow};
 
 use crate::agent37::{self, shell_quote};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::{collections::HashMap, sync::{Arc, RwLock}, time::Duration};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 pub const GATEWAY: u16 = 3777;
+
+pub fn resource_dir(dir: std::path::PathBuf) {
+    let _ = modal::RESOURCES.set(dir);
+}
+
+/// A missing row in an account-wide bill means no charge. A 404 from a
+/// machine-specific meter means the old charge is no longer queryable.
+#[derive(Default)]
+pub struct Usage {
+    rows: HashMap<String, Option<UsageRow>>,
+}
+
+impl Usage {
+    pub fn row(&self, id: &str) -> Option<&UsageRow> {
+        self.rows.get(id)?.as_ref()
+    }
+    pub fn unavailable(&self, id: &str) -> bool {
+        matches!(self.rows.get(id), Some(None))
+    }
+}
+
+impl FromIterator<UsageRow> for Usage {
+    fn from_iter<T: IntoIterator<Item = UsageRow>>(iter: T) -> Self {
+        Self { rows: iter.into_iter().map(|row| (row.id.clone(), Some(row))).collect() }
+    }
+}
 
 /// A template reference and the names of secret proxies, never secret values or agent logins.
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -43,13 +72,21 @@ pub struct LaunchOptions {
 impl LaunchOptions {
     pub fn validate(&self, id: ProviderId) -> Result<()> {
         let caps = id.capabilities();
-        ensure!(self.template.is_empty() || id.info().template.is_some(), "This provider cannot launch from a custom template ID.");
+        ensure!(
+            self.template.is_empty() || id.info().template.is_some(),
+            "This provider cannot launch from a custom template ID."
+        );
         ensure!(self.template.len() <= 256 && !self.template.chars().any(char::is_control), "Invalid template.");
-        ensure!(self.gpu.is_empty() || (caps.gpu && ["T4", "L4", "A10G", "A100", "H100"].contains(&self.gpu.as_str())), "Unsupported GPU.");
+        ensure!(
+            self.gpu.is_empty() || (caps.gpu && ["T4", "L4", "A10G", "A100", "H100"].contains(&self.gpu.as_str())),
+            "Unsupported GPU."
+        );
         ensure!(self.secrets.is_empty() || caps.secret_proxy, "This provider has no secret proxy.");
         for name in &self.secrets {
-            ensure!(!name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                "Enter secret names only. Do not paste values.");
+            ensure!(
+                !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "Enter secret names only. Do not paste values."
+            );
         }
         Ok(())
     }
@@ -109,8 +146,14 @@ impl Edge {
 #[async_trait]
 pub trait CloudProvider: Send + Sync {
     fn id(&self) -> ProviderId;
+    /// A compatible host may expose only part of its parent's API.
+    fn info(&self) -> &'static ProviderInfo {
+        self.id().info()
+    }
     /// Validate the credential without creating anything, running a job or opening a port.
-    async fn validate(&self) -> Result<()> { self.instances().await.map(drop) }
+    async fn validate(&self) -> Result<()> {
+        self.instances().await.map(drop)
+    }
     async fn instances(&self) -> Result<Vec<Instance>>;
     /// Only a definitive missing resource may return None. Access errors are never deletion.
     async fn instance(&self, id: &str) -> Result<Option<Instance>>;
@@ -138,8 +181,12 @@ pub trait CloudProvider: Send + Sync {
     async fn set_limit(&self, _id: &str, _dollars: Option<f64>) -> Result<()> {
         bail!("{} has no provider-enforced spend limit.", self.id().info().name)
     }
-    fn agent37(&self) -> Option<&agent37::Client> { None }
-    fn clock_offset(&self) -> chrono::TimeDelta { chrono::TimeDelta::zero() }
+    fn agent37(&self) -> Option<&agent37::Client> {
+        None
+    }
+    fn clock_offset(&self) -> chrono::TimeDelta {
+        chrono::TimeDelta::zero()
+    }
 }
 
 /// Dynamic dispatch happens on control-plane calls. Proxy requests reuse authenticated routes.
@@ -152,7 +199,9 @@ pub struct Provider {
 
 impl std::ops::Deref for Provider {
     type Target = dyn CloudProvider;
-    fn deref(&self) -> &Self::Target { &*self.client }
+    fn deref(&self) -> &Self::Target {
+        &*self.client
+    }
 }
 
 impl Provider {
@@ -160,20 +209,39 @@ impl Provider {
         Self { client: Arc::new(client), routes: Default::default(), obtaining: Default::default() }
     }
 
-    pub fn capabilities(&self) -> &'static ProviderCapabilities { self.id().capabilities() }
+    pub fn capabilities(&self) -> &'static ProviderCapabilities {
+        &self.info().capabilities
+    }
 
     pub async fn instances_of(&self, app: &str) -> Result<Vec<Instance>> {
         Ok(self.instances().await?.into_iter().filter(|i| i.belongs_to(app)).collect())
     }
 
-    pub fn now(&self) -> chrono::DateTime<chrono::Utc> { chrono::Utc::now() + self.clock_offset() }
+    /// Some forks inherit labels from their parent and get new labels only after
+    /// allocation. Only accept the exact random name we durably reserved.
+    pub fn matches_launch(&self, vm: &Instance, app: &str, tag: &str) -> bool {
+        if matches!(self.id(), ProviderId::Blaxel | ProviderId::Sprites | ProviderId::Vercel) {
+            let Some(suffix) = tag.strip_prefix(crate::branding::APP_TAG).and_then(|s| s.strip_prefix('-')) else {
+                return false;
+            };
+            let nonce = suffix.strip_prefix("base-").unwrap_or(suffix);
+            return vm.id == tag && nonce.len() == 16 && nonce.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        }
+        vm.belongs_to(app) && vm.meta("machine") == Some(tag)
+    }
+
+    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + self.clock_offset()
+    }
 
     pub fn invalidate(&self, id: &str) {
         self.routes.write().unwrap().remove(id);
     }
 
     pub async fn prepare(&self, id: &str) -> Result<()> {
-        if self.agent37().is_some() || self.routes.read().unwrap().contains_key(id) { return Ok(()); }
+        if self.agent37().is_some() || self.routes.read().unwrap().contains_key(id) {
+            return Ok(());
+        }
         let _guard = self.obtaining.lock().await;
         if !self.routes.read().unwrap().contains_key(id) {
             let edge = self.route(id).await.context("opening the private machine route")?;
@@ -191,24 +259,66 @@ impl Provider {
     }
 
     pub async fn wait_ready(&self, created: &Instance) -> Result<()> {
-        if self.agent37().is_some() || created.status == Status::Running { return Ok(()); }
+        if self.agent37().is_some() || created.status == Status::Running {
+            return Ok(());
+        }
         tokio::time::timeout(Duration::from_secs(300), async {
+            let started = tokio::time::Instant::now();
             loop {
-                let vm = self.instance(&created.id).await?.context("Machine disappeared during startup.")?;
+                // The creation receipt can precede visibility in the read API.
+                let vm = match self.instance(&created.id).await? {
+                    Some(vm) => vm,
+                    None if started.elapsed() < Duration::from_secs(15) => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    None => bail!("Machine disappeared during startup."),
+                };
                 match vm.status {
                     Status::Running => return Ok(()),
-                    Status::Failed | Status::Deleted | Status::Deleting | Status::Stopped | Status::Sleeping =>
-                        bail!("Machine entered {} during startup. Check the image and provider quota.", vm.status),
+                    // Standby can be the initial deployed state. The first explicit
+                    // exec restores it, while a list or status poll must never do so.
+                    Status::Sleeping if self.id() == ProviderId::Blaxel => return Ok(()),
+                    Status::Failed | Status::Deleted | Status::Deleting | Status::Stopped | Status::Sleeping => {
+                        bail!("Machine entered {} during startup. Check the image and provider quota.", vm.status)
+                    }
                     _ => tokio::time::sleep(Duration::from_secs(2)).await,
                 }
             }
-        }).await.context("The provider did not finish booting within five minutes.")?
+        })
+        .await
+        .context("The provider did not finish booting within five minutes.")?
+    }
+
+    /// Setup machines have no background reaper. Keep a failed cleanup in the
+    /// catalog until a read independently confirms that the VM is gone.
+    pub async fn delete_and_confirm(&self, id: &str, current: &Instance) -> Result<()> {
+        ensure!(current.id == id, "The provider returned a different machine.");
+        if current.status == Status::Deleted {
+            return Ok(());
+        }
+        if current.status != Status::Deleting {
+            self.delete_instance(id).await?;
+        }
+        for attempt in 0..16 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 2000 })).await;
+            }
+            match self.instance(id).await? {
+                None => return Ok(()),
+                Some(vm) if vm.id == id && vm.status == Status::Deleted => return Ok(()),
+                _ => {}
+            }
+        }
+        bail!(
+            "Deletion is unconfirmed. The setup machine may still be billing. Check the provider dashboard and retry cleanup."
+        )
     }
 
     /// A transport success can hide an ignored suspend. Only an independent observation
     /// of a durable paused/stopped state counts. Never retry into a transition or force-stop.
     pub async fn verified_sleep(&self, id: &str) -> Result<Instance> {
-        ensure!(self.capabilities().auto_sleep,"This provider cannot pause a machine.");
+        ensure!(self.capabilities().auto_sleep, "This provider cannot pause a machine.");
         let mut last_error = self.sleep(id).await.err();
         let mut retries = 0;
         let mut running = 0;
@@ -217,26 +327,36 @@ impl Provider {
                 tokio::time::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 2000 })).await;
             }
             let vm = match self.instance(id).await {
-                Ok(Some(vm)) => vm,
+                Ok(Some(vm)) if vm.id == id => vm,
+                Ok(Some(_)) => bail!("The provider returned a different machine during sleep."),
                 Ok(None) => bail!("Machine disappeared during sleep."),
-                Err(e) => { last_error=Some(e); running=0; continue; }
+                Err(e) => {
+                    last_error = Some(e);
+                    running = 0;
+                    continue;
+                }
             };
             match vm.status {
-                Status::Sleeping | Status::Stopped => { self.invalidate(id); return Ok(vm); }
+                Status::Sleeping | Status::Stopped => {
+                    self.invalidate(id);
+                    return Ok(vm);
+                }
                 Status::Running => {
-                    if self.id()==ProviderId::Agent37 && last_error.is_some() {break;}
-                    running+=1;
-                    if running >= 3 && retries < 2 && self.id()!=ProviderId::Agent37 {
-                        retries+=1;
-                        running=0;
-                        last_error=self.sleep(id).await.err();
+                    if self.id() == ProviderId::Agent37 && last_error.is_some() {
+                        break;
+                    }
+                    running += 1;
+                    if running >= 3 && retries < 2 && self.id() != ProviderId::Agent37 {
+                        retries += 1;
+                        running = 0;
+                        last_error = self.sleep(id).await.err();
                     }
                 }
                 Status::Deleted | Status::Deleting | Status::Failed => break,
-                _ => running=0,
+                _ => running = 0,
             }
         }
-        Err(last_error.unwrap_or_else(||anyhow!("{} has not confirmed sleep.",self.id().info().name)))
+        Err(last_error.unwrap_or_else(|| anyhow!("{} has not confirmed sleep.", self.id().info().name)))
     }
 
     pub async fn exec_ok(&self, id: &str, command: &str) -> Result<String> {
@@ -263,7 +383,9 @@ impl Provider {
     }
 
     pub async fn exec_background(&self, id: &str, script: &str) -> Result<u32> {
-        if let Some(a) = self.agent37() { return a.exec_background(id, script).await; }
+        if let Some(a) = self.agent37() {
+            return a.exec_background(id, script).await;
+        }
         let cmd = format!("setsid bash -c {} </dev/null >/dev/null 2>&1 & echo $!", shell_quote(script));
         self.exec_ok(id, &cmd).await?.trim().parse().map_err(|_| anyhow!("No job PID returned."))
     }
@@ -274,7 +396,14 @@ mod tests;
 
 /// Local client headers must never compete with transport credentials or choose a guest port.
 pub fn forward_header(name: &str) -> bool {
-    !matches!(name, "x-agent37-key" | "x-daytona-preview-token" | "x-blaxel-authorization" | "x-blaxel-workspace"
-        | "e2b-traffic-access-token" | "authorization" | "proxy-authorization")
-        && !name.starts_with("x-t337-")
+    !matches!(
+        name,
+        "x-agent37-key"
+            | "x-daytona-preview-token"
+            | "x-blaxel-authorization"
+            | "x-blaxel-workspace"
+            | "e2b-traffic-access-token"
+            | "authorization"
+            | "proxy-authorization"
+    ) && !name.starts_with("x-t337-")
 }

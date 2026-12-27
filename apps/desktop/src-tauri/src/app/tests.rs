@@ -363,6 +363,18 @@ async fn creates_a_machine_from_the_template() {
     assert!(OPENED.lock().unwrap().iter().any(|u| u.starts_with("t3code://pair")));
 }
 
+/// A launch needs a durable way to recover its VM even if the provider's reply is lost.
+#[tokio::test]
+async fn an_unsavable_reservation_never_allocates_a_billable_machine() {
+    let l = launch("reservation-fails", FakeAgent37::start().await, None).await;
+    std::fs::create_dir(l.dir.join("state.tmp")).unwrap();
+    let Err(e) = l.app.create_machine("dev", "small", false, Vec::new()).await else { panic!("created") };
+    assert!(format!("{e:#}").contains("before allocation"));
+    assert!(l.fake.instances().is_empty());
+    assert!(l.app.views().is_empty());
+    assert!(l.app.ports.lock().unwrap().is_empty());
+}
+
 /// A create that fails after its VM was made hands the VM to the reaper.
 #[tokio::test]
 async fn a_failed_create_deletes_its_vm() {

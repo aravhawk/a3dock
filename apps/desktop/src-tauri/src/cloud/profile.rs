@@ -1,7 +1,7 @@
 //! Only routing information lives here. A profile never carries credentials in UI or disk JSON.
 use super::ProviderId;
 use crate::{branding, store::write_private};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -27,19 +27,26 @@ impl Profile {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let slug = |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c));
-        ensure!(slug(&self.account) && self.account == self.account.to_ascii_lowercase(), "Use lowercase letters, numbers, _ or - for the account name.");
+        let slug =
+            |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c));
+        ensure!(
+            slug(&self.account) && self.account == self.account.to_ascii_lowercase(),
+            "Use lowercase letters, numbers, _ or - for the account name."
+        );
         ensure!(self.endpoint.is_empty() || self.provider == ProviderId::E2b, "This provider has a fixed API endpoint.");
         if !self.endpoint.is_empty() {
             super::http::origin(&self.endpoint)?;
         }
         match self.provider {
             ProviderId::Ssh => ensure!(
-                self.workspace.len() <= 253 && self.workspace.starts_with(|c: char| c.is_ascii_alphanumeric())
+                self.workspace.len() <= 253
+                    && self.workspace.starts_with(|c: char| c.is_ascii_alphanumeric())
                     && self.workspace.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)),
                 "Enter a host alias from your SSH config, without flags or a username."
             ),
-            ProviderId::Blaxel | ProviderId::Vercel => ensure!(slug(&self.workspace), "Enter the provider workspace or project ID."),
+            ProviderId::Blaxel | ProviderId::Vercel => {
+                ensure!(slug(&self.workspace), "Enter the provider workspace or project ID.")
+            }
             _ => ensure!(self.workspace.is_empty(), "Unexpected workspace."),
         }
         Ok(())
@@ -67,6 +74,10 @@ impl Profile {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Profiles {
+    /// A single login item serves every account. Older state stored this setting
+    /// directly in the original Agent37 workspace.
+    #[serde(default)]
+    pub start_at_login: Option<bool>,
     pub active: Option<String>,
     pub accounts: Vec<Profile>,
     #[serde(default)]
@@ -94,7 +105,7 @@ impl Profiles {
         Ok(profiles)
     }
 
-    pub fn enabled(&self) -> impl Iterator<Item=&Profile> {
+    pub fn enabled(&self) -> impl Iterator<Item = &Profile> {
         self.accounts.iter().filter(|p| !self.disconnected.contains(&p.id()))
     }
 

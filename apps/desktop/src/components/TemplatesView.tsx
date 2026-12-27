@@ -41,7 +41,7 @@ export function TemplatesView({ state, onBack, onSync }: { state: UiState; onBac
             <div className="card group">
               <div className="line is-stacked">
                 <p className={draft.paused ? "line-title" : "billing-alert"} role="status">
-                  {draft.cleanup ? "Saved · Finish cleanup" : draft.warning ? "Sleep unconfirmed. Check billing." :
+                  {draft.cleanup ? "Cleanup pending. Check billing." : draft.warning ? "Sleep unconfirmed. Check billing." :
                     draft.paused ? "Setup VM paused" : "This setup VM may still be billing."}
                 </p>
                 {draft.cleanup ? <button disabled={busy} className="btn btn-primary" onClick={() => void run({ action: "discard" })}>Finish cleanup</button> :
@@ -76,7 +76,8 @@ export function TemplatesView({ state, onBack, onSync }: { state: UiState; onBac
               <span className="line-text"><span className="line-title">Install developer tools</span><span className="hint">Claude Code, Codex, GitHub CLI and SSH</span></span>
               <input type="checkbox" role="switch" className="switch" checked={tools} onChange={(e) => setTools(e.target.checked)} />
             </label>
-            <p className="hint">Opens a billable setup VM. Sign in once and customize it in the terminal. Save a private template to reuse it.</p>
+            <p className="hint">Opens a billable setup VM. Sign in once and customize it in the terminal. Save the template to reuse it.</p>
+            {provider.id === "instabox" && <p className="hint">InstaBox requires a workspace VM for snapshots. Only sign in if you trust everyone with workspace access.</p>}
             <p className="hint">{provider.id === "sprites" ? "Saved checkpoints retain their source Sprite and its storage charges." : provider.idleCost}</p>
           </section>
         )}

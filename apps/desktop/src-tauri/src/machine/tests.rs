@@ -730,6 +730,16 @@ async fn a_keepalive_repair_that_failed_is_made_again() {
     assert_eq!(Some(h.machine.record().keepalive_url), url);
 }
 
+#[test]
+fn a_watchdog_outage_reports_the_correct_provider_and_idle_policy() {
+    for provider in crate::cloud::ProviderRegistry::all() {
+        let message = watchdog_warning(provider, 17);
+        assert!(message.contains(&provider.name), "{message}");
+        assert_eq!(message.contains("17 min"), provider.capabilities.auto_sleep, "{message}");
+        assert_eq!(message.contains("no automatic pause"), !provider.capabilities.auto_sleep, "{message}");
+    }
+}
+
 /// The watchdog dies (a crash loop after an upgrade): after a few minutes of failed polls it is
 /// provisioned again, once. Still dead, the user is told once, its stale countdown is no longer
 /// shown, and the machine is put to sleep through Agent37 once nothing runs in T3 and nobody

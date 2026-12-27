@@ -104,7 +104,7 @@ export function NewMachine({ state, onCreate, onBack }: Props) {
           <span className="section-title">Org Secrets (optional)</span>
           <input className="input mono" placeholder="SECRET_NAME, OTHER_NAME" value={secrets} autoComplete="off"
             pattern="[A-Za-z0-9_, ]*" title="Enter secret names only" onChange={(e) => setSecrets(e.target.value)} />
-          <span className="hint">Names only. InstaBox supplies the values through its proxy.</span>
+          <span className="hint">Names only. InstaBox supplies the values through its proxy. This machine is visible in your workspace. Its port is private.</span>
         </label>}
         {caps.gpu && <label className="field">
           <span className="section-title">GPU</span>

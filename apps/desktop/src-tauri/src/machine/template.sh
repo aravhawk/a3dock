@@ -38,9 +38,9 @@ case "$1" in
     ;;
   seal)
     exec 9>terminal.lock
-    flock -n 9 || { echo 'Close the template terminal tab, then save again.' >&2; exit 1; }
+    flock -w 2 9 || { echo 'Close the template terminal tab, then save again.' >&2; exit 1; }
     stop_gateway
-    rm -f template.json template.mjs template.sh terminal.sock
+    rm -f template.json template.mjs template.sh terminal.sock terminal.attached
     ;;
   *) exit 2 ;;
 esac

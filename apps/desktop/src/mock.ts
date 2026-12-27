@@ -24,8 +24,6 @@ import type {
   UiState,
 } from "./types";
 
-const params = new URLSearchParams(location.search);
-
 type Seed = Pick<MachineView, "id" | "name" | "size" | "state" | "detail" | "paired"> & Partial<MachineView>;
 
 /** T3's default Claude and Codex instances (those t337 signs in), both signed in or neither. */
@@ -46,7 +44,7 @@ const disk = (usedGb: number, sizeGb: number, warning: NonNullable<MachineView["
 
 const machine = (m: Seed): MachineView => ({
   provider: "agent37",
-  budgetWarning: null, sleepWarning: null, monthCost: null,
+  budgetWarning: null, sleepWarning: null, monthCost: null, dataDiskGib: null,
   wakeError: null,
   countdown: null,
   ...agents(true),
@@ -241,7 +239,12 @@ const TEMPLATE = { savedAt: Date.now() - 5 * 86_400_000, sizeGb: 7.4, monthly: 0
 
 const ACCOUNT = { workspace: "Acme", balance: 18.35, autoTopUp: false };
 
-function seed(): UiState {
+const costMeter = (id: ProviderId, rate?: number | null): UiState["costs"]["source"] => {
+  const caps = providerFor(id).capabilities;
+  return caps.estimatedCost || rate ? "estimated" : caps.billingAndCost ? "billed" : null;
+};
+
+export function seed(params: URLSearchParams): UiState {
   const m = params.get("machines");
   const all = [...seedMachines(), ...manyExtra()];
   const count = Number(m);
@@ -264,6 +267,7 @@ function seed(): UiState {
   for (const [index, m] of machines.entries()) {
     m.provider = provider.id;
     m.monthCost = provider.capabilities.billingAndCost ? [2.14, 0.43, 4.27][index] ?? null : null;
+    m.dataDiskGib = provider.capabilities.onlineDiskGrowth ? 20 : null;
     if (!provider.capabilities.autoSleep) { m.state = "idle"; m.countdown = null; m.detail = "Running"; }
     if (!provider.capabilities.diskResize) m.disk = null;
     if (preview && !index) {
@@ -279,7 +283,7 @@ function seed(): UiState {
   const saved = provider.capabilities.templateBuilder && params.has("template");
   return {
     setup,
-    providers, appName: APP_NAME, oauthClientId: null, activeProfile: configured ? profile : null,
+    providers, activeProvider: null, appName: APP_NAME, oauthClientId: null, activeProfile: configured ? profile : null,
     accounts: profiles.map((profile,i) => ({ profile, machines: i ? 0 : machines.length, awake: i ? 0 : machines.filter((m) => m.state === "working" || m.state === "idle").length, warnings: !i && preview ? 1 : 0, ready: true })),
     catalog: { active: saved ? "sample" : "", draft: null,
       images: saved ? [{ name: "Web development", reference: "sample", source: null, savedAt: Date.now() / 1000 }] : [] },
@@ -287,7 +291,7 @@ function seed(): UiState {
     setupBusy: params.get("busy") === "1",
     account: provider.capabilities.wallet && configured ? { ...ACCOUNT } : null,
     machines,
-    costs: { today: 0.21, month: 6.84 },
+    costs: { today: 0.21, month: 6.84, current: true, source: costMeter(provider.id) },
     settings: { startAtLogin: true, idleMinutes: 3, sleepOnLimit: true, monthlyLimit: null, hourlyRate: null, machineLimits: {} },
     sizes: [
       { id: "small", spec: "2 vCPU · 4 GB", hourly: HOURLY.small },
@@ -302,8 +306,8 @@ function seed(): UiState {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export function mockBackend(): Backend {
-  let state = seed();
+export function mockBackend(params = new URLSearchParams(location.search)): Backend {
+  let state = seed(params);
   const listeners = new Set<(s: UiState) => void>();
 
   const emit = () => {
@@ -356,8 +360,8 @@ export function mockBackend(): Backend {
     if (state.activeProfile) workspaces.set(accountId(state.activeProfile), structuredClone(state));
     const workspace = workspaces.get(accountId(profile));
     const next = workspace ?? {
-      ...seed(), machines: [], account: providerFor(profile.provider).capabilities.wallet ? { ...ACCOUNT } : null,
-      costs: { today: 0, month: 0 }, catalog: { active: "", draft: null, images: [] }, template: null, baseEnv: null,
+      ...seed(params), machines: [], account: providerFor(profile.provider).capabilities.wallet ? { ...ACCOUNT } : null,
+      costs: { today: 0, month: 0, current: true, source: costMeter(profile.provider) }, catalog: { active: "", draft: null, images: [] }, template: null, baseEnv: null,
     };
     state = { ...next, setup: state.setup, activeProfile: profile, accounts: state.accounts };
   };
@@ -433,6 +437,7 @@ export function mockBackend(): Backend {
     async git_identity() { return ["Sample", "sample@example.invalid"]; },
     async listening_ports() { return [3000, 5173]; },
     async open_preview() {},
+    async grow_disk({ id, gib }) { patch(id, { dataDiskGib: gib }); },
 
     async create_machine({ name, size, template, projects }) {
       if (state.machines.some((m) => m.name === name)) throw `a machine called "${name}" already exists`;
@@ -672,6 +677,7 @@ export function mockBackend(): Backend {
 
     async update_settings({ settings }) {
       state.settings = settings;
+      if (state.activeProfile) state.costs.source = costMeter(state.activeProfile.provider, settings.hourlyRate);
       emit();
     },
 

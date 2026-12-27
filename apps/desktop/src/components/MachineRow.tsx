@@ -1,4 +1,4 @@
-import { providerFor } from "../cloud";
+import type { Provider } from "../cloud";
 import { money } from "../machine";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MachineView, Size } from "../types";
@@ -19,6 +19,7 @@ import { DeleteErrorNote, DeviceCode, Spinner, StatusDot, useArmed, useDetail } 
 import { Icon } from "./Icons";
 
 interface Props {
+  provider: Provider;
   machine: MachineView;
   sizes: Size[];
   /** label of the command currently running for this machine */
@@ -35,6 +36,7 @@ interface Props {
 
 export function MachineRow({
   machine: m,
+  provider,
   sizes,
   pending,
   deleteError,
@@ -78,9 +80,9 @@ export function MachineRow({
             ) : (
               <span className="row-name">{m.name}</span>
             )}
-            <span className="badge provider-badge">{m.provider === "ssh" ? "SSH" : providerFor(m.provider).name}</span>
+            <span className="badge provider-badge">{m.provider === "ssh" ? "SSH" : provider.name}</span>
             {m.monthCost != null && <span className="row-cost" title="This month">
-              {["agent37", "boat"].includes(m.provider) ? "" : "≈"}{money(m.monthCost)}
+              {provider.capabilities.estimatedCost || !provider.capabilities.billingAndCost ? "≈" : ""}{money(m.monthCost)}
             </span>}
           </div>
           <div className="row-detail" title={detail}>

@@ -1,6 +1,6 @@
 use super::{Profile, Provider};
 use crate::{agent37, keychain::KeyStore};
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -45,7 +45,9 @@ registry! {
 }
 
 impl Default for ProviderId {
-    fn default() -> Self { Self::Agent37 }
+    fn default() -> Self {
+        Self::Agent37
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -57,8 +59,10 @@ pub struct ProviderCapabilities {
     pub base_env: bool,
     pub template_builder: bool,
     pub disk_resize: bool,
+    pub online_disk_growth: bool,
     pub resize: bool,
     pub billing_and_cost: bool,
+    pub estimated_cost: bool,
     pub native_spend_limit: bool,
     pub wallet: bool,
     pub oauth_auth: bool,
@@ -69,7 +73,7 @@ pub struct ProviderCapabilities {
     pub gpu: bool,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderInfo {
     pub id: ProviderId,
@@ -78,6 +82,7 @@ pub struct ProviderInfo {
     pub sleep: String,
     pub idle_cost: String,
     pub session: String,
+    pub session_short: String,
     pub wake: String,
     pub transport: String,
     pub template: Option<String>,

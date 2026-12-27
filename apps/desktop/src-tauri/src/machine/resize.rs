@@ -124,7 +124,10 @@ impl MachineRuntime {
 
     /// Its disk for the UI: none until its usage was read once.
     pub fn disk_view(&self) -> Option<DiskView> {
-        if !self.shared.cloud.capabilities().disk_resize { return None; }
+        let caps = self.shared.cloud.capabilities();
+        if !caps.disk_resize || caps.online_disk_growth {
+            return None;
+        }
         let size_gb = self.instance()?.resources.disk;
         let usage = self.disk.lock().unwrap().usage?;
         let held = self.watchdog_status().is_none_or(|w| !unattended(&w, self.since_user_action()));
@@ -139,7 +142,9 @@ impl MachineRuntime {
     /// New size: an idle machine is moved onto it now, woken first if asleep; a working one, or
     /// one where an agent waits on the user, once it next goes idle (the run loop).
     pub async fn resize(&self, size: &str) -> Result<()> {
-        if !self.shared.cloud.capabilities().resize { anyhow::bail!("This provider cannot resize a machine."); }
+        if !self.shared.cloud.capabilities().resize {
+            anyhow::bail!("This provider cannot resize a machine.");
+        }
         let wanted = provision::size(size)?;
         if self.record().size != size {
             self.update_record(|m| m.size = size.to_owned());
@@ -163,10 +168,34 @@ impl MachineRuntime {
         Ok(())
     }
 
+    /// Explicit data-disk growth is separate from Agent37's unattended /root
+    /// policy. Recheck the live size under the lifecycle lock. Never wake a VM
+    /// or request a cold restart to apply it.
+    pub async fn grow_disk(&self, gib: u32) -> Result<()> {
+        if !self.provider().capabilities().online_disk_growth {
+            bail!("This provider does not support online disk growth.");
+        }
+        let _guard = self.waking.lock().await;
+        if self.power() != Power::Running || self.is_stopping() {
+            bail!("Wake this machine before growing its disk.");
+        }
+        if let Some(reason) = self.budget_warning() {
+            bail!("{reason}. Disk growth blocked.");
+        }
+        let to = Resize { disk: Some(gib), ..Default::default() };
+        self.provider().resize(&self.id(), &to).await?;
+        self.refresh_power().await?;
+        self.shared.changed();
+        Ok(())
+    }
+
     /// Applies what waits for an idle machine (a new size) or an unattended one (a bigger disk),
     /// and warns, once each time, of a disk filling up.
     pub(super) async fn maintain(&self, s: &WatchdogStatus) {
-        if !self.shared.cloud.capabilities().disk_resize { return; }
+        let caps = self.shared.cloud.capabilities();
+        if !caps.disk_resize || caps.online_disk_growth {
+            return;
+        }
         let Some(instance) = self.instance().filter(|i| i.status == Status::Running) else { return };
         let usage = s.disk.or(self.disk.lock().unwrap().usage);
         let grow = unattended(s, self.since_user_action());
@@ -201,7 +230,7 @@ impl MachineRuntime {
         if nearly_full && !d.told_nearly_full {
             self.shared.notify(
                 format!("{name}'s disk is nearly full"),
-                "Over 95% full while it's in use. t337 makes it bigger once nobody is using it; until then, work there may fail.",
+                "Over 95% full. The disk will grow when the machine is idle. Writes may fail until then.",
             );
         }
         d.told_nearly_full = nearly_full;
@@ -209,7 +238,7 @@ impl MachineRuntime {
         if at_max && !d.told_at_max {
             self.shared.notify(
                 format!("{name}'s disk is full"),
-                format!("It is at {} GB, the most t337 gives a machine. Free up space there.", provision::MAX_DISK_GB),
+                format!("The disk is at the {} GB limit. Free up space on the machine.", provision::MAX_DISK_GB),
             );
         }
         d.told_at_max = at_max;

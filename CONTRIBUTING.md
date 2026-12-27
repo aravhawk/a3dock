@@ -4,7 +4,7 @@ The [Code of Conduct](CODE_OF_CONDUCT.md) covers all participation. Use [GitHub 
 
 ## Set up
 
-Install stable [Rust via rustup](https://rustup.rs/) with Clippy, [Bun](https://bun.sh/), and [Node.js](https://nodejs.org/) for the frontend tools. CI uses Bun 1.3.14 and Node.js 22.
+Install stable [Rust via rustup](https://rustup.rs/) with Clippy, [Bun](https://bun.sh/), and [Node.js](https://nodejs.org/) for frontend tools and guest service tests. CI uses Bun 1.3.14 and Node.js 24.
 
 Linux also needs [Tauri system packages](https://v2.tauri.app/start/prerequisites/#linux). On Debian or Ubuntu, run
 
@@ -24,7 +24,8 @@ bun run dev
 Run these commands from the repository root. The parentheses keep each directory change local to its command.
 
 ```sh
-(cd apps/desktop && bun run build)
+(cd apps/desktop && bun run typecheck && bun run lint && bun run test && bun run bundle)
+(cd apps/desktop/src-tauri && cargo check)
 (cd apps/desktop/src-tauri && cargo clippy --all-targets)
 (cd apps/desktop/src-tauri && cargo test --all-targets)
 bun run build:desktop

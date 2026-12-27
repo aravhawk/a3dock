@@ -96,6 +96,7 @@ struct Account {
 struct UiState {
     providers: &'static [ProviderInfo],
     active_profile: Option<Profile>,
+    active_provider: Option<&'static ProviderInfo>,
     accounts: Vec<AccountView>,
     oauth_client_id: Option<&'static str>,
     app_name: &'static str,
@@ -128,14 +129,21 @@ impl Ui {
         let app = self.app().ok();
         let (base_env, template) = app.as_ref().and_then(|a| a.base_env()).map(|env| env.view()).unwrap_or_default();
         UiState {
-            providers:ProviderRegistry::all(), active_profile:self.fleet.active(),accounts:self.fleet.accounts(),
-            app_name:crate::branding::NAME,oauth_client_id:option_env!("INSTABOX_OAUTH_CLIENT_ID"),
+            active_provider: app.as_ref().map(|app| app.provider().info()),
+            providers: ProviderRegistry::all(),
+            active_profile: self.fleet.active(),
+            accounts: self.fleet.accounts(),
+            app_name: crate::branding::NAME,
+            oauth_client_id: option_env!("INSTABOX_OAUTH_CLIENT_ID"),
             setup: setup.setup,
             setup_busy: setup.busy,
             account: self.account.lock().unwrap().clone(),
             machines: app.as_ref().map(|a| a.views()).unwrap_or_default(),
             costs: app.as_ref().map(|a| a.costs()).unwrap_or_default(),
-            settings: app.as_ref().map(|a| a.settings()).unwrap_or_default(),
+            settings: Settings {
+                start_at_login: self.fleet.start_at_login(),
+                ..app.as_ref().map(|a| a.settings()).unwrap_or_default()
+            },
             sizes: provision::sizes(),
             disk_monthly_per_gb: pricing::DISK_USD_PER_GB_MONTH,
             template,
@@ -170,19 +178,26 @@ fn send_state(handle: &AppHandle, to_panel: bool) {
 
 fn update_tray(handle: &AppHandle, state: &UiState) {
     let Some(tray) = handle.tray_by_id("main") else { return };
-    let awake:usize = state.accounts.iter().map(|a|a.awake).sum();
-    let warnings:usize = state.accounts.iter().map(|a|a.warnings).sum();
-    let name=crate::branding::NAME;
-    let tip = if warnings>0 { format!("{name} · {warnings} billing warnings") }
-        else if awake>0 {format!("{name} · {awake} awake")} else {format!("{name} · no machines awake")};
+    let awake: usize = state.accounts.iter().map(|a| a.awake).sum();
+    let warnings: usize = state.accounts.iter().map(|a| a.warnings).sum();
+    let name = crate::branding::NAME;
+    let tip = if warnings > 0 {
+        format!("{name} · {warnings} billing warnings")
+    } else if awake > 0 {
+        format!("{name} · {awake} awake")
+    } else {
+        format!("{name} · no machines awake")
+    };
     let _ = tray.set_tooltip(Some(tip));
 }
 
-async fn refresh_account(handle: &AppHandle, app:&Arc<App>) {
-    let Some(client)=app.provider().agent37() else { return; };
-    let ui=handle.state::<Ui>();
+async fn refresh_account(handle: &AppHandle, app: &Arc<App>) {
+    let Some(client) = app.provider().agent37() else {
+        return;
+    };
+    let ui = handle.state::<Ui>();
     match client.billing().await {
-        Ok(b) if ui.app().is_ok_and(|current|Arc::ptr_eq(&current,app)) => {
+        Ok(b) if ui.app().is_ok_and(|current| Arc::ptr_eq(&current, app)) => {
             let auto_top_up = b.auto_top_up.is_some_and(|t| t.enabled);
             *ui.account.lock().unwrap() = Some(Account { workspace: None, balance: b.balance_usd, auto_top_up });
         }
@@ -206,8 +221,8 @@ async fn background(handle: AppHandle, app: Arc<App>) {
     loop {
         tokio::time::sleep(ACCOUNT_EVERY).await;
         app.templates.pause_if_idle(&app).await;
-        if handle.state::<Ui>().app().is_ok_and(|current|Arc::ptr_eq(&current,&app)) {
-            refresh_account(&handle,&app).await;
+        if handle.state::<Ui>().app().is_ok_and(|current| Arc::ptr_eq(&current, &app)) {
+            refresh_account(&handle, &app).await;
             emit_state(&handle);
         }
     }
@@ -434,7 +449,10 @@ async fn create_machine(
 ) -> Res {
     let app = ui.app()?;
     let template = template.unwrap_or(app.has_template());
-    app.launch(&name,&size,template,projects.unwrap_or_default(),options.unwrap_or_default()).await.map(drop).map_err(err)
+    app.launch(&name, &size, template, projects.unwrap_or_default(), options.unwrap_or_default())
+        .await
+        .map(drop)
+        .map_err(err)
 }
 
 /// This computer's T3 projects that can go to a machine.
@@ -501,7 +519,7 @@ async fn sign_in_github(ui: State<'_, Ui>, id: String) -> Res<bool> {
     finished(ui.app()?.machine(&id).map_err(err)?.sign_in_github().await)
 }
 
-/// A shell on a machine, or the base env, in the system terminal.
+/// A shell in the system terminal on Agent37 or a private browser terminal elsewhere.
 #[tauri::command]
 async fn open_terminal(ui: State<'_, Ui>, id: String) -> Res {
     ui.app()?.open_terminal(&id).await.map_err(err)
@@ -523,24 +541,31 @@ fn open_url(url: String) -> Res {
     app::open_web_page(&url).map_err(err)
 }
 
-/// Creates the base env VM (from the template if `edit`) and installs the tools; resolves once
-/// it is ready.
+/// Enumerate destination references and enrollment status without returning any secrets.
 #[tauri::command]
-fn developer_targets(ui: State<'_,Ui>) -> Vec<crate::developer::Choice> { ui.fleet.developer_targets() }
-
-#[tauri::command]
-async fn sync_developer(ui: State<'_,Ui>, targets: Vec<crate::developer::Target>, settings: Option<crate::developer::Settings>) -> Res<usize> {
-    let _guard=ui.init_lock.lock().await;
-    ui.fleet.sync_developer(targets,settings).map_err(err)
+fn developer_targets(ui: State<'_, Ui>) -> Vec<crate::developer::Choice> {
+    ui.fleet.developer_targets()
 }
 
 #[tauri::command]
-async fn git_identity() -> [String;2] { crate::developer::git_identity().await }
+async fn sync_developer(
+    ui: State<'_, Ui>,
+    targets: Vec<crate::developer::Target>,
+    settings: Option<crate::developer::Settings>,
+) -> Res<usize> {
+    let _guard = ui.init_lock.lock().await;
+    ui.fleet.sync_developer(targets, settings).map_err(err)
+}
+
+#[tauri::command]
+async fn git_identity() -> [String; 2] {
+    crate::developer::git_identity().await
+}
 
 #[tauri::command]
 async fn template_action(ui: State<'_, Ui>, request: crate::templates::Action) -> Res {
-    let app=ui.app()?;
-    app.templates.run(&app,request).await.map_err(err)
+    let app = ui.app()?;
+    app.templates.run(&app, request).await.map_err(err)
 }
 
 #[tauri::command]
@@ -607,6 +632,11 @@ async fn keep_awake(ui: State<'_, Ui>, id: String, minutes: Option<u32>) -> Res 
 }
 
 #[tauri::command]
+async fn grow_disk(ui: State<'_, Ui>, id: String, gib: u32) -> Res {
+    ui.app()?.machine(&id).map_err(err)?.grow_disk(gib).await.map_err(err)
+}
+
+#[tauri::command]
 async fn resize_machine(ui: State<'_, Ui>, id: String, size: String) -> Res {
     ui.app()?.machine(&id).map_err(err)?.resize(&size).await.map_err(err)
 }
@@ -620,9 +650,19 @@ async fn delete_machine(ui: State<'_, Ui>, id: String, discard: Option<bool>) ->
 
 #[tauri::command]
 async fn update_settings(handle: AppHandle, ui: State<'_, Ui>, settings: Settings) -> Res {
+    let _guard = ui.init_lock.lock().await;
     let app = ui.app()?;
-    if app.settings().start_at_login != settings.start_at_login {
+    settings.validate(app.provider().capabilities()).map_err(err)?;
+    let previous = ui.fleet.start_at_login();
+    if previous != settings.start_at_login {
+        let root = handle.path().app_data_dir().map_err(|e| e.to_string())?;
+        let mut profiles = ui.fleet.profiles();
+        profiles.start_at_login = Some(settings.start_at_login);
         apply_autostart(&handle, settings.start_at_login).map_err(|e| format!("Couldn't change start at login: {e}"))?;
+        if let Err(e) = ui.fleet.commit(&root, profiles) {
+            let _ = apply_autostart(&handle, previous);
+            return Err(err(e));
+        }
     }
     app.update_settings(settings).await.map_err(err)?;
     emit_state(&handle);
@@ -640,7 +680,7 @@ async fn setup_action(handle: AppHandle, ui: State<'_, Ui>, action: String) -> R
     match app {
         None => init(handle.clone()).await,
         Some(app) => {
-            refresh_account(&handle,&app).await;
+            refresh_account(&handle, &app).await;
             emit_state(&handle);
         }
     }
@@ -684,6 +724,7 @@ pub fn run() {
             pair_machine,
             delete_machine,
             resize_machine,
+            grow_disk,
             keep_awake,
             sign_in_agent,
             sign_in_github,
@@ -715,8 +756,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let open = MenuItem::with_id(app, "open", format!("Open {}",crate::branding::NAME), true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", format!("Quit {}",crate::branding::NAME), true, None::<&str>)?;
+            let open = MenuItem::with_id(app, "open", format!("Open {}", crate::branding::NAME), true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", format!("Quit {}", crate::branding::NAME), true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
             TrayIconBuilder::with_id("main")
                 .icon_templated(tauri::image::Image::from_bytes(TRAY_ICON)?)
@@ -765,7 +806,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building t337")
+        .expect("error while building the desktop app")
         .run(|_, event| {
             // A tray app keeps running with its window closed.
             if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event {
