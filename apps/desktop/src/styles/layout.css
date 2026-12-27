@@ -307,3 +307,17 @@
     transform: translateY(6px);
   }
 }
+
+.update-notes {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 9rem;
+  overflow-y: auto;
+}
+.update-card .foot-row {
+  align-items: center;
+}
+.update-card progress {
+  width: 100%;
+  accent-color: var(--primary);
+}

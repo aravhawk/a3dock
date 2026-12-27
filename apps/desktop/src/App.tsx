@@ -5,6 +5,8 @@ import { machineKey, type Action, type LoginAction } from "./machine";
 import { BaseEnvCard, BaseEnvView, SetupBaseEnvCard } from "./components/BaseEnv";
 import { MachineRow } from "./components/MachineRow";
 import { NewMachine, type NewMachineChoice } from "./components/NewMachine";
+import { supportsUpdates, updates } from "./updates";
+import { UpdateIndicator } from "./components/Updates";
 import { SettingsView } from "./components/SettingsView";
 import { MachineDetails } from "./components/MachineDetails";
 import { AccountSwitch, ProviderPicker } from "./components/ProviderPicker";
@@ -39,6 +41,11 @@ function useToast() {
 
 export default function App() {
   const { state, loadError, retry } = useUiState();
+  useEffect(() => {
+    if (!supportsUpdates) return;
+    const timer = setTimeout(() => updates.check(true), 5_000);
+    return () => clearTimeout(timer);
+  }, []);
   const { toast, show, dismiss } = useToast();
   // kept here so "dismiss" holds for as long as the app runs
   const [hideBaseEnvHint, setHideBaseEnvHint] = useState(false);
@@ -339,6 +346,7 @@ function Ready({
           </Header>
           <div className="view">
             <div className="view-body list-body">
+              {supportsUpdates && <UpdateIndicator onOpen={settings} />}
               {warnings.length > 0 && <button className="btn btn-link billing-alert" onClick={settings}>
                 <Icon name="alert" size={14} /> Check billing on {warnings.length} other {warnings.length === 1 ? "account" : "accounts"}
               </button>}

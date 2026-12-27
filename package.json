@@ -7,6 +7,6 @@
   "scripts": {
     "dev": "bun --filter @t337/desktop tauri dev",
     "build": "bun --filter @t337/desktop build",
-    "build:desktop": "bun --filter @t337/desktop tauri build"
+    "build:desktop": "bun --filter @t337/desktop tauri build --config src-tauri/tauri.local.json"
   }
 }

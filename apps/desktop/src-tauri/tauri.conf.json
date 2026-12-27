@@ -13,7 +13,6 @@
     "windows": [
       {
         "label": "panel",
-        "title": "t337",
         "width": 380,
         "height": 560,
         "resizable": false,
@@ -30,6 +29,8 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
+    "macOS": { "hardenedRuntime": true },
     "resources": ["helpers/"],
     "targets": "all",
     "icon": [
@@ -39,5 +40,12 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "requireSignedVersion": true,
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI0ODc2OTM0RTczMDJDN0MKUldSOExERG5OR21IdElLcWNnRnFocnFWVGVjcG13MnBpd3FvanNMOU5wdGw0SmoyNzNiR210SnkK",
+      "endpoints": ["https://github.com/aravhawk/t337/releases/latest/download/latest.json"]
+    }
   }
 }
