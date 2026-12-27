@@ -32,7 +32,7 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-dirs = "6"
+dirs = "7"
 which = "7"
 rand = "0.8"
 base64 = "0.22"
