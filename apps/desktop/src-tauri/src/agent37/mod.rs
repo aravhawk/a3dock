@@ -5,10 +5,8 @@
 mod edge;
 mod error;
 pub(crate) mod exec;
-mod job;
 pub mod pricing;
 mod types;
-mod upload;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
@@ -16,7 +14,7 @@ pub mod fake;
 pub use edge::{instance_host, instance_id_from_host, KEY_HEADER};
 pub use error::{is_code, is_network, is_not_found, plain, refusal, status, Agent37Error};
 pub use exec::{bash, shell_quote, ExecResult};
-pub use job::Job;
+pub use crate::cloud::Job;
 pub use types::*;
 
 use anyhow::{Context, Result};

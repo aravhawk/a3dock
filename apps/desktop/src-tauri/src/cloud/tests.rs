@@ -49,7 +49,11 @@ impl Fixture {
             let (code, answer) = queue.lock().unwrap().pop_front().expect("unexpected control plane request");
             async move {
                 let wire = answer.as_str().map(str::to_owned).unwrap_or_else(|| answer.to_string());
-                Response::builder().status(code).header("content-type", "application/json").body(Body::from(wire)).unwrap()
+                Response::builder()
+                    .status(code)
+                    .header("content-type", "application/json")
+                    .body(Body::from(wire))
+                    .unwrap()
             }
         });
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -88,16 +92,21 @@ fn profile(id: ProviderId) -> Profile {
 fn keys() -> KeyStore {
     KeyStore::new(Path::new("unused"))
 }
-fn launch<'a>(vm: &'a agent37::NewInstance, options: &'a LaunchOptions) -> Launch<'a> {
-    Launch { app: "a3dock", tag: "a3dock-test", size: "small", options, vm }
-}
-fn vm() -> agent37::NewInstance {
-    agent37::NewInstance::vm("agent37-ubuntu", Resources { cpu: 2, memory: 4, disk: 10 })
+fn launch(options: &LaunchOptions) -> Launch<'static> {
+    Launch {
+        app: "a3dock",
+        tag: "a3dock-test",
+        name: Some("dev"),
+        size: "small",
+        resources: Resources { cpu: 2, memory: 4, disk: 10 },
+        options: options.clone(),
+    }
 }
 
 #[test]
 fn registry_matches_every_picker_entry_and_constructs_real_clients() {
     assert_eq!(ProviderRegistry::all().len(), ProviderId::ALL.len());
+    assert_eq!(ProviderId::ALL.len(), 10);
     for &id in ProviderId::ALL {
         let info = id.info();
         assert_eq!(info.id, id);
@@ -106,6 +115,14 @@ fn registry_matches_every_picker_entry_and_constructs_real_clients() {
         assert_eq!(info.capabilities.auto_sleep, info.sleep != "None");
         assert!(!info.capabilities.instant_wake || info.sleep == "Memory");
         assert!(info.capabilities.ssh_exec_transport);
+        assert!(info.capabilities.auto_sleep && info.capabilities.resize && info.capabilities.previews);
+        assert!(
+            info.capabilities.template_builder && info.capabilities.snapshots_or_base_env && info.template.is_some()
+        );
+        let mut launch = LaunchOptions { template: "team-base".into(), ..Default::default() };
+        launch.validate(id).unwrap();
+        launch.template = "unsafe\nname".into();
+        assert!(launch.validate(id).is_err());
         let credential = if id == ProviderId::Modal { "ak-test:as-test" } else { "example-credential" };
         let p = ProviderRegistry::connect(&profile(id), credential, &keys()).unwrap();
         assert_eq!(p.id(), id);
@@ -145,13 +162,15 @@ fn default_account_keeps_state_and_credentials_while_profiles_isolate_endpoints(
     profiles.save(&root).unwrap();
     assert_eq!(Profiles::load(&root).unwrap().selected(), Some(&another));
     assert_eq!(Store::new(&root).load().unwrap().retired_ports, vec![34826]);
-    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let old = KeyStore::new(&root);
         old.save("legacy").unwrap();
         let new = KeyStore::for_profile(&root, &another).unwrap();
         new.save("separate").unwrap();
-        assert_eq!(KeyStore::for_profile(&root, &Profile::legacy()).unwrap().load().unwrap().as_deref(), Some("legacy"));
+        assert_eq!(
+            KeyStore::for_profile(&root, &Profile::legacy()).unwrap().load().unwrap().as_deref(),
+            Some("legacy")
+        );
         assert_eq!(KeyStore::for_profile(&root, &e2b).unwrap().load().unwrap(), None);
         assert!(!std::fs::read_to_string(root.join(crate::branding::PROFILE_FILE)).unwrap().contains("separate"));
     }
@@ -161,6 +180,8 @@ fn default_account_keeps_state_and_credentials_while_profiles_isolate_endpoints(
 
 #[test]
 fn reject_invalid_accounts_routes_and_template_options() {
+    assert!(serde_json::from_value::<Profile>(json!({"account": "default"})).is_err());
+    assert_eq!(serde_json::from_value::<Profile>(json!({"provider":"boat"})).unwrap(), profile(ProviderId::Boat));
     for endpoint in [
         "http://api.example.com",
         "https://name:key@api.example.com",
@@ -182,7 +203,9 @@ fn reject_invalid_accounts_routes_and_template_options() {
     assert!(opts.validate(ProviderId::Instabox).is_ok());
     assert!(opts.validate(ProviderId::Boat).is_err());
     assert!(
-        LaunchOptions { secrets: vec!["KEY=value".into()], ..Default::default() }.validate(ProviderId::Instabox).is_err()
+        LaunchOptions { secrets: vec!["KEY=value".into()], ..Default::default() }
+            .validate(ProviderId::Instabox)
+            .is_err()
     );
 }
 
@@ -206,7 +229,7 @@ async fn boat_trial_retry_preserves_disk_and_distinguishes_archiving_from_archiv
     )
     .await;
     let machine =
-        c.create(&launch(&vm(), &LaunchOptions { template: "my-tools".into(), ..Default::default() })).await.unwrap();
+        c.create(&launch(&LaunchOptions { template: "my-tools".into(), ..Default::default() })).await.unwrap();
     assert!(machine.belongs_to("a3dock"));
     assert_eq!(machine.status, Status::Running);
     assert_eq!(c.exec("bx_1", "false").await.unwrap().exit_code, Some(4));
@@ -245,8 +268,9 @@ async fn instabox_uses_operations_and_observed_state_plus_org_list_prices() {
         (200,json!({"total":1,"machines":[{"id":"m_1","computeUSD":0.03,"diskUSD":0.01,"egressUSD":0.02,"runningSeconds":60}]})),
         (200,json!({"state":"succeeded"}))
     ]).await;
-    let opts = LaunchOptions { secrets: vec!["SERVICE_KEY".into()], template: "snapshot:s_1".into(), ..Default::default() };
-    assert_eq!(c.create(&launch(&vm(), &opts)).await.unwrap().id, "m_1");
+    let opts =
+        LaunchOptions { secrets: vec!["SERVICE_KEY".into()], template: "snapshot:s_1".into(), ..Default::default() };
+    assert_eq!(c.create(&launch(&opts)).await.unwrap().id, "m_1");
     assert_eq!(c.instance("m_1").await.unwrap().unwrap().status, Status::Running);
     assert_eq!(c.exec("m_1", "pwd").await.unwrap().stdout, "ok");
     assert_eq!(c.route("m_1").await.unwrap().headers["authorization"], "Bearer ibp_ok");
@@ -273,9 +297,7 @@ async fn instabox_uses_operations_and_observed_state_plus_org_list_prices() {
 async fn agent37_adapter_keeps_control_plane_edge_and_lifecycle_semantics() {
     let fake = agent37::fake::FakeAgent37::start().await;
     let p = Provider::from(fake.client());
-    let mut new = vm();
-    new.metadata = Some(json!({"app":"a3dock","machine":"a3dock-test"}));
-    let i = p.create(&launch(&new, &LaunchOptions::default())).await.unwrap();
+    let i = p.create(&launch(&LaunchOptions::default())).await.unwrap();
     assert_eq!(p.instances_of("a3dock").await.unwrap()[0].id, i.id);
     let edge = p.edge(&i.id, 3773, "unused").unwrap();
     assert!(!edge.portable);
@@ -284,6 +306,10 @@ async fn agent37_adapter_keeps_control_plane_edge_and_lifecycle_semantics() {
     assert_eq!(p.instance(&i.id).await.unwrap().unwrap().status, Status::Sleeping);
     p.start(&i.id).await.unwrap();
     assert_eq!(p.instance(&i.id).await.unwrap().unwrap().status, Status::Running);
+    let (reference, meter) = p.save_image(&i.id, "saved-profile").await.unwrap();
+    assert_eq!(reference, "saved-profile");
+    assert!(meter.is_some());
+    assert_eq!(meter, fake.template(&reference).unwrap().revisions[0].snapshot_id);
     fake.fail_next(Method::GET, "/v1/instances", 403, "denied");
     assert!(p.instances().await.is_err());
     p.delete_instance(&i.id).await.unwrap();
@@ -306,7 +332,7 @@ async fn daytona_creates_a_private_vm_and_requests_pause_then_start() {
         ],
     )
     .await;
-    assert_eq!(c.create(&launch(&vm(), &LaunchOptions::default())).await.unwrap().status, Status::Starting);
+    assert_eq!(c.create(&launch(&LaunchOptions::default())).await.unwrap().status, Status::Starting);
     assert_eq!(c.instances().await.unwrap()[0].status, Status::Running);
     assert_eq!(c.route("d1").await.unwrap().headers["x-daytona-preview-token"], "preview");
     c.sleep("d1").await.unwrap();
@@ -330,8 +356,7 @@ async fn e2b_compatible_endpoint_has_separate_envd_and_traffic_tokens() {
     assert!(!c.info().capabilities.template_builder);
     assert_eq!(c.info().name, "Minitap Machines");
     assert!(c.snapshot("box1", "test").await.is_err());
-    let session =
-        json!({"sandboxID":"box1","domain":"machines.minitap.ai","trafficAccessToken":"traffic","envdAccessToken":"envd"});
+    let session = json!({"sandboxID":"box1","domain":"machines.minitap.ai","trafficAccessToken":"traffic","envdAccessToken":"envd"});
     let server = Fixture::new(
         &mut c.api,
         vec![
@@ -343,7 +368,7 @@ async fn e2b_compatible_endpoint_has_separate_envd_and_traffic_tokens() {
         ],
     )
     .await;
-    c.create(&launch(&vm(), &LaunchOptions::default())).await.unwrap();
+    c.create(&launch(&LaunchOptions::default())).await.unwrap();
     let edge = c.route("box1").await.unwrap();
     assert_eq!(edge.url, "https://3777-box1.machines.minitap.ai");
     assert_eq!(edge.headers["e2b-traffic-access-token"], "traffic");
@@ -379,7 +404,7 @@ async fn sprites_versioned_contract_maps_memory_and_disk_and_spend_limit() {
         ],
     )
     .await;
-    let i = c.create(&launch(&vm(), &LaunchOptions::default())).await.unwrap();
+    let i = c.create(&launch(&LaunchOptions::default())).await.unwrap();
     assert!(i.belongs_to("a3dock"));
     assert_eq!(c.exec(&i.id, "pwd").await.unwrap().stdout, "ok");
     c.sleep(&i.id).await.unwrap();
@@ -411,7 +436,7 @@ async fn blaxel_standby_is_distinct_from_deployment() {
         ],
     )
     .await;
-    assert_eq!(c.create(&launch(&vm(), &LaunchOptions::default())).await.unwrap().status, Status::Starting);
+    assert_eq!(c.create(&launch(&LaunchOptions::default())).await.unwrap().status, Status::Starting);
     assert_eq!(c.instances().await.unwrap()[0].status, Status::Sleeping);
     assert_eq!(c.instance("sandbox").await.unwrap().unwrap().status, Status::Running);
     let edge = c.route("sandbox").await.unwrap();
@@ -486,7 +511,7 @@ async fn vercel_never_resumes_on_a_poll_and_executes_in_the_current_session() {
         ],
     )
     .await;
-    c.create(&launch(&vm(), &LaunchOptions::default())).await.unwrap();
+    c.create(&launch(&LaunchOptions::default())).await.unwrap();
     assert_eq!(c.exec("box", "pwd").await.unwrap().stdout, "ok");
     c.sleep("box").await.unwrap();
     assert_eq!(c.instance("box").await.unwrap().unwrap().status, Status::Stopped);
@@ -512,7 +537,9 @@ async fn ssh_detaches_only_its_host_and_modal_does_not_simulate_pause_by_termina
     assert!(modal::Client::new(&profile(ProviderId::Modal), "secret", &keys()).is_err());
     let modal = modal::Client::new(&profile(ProviderId::Modal), "ak-test:as-test", &keys()).unwrap();
     assert!(modal.sleep("sb-test").await.is_err());
-    for (state, expected) in [("starting", Status::Starting), ("ready", Status::Running), ("terminated", Status::Deleted)] {
+    for (state, expected) in
+        [("starting", Status::Starting), ("ready", Status::Running), ("terminated", Status::Deleted)]
+    {
         assert_eq!(super::modal::parse(&json!({"id":"sb-test","state":state})).unwrap().status, expected);
     }
 }
@@ -548,7 +575,8 @@ async fn instabox_operation_success_without_observed_sleep_is_a_failure() {
     let mut replies = vec![];
     for observations in [3, 3, 10] {
         replies.push((202, json!({"state":"succeeded"})));
-        replies.extend((0..observations).map(|_| (200, json!({"id":"m_1","state":"running","desiredState":"suspended"}))));
+        replies
+            .extend((0..observations).map(|_| (200, json!({"id":"m_1","state":"running","desiredState":"suspended"}))));
     }
     let server = Fixture::new(&mut c.api, replies).await;
     let provider = Provider::new(c);
@@ -642,7 +670,7 @@ async fn checkpoint_forks_and_session_snapshots_use_the_right_source() {
     )
     .await;
     let options = LaunchOptions { template: blaxel.snapshot("m", "base").await.unwrap(), ..Default::default() };
-    assert_eq!(blaxel.create(&launch(&vm(), &options)).await.unwrap().id, "a3dock-test");
+    assert_eq!(blaxel.create(&launch(&options)).await.unwrap().id, "a3dock-test");
     let calls = f.finish(&blaxel).await;
     assert_eq!(calls[0].body["source"]["name"], "m");
     assert_eq!(calls[2].path, "/v0/snapshots/sn/fork");
@@ -661,7 +689,7 @@ async fn checkpoint_forks_and_session_snapshots_use_the_right_source() {
     .await;
     let options = LaunchOptions { template: sprites.snapshot("m", "base").await.unwrap(), ..Default::default() };
     assert_eq!(options.template, "m/base");
-    assert_eq!(sprites.create(&launch(&vm(), &options)).await.unwrap().id, "a3dock-test");
+    assert_eq!(sprites.create(&launch(&options)).await.unwrap().id, "a3dock-test");
     let calls = f.finish(&sprites).await;
     assert_eq!(calls[2].path, "/v1/sprites/m/fork");
     assert_eq!(calls[2].body, json!({"id":"base","new_sprite_name":"a3dock-test"}));
@@ -721,7 +749,8 @@ fn fork_recovery_uses_the_exact_allocation_nonce_even_with_inherited_labels() {
 #[tokio::test]
 async fn instabox_disk_only_patch_never_shrinks_restarts_or_changes_a_free_machine() {
     let mut c = instabox::Client::new(&profile(ProviderId::Instabox), "example-credential", &keys()).unwrap();
-    let vm = |size: u32, free: bool| json!({"id":"m_1","state":"running","free":free,"spec":{"persistentDiskGiB":size}});
+    let vm =
+        |size: u32, free: bool| json!({"id":"m_1","state":"running","free":free,"spec":{"persistentDiskGiB":size}});
     let server = Fixture::new(
         &mut c.api,
         vec![
@@ -748,4 +777,212 @@ async fn instabox_disk_only_patch_never_shrinks_restarts_or_changes_a_free_machi
     assert_eq!(calls[3].body, json!({"persistentDiskGiB":32}));
     assert!(calls[3].headers.contains_key("idempotency-key"));
     assert_eq!(calls.iter().filter(|c| c.method != Method::GET).count(), 2);
+}
+
+#[tokio::test]
+async fn daytona_grows_online_and_restarts_after_a_declined_cold_resize() {
+    let mut client = daytona::Client::new(&profile(ProviderId::Daytona), "example-credential", &keys()).unwrap();
+    let running = json!({"id":"d1","state":"started","cpu":2,"memory":4,"disk":10});
+    let server = Fixture::new(
+        &mut client.api,
+        vec![
+            (200, running.clone()),
+            (200, json!({"id":"d1","state":"resizing"})),
+            (200, running.clone()),
+            (200, json!({})),
+            (200, json!({"id":"d1","state":"stopped"})),
+            (402, json!({"message":"quota"})),
+            (200, json!({})),
+            (200, running),
+        ],
+    )
+    .await;
+    let result = client.resize("d1", &Resize { cpu: Some(4), memory: Some(8), disk: None }).await.unwrap();
+    assert!(result.still_updating);
+    assert_eq!(result.ack.status, Status::Updating);
+    let error = client.resize("d1", &Resize { disk: Some(15), ..Default::default() }).await.unwrap_err();
+    assert!(error.to_string().contains("402"));
+    assert!(client.resize("d1", &Resize { disk: Some(5), ..Default::default() }).await.is_err());
+    let requests = server.finish(&client).await;
+    let posts: Vec<_> = requests.iter().filter(|r| r.method == Method::POST).map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        posts,
+        ["/api/sandbox/d1/resize", "/api/sandbox/d1/stop", "/api/sandbox/d1/resize", "/api/sandbox/d1/start"]
+    );
+    assert_eq!(requests[1].body, json!({"cpu":4,"memory":8}));
+    assert_eq!(requests[5].body, json!({"disk":15}));
+}
+
+#[tokio::test]
+async fn boat_resumes_into_the_requested_class_and_keeps_its_reported_balance() {
+    let mut c = boat::Client::new(&profile(ProviderId::Boat), "example-credential", &keys()).unwrap();
+    let server = Fixture::new(
+        &mut c.api,
+        vec![
+            (200, json!({"wallet":{"balanceDollars":-0.4}})),
+            (200, json!({"wallet":null})),
+            (200, json!({})),
+            (200, json!({"sandbox":{"id":"b1","state":"archived"}})),
+            (200, json!({"sandbox":{"id":"b1","state":"provisioning"}})),
+            (200, json!({"sandbox":{"id":"b1","state":"running","vcpu":4,"memoryGB":8}})),
+        ],
+    )
+    .await;
+    let wallet = c.wallet().await.unwrap().unwrap();
+    assert_eq!(wallet.balance, -0.4);
+    assert!(wallet.auto_top_up.is_none());
+    assert!(c.wallet().await.unwrap().is_none());
+    let result = c.resize("b1", &Resize { cpu: Some(4), memory: Some(8), disk: None }).await.unwrap();
+    assert!(result.still_updating);
+    let vm = c.instance("b1").await.unwrap().unwrap();
+    assert_eq!((vm.resources.cpu, vm.resources.memory), (4, 8));
+    let calls = server.finish(&c).await;
+    assert!(calls[0].path.ends_with("/limits"));
+    assert!(calls[2].path.ends_with("/b1/stop"));
+    assert_eq!(calls[2].body["requireDiskRetention"], true);
+    assert!(calls[4].path.ends_with("/b1/resume"));
+    assert_eq!(calls[4].body, json!({"type":"default","noEnv":true,"ttlSeconds":null}));
+}
+
+#[tokio::test]
+async fn instabox_sizes_eligible_machines_and_uses_credits_not_the_plan_allowance() {
+    let mut c = instabox::Client::new(&profile(ProviderId::Instabox), "example-credential", &keys()).unwrap();
+    let server = Fixture::new(
+        &mut c.api,
+        vec![
+            (200, json!({"cost":{"creditRemainingUSD":79.0,"creditsUSD":8.5,"autoTopUp":true}})),
+            (200, json!({"id":"m1","state":"running","free":true})),
+            (200, json!({"id":"m2","state":"running","free":false})),
+            (202, json!({"id":"op","state":"succeeded"})),
+        ],
+    )
+    .await;
+    let wallet = c.wallet().await.unwrap().unwrap();
+    assert_eq!(wallet.balance, 8.5);
+    assert!(wallet.auto_top_up.is_none());
+    assert!(c.uses_workload(&c.instance("m1").await.unwrap().unwrap()));
+    assert!(!c.uses_workload(&c.instance("m2").await.unwrap().unwrap()));
+    let result = c.resize("m2", &Resize { cpu: Some(4), memory: Some(8), disk: None }).await.unwrap();
+    assert!(result.still_updating);
+    let calls = server.finish(&c).await;
+    assert_eq!(calls[0].path, "/v1/usage");
+    assert_eq!(calls[3].method, Method::PATCH);
+    assert_eq!(calls[3].path, "/v1/machines/m2");
+    assert_eq!(calls[3].body, json!({"vcpus":4,"memMiB":8192,"apply":"restart"}));
+    assert!(calls[3].headers.contains_key("idempotency-key"));
+}
+
+#[tokio::test]
+async fn e2b_uses_the_created_shape_before_the_first_poll() {
+    let mut c = e2b::Client::new(&profile(ProviderId::E2b), "example-credential", &keys()).unwrap();
+    let server = Fixture::new(&mut c.api, vec![
+        (201, json!({"sandboxID":"elastic","cpuCount":2,"memoryMB":4096})),
+        (200, json!({"sandboxID":"elastic","state":"running","cpuCount":2,"memoryMB":4096,"maxCpuCount":4,"maxMemoryMB":8192})),
+        (201, json!({"sandboxID":"fixed","cpuCount":2,"memoryMB":4096})),
+        (200, json!({"sandboxID":"fixed","state":"running","cpuCount":2,"memoryMB":4096})),
+        (200, json!([{"sandboxID":"elastic","state":"running","cpuCount":2,"memoryMB":4096},
+            {"sandboxID":"fixed","state":"running","cpuCount":2,"memoryMB":4096}])),
+    ]).await;
+    let p = Provider::new(c);
+    let receipt = p.create(&launch(&LaunchOptions::default())).await.unwrap();
+    assert_eq!(receipt.status, Status::Starting);
+    let elastic = p.wait_ready(&receipt).await.unwrap();
+    let fixed = p.wait_ready(&p.create(&launch(&LaunchOptions::default())).await.unwrap()).await.unwrap();
+    assert_eq!((elastic.resources.cpu, elastic.resources.memory), (2, 4));
+    assert!(!p.uses_workload(&elastic));
+    assert!(p.uses_workload(&fixed));
+    let listed = p.instances().await.unwrap();
+    assert!(!p.uses_workload(&listed[0]), "list rows lack the template maxima");
+    assert!(p.uses_workload(&listed[1]));
+    let calls = server.finish(&*p).await;
+    assert_eq!(calls.len(), 6);
+    for (i, id) in [(0, "elastic"), (2, "fixed")] {
+        assert_eq!(calls[i].method, Method::POST);
+        assert_eq!(calls[i].path, "/v2/sandboxes");
+        assert_eq!(calls[i + 1].method, Method::GET);
+        assert_eq!(calls[i + 1].path, format!("/sandboxes/{id}"));
+    }
+    for req in &calls[4..] {
+        assert_eq!(req.method, Method::GET);
+        assert_eq!(req.path, "/v2/sandboxes?state=running%2Cpaused&limit=100");
+    }
+}
+
+#[tokio::test]
+async fn e2b_distinguishes_fixed_templates_and_refreshes_credentials_on_resize() {
+    let mut c = e2b::Client::new(&profile(ProviderId::E2b), "example-credential", &keys()).unwrap();
+    let server = Fixture::new(&mut c.api, vec![
+        (200, json!({"sandboxID":"box","state":"running","cpuCount":2,"memoryMB":4096})),
+        (200, json!({"sandboxID":"box","state":"running","maxCpuCount":4,"maxMemoryMB":8192,"cpuCount":2,"memoryMB":4096})),
+        (204, json!("")),
+        (200, json!({"sandboxID":"box","state":"paused"})),
+        (201, json!({"sandboxID":"box","cpuCount":4,"memoryMB":8192,"envdAccessToken":"env","trafficAccessToken":"traffic"})),
+    ]).await;
+    assert!(c.uses_workload(&c.instance("box").await.unwrap().unwrap()));
+    let elastic = c.instance("box").await.unwrap().unwrap();
+    assert!(!c.uses_workload(&elastic));
+    assert_eq!(elastic.resources.memory, 4);
+    let result = c.resize("box", &Resize { cpu: Some(4), memory: Some(8), disk: None }).await.unwrap();
+    assert!(result.still_updating);
+    let _ = c.route("box").await.unwrap();
+    let calls = server.finish(&c).await;
+    assert_eq!(calls[2].path, "/sandboxes/box/pause");
+    assert_eq!(calls[4].path, "/v2/sandboxes/box/connect");
+    assert_eq!(calls[4].body, json!({"timeout":3600, "cpuCount":4, "memoryMB":8192}));
+}
+
+#[tokio::test]
+async fn vercel_only_restarts_a_persistent_sandbox_after_patch_acceptance() {
+    let mut c = vercel::Client::new(&profile(ProviderId::Vercel), "example-credential", &keys()).unwrap();
+    let state =
+        |persistent| json!({"sandbox":{"name":"box","status":"running","persistent":persistent},"session":{"id":"ss"}});
+    let server = Fixture::new(
+        &mut c.api,
+        vec![
+            (200, state(false)),
+            (200, state(true)),
+            (403, json!({})),
+            (200, state(true)),
+            (200, json!({})),
+            (200, json!({})),
+            (200, json!({"sandbox":{"name":"box","status":"stopped"}})),
+            (200, json!({"sandbox":{"name":"box","status":"running","vcpus":4,"memory":8192}})),
+        ],
+    )
+    .await;
+    let to = Resize { cpu: Some(4), memory: Some(8), disk: None };
+    assert!(c.resize("box", &to).await.is_err());
+    assert!(c.resize("box", &to).await.is_err());
+    assert!(c.resize("box", &to).await.unwrap().still_updating);
+    let calls = server.finish(&c).await;
+    assert_eq!(calls[4].method, Method::PATCH);
+    assert_eq!(calls[4].path, "/v2/sandboxes/box?projectId=prj_test");
+    assert_eq!(calls[4].body, json!({"resources":{"vcpus":4,"memory":8192}}));
+    assert_eq!(calls[5].path, "/v2/sandboxes/sessions/ss/stop");
+    assert!(calls[6].path.ends_with("resume=false"));
+    assert!(calls[7].path.ends_with("resume=true"));
+}
+
+#[tokio::test]
+async fn sprites_confirms_allocation_before_restarting_with_a_persistent_disk() {
+    let mut c = sprites::Client::new(&profile(ProviderId::Sprites), "example-credential", &keys()).unwrap();
+    let server = Fixture::new(
+        &mut c.api,
+        vec![
+            (200, json!({"name":"box","status":"running","config":{"max_cpus":2,"max_ram_gb":4}})),
+            (200, json!({"name":"box","status":"running","config":{"max_cpus":4,"max_ram_gb":8}})),
+            (200, json!({"type":"sprite_stopped"})),
+            (200, json!({"name":"box","status":"cold"})),
+            (200, json!({"type":"sprite_started"})),
+        ],
+    )
+    .await;
+    let to = Resize { cpu: Some(4), memory: Some(8), disk: None };
+    assert!(c.resize("box", &to).await.is_err());
+    assert!(c.resize("box", &to).await.unwrap().still_updating);
+    let calls = server.finish(&c).await;
+    assert_eq!(calls[1].method, Method::PUT);
+    assert_eq!(calls[1].body, json!({"config":{"max_cpus":4,"max_ram_gb":8}}));
+    assert_eq!(calls[2].body, json!({"cold":true}));
+    assert!(calls[4].path.ends_with("/box/start"));
 }

@@ -437,7 +437,7 @@ impl Tools for App {
                 && !e.is::<Cancelled>()
             {
                 tracing::warn!("tool call the client stopped waiting for: {e:#}");
-                self.shared.notify(NAME, crate::agent37::plain(&e));
+                self.shared.notify(NAME, crate::cloud::plain(&e));
             }
         });
         match tokio::time::timeout(WAIT, rx).await {
@@ -539,7 +539,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             let record = m.record();
             app.delete_machine(&m, discard).await?;
             let name = record.name;
-            let outcome = if app.provider().id() == crate::cloud::ProviderId::Ssh {
+            let outcome = if app.provider().detach_only(&record.id) {
                 format!("Detached {name}. The host is still running and may incur charges.")
             } else {
                 format!("Removed {name}. The app will verify deletion with the provider.")
@@ -691,7 +691,10 @@ mod tests {
         let list = |account| fleet.clone().scoped(account, Call::ListMachines {});
         let selected: Value = serde_json::from_str(&list(None).await.unwrap()).unwrap();
         assert_eq!(selected["account"], "ssh/work");
-        assert_eq!(selected["provider"]["capabilities"]["autoSleep"], false);
+        for capability in ["autoSleep", "resize", "templateBuilder", "previews"] {
+            assert_eq!(selected["provider"]["capabilities"][capability], true);
+        }
+        assert_eq!(selected["provider"]["sizing"], "container");
         assert_eq!(selected["accounts"].as_array().unwrap().len(), 2);
         let other: Value = serde_json::from_str(&list(Some(legacy.id())).await.unwrap()).unwrap();
         assert_eq!(other["account"], "agent37/default");

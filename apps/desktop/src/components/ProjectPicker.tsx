@@ -1,5 +1,6 @@
+import { InlineButton } from "./ui/button";
 import { useCallback, useEffect, useId, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
-import { call, errorText } from "../api";
+import { useAccountCall, errorText } from "../api";
 import type { LocalProject, MachineView } from "../types";
 import { PICK_PROJECT, hasRepo, homePath } from "../machine";
 import { useEscape } from "./common";
@@ -137,6 +138,7 @@ export interface LocalProjects {
 
 /** T3 Code's projects that can go to a machine, fetched once per mount. */
 export function useLocalProjects(): LocalProjects {
+  const call = useAccountCall();
   const [list, setList] = useState<LocalProject[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -149,7 +151,7 @@ export function useLocalProjects(): LocalProjects {
     return () => {
       live = false;
     };
-  }, [attempt]);
+  }, [attempt, call]);
   return {
     list,
     error,
@@ -178,9 +180,9 @@ export function ProjectList({
     return (
       <p className="pick-note is-error">
         Couldn't list T3 Code's projects: {projects.error}
-        <button type="button" className="btn btn-link" onClick={projects.retry}>
+        <InlineButton type="button" onClick={projects.retry}>
           Try again
-        </button>
+        </InlineButton>
       </p>
     );
   }

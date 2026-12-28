@@ -1,7 +1,7 @@
 //! Creating and upgrading machines: everything that runs on the VM goes through `provision.sh`,
 //! which is idempotent. docs/vm-protocol.md is the contract.
 
-use crate::agent37::{self, pricing, NewInstance};
+use crate::cloud::{self, shape};
 use crate::cloud::{Instance, Launch, LaunchOptions, Provider};
 use crate::baseenv::TemplateRecord;
 use crate::proxy::auth::random_token;
@@ -22,9 +22,7 @@ pub const WATCHDOG_PORT: u16 = 3774;
 pub const KEEPALIVE_PORT: u16 = 3775;
 /// Where a browser sign-in's callback is reachable from the edge while it runs.
 pub const RELAY_PORT: u16 = 3776;
-/// What machines start from without a template.
-pub const BASE_TEMPLATE: &str = "agent37-ubuntu";
-/// Agent37's minimum: the VM sleeps this long after the watchdog stops its keepalive pings.
+/// Host keepalive window when the adapter installs a boot hook.
 pub const IDLE_TIMEOUT_SECS: u64 = 300;
 /// Disks grow by this, while idle, up to `MAX_DISK_GB`.
 pub const DISK_STEP_GB: u32 = 5;
@@ -37,7 +35,8 @@ const PROVISION_TIMEOUT_SECS: u64 = 600;
 pub fn revision() -> String {
     static REVISION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let scripts = [PROVISION_SH, BOOT_SH, WATCHDOG_MJS, TOOLS_SH, PORTABLE_SH, GATEWAY_MJS];
-        let hash = fnv1a(scripts.iter().flat_map(|s| s.bytes()).chain(SLEEP_AFTER_SECS.to_string().bytes()));
+        let sources = scripts.into_iter().chain(crate::cloud::guest_sources());
+        let hash = fnv1a(sources.flat_map(|s| s.bytes()).chain(SLEEP_AFTER_SECS.to_string().bytes()));
         format!("{hash:016x}")
     });
     REVISION.clone()
@@ -61,15 +60,19 @@ pub struct Provisioned {
 pub struct SizeInfo {
     pub id: &'static str,
     pub spec: &'static str,
-    pub hourly: f64,
+    pub hourly: Option<f64>,
 }
 
 pub fn sizes() -> Vec<SizeInfo> {
-    pricing::SIZES.iter().map(|s| SizeInfo { id: s.id, spec: s.spec, hourly: s.hourly() }).collect()
+    sizes_for(None)
 }
 
-pub fn size(id: &str) -> Result<&'static pricing::Size> {
-    pricing::size(id).ok_or_else(|| anyhow!("unknown size {id}; {} offers small and large", crate::branding::NAME))
+pub fn sizes_for(provider: Option<&Provider>) -> Vec<SizeInfo> {
+    shape::SIZES.iter().map(|s| SizeInfo { id: s.id, spec: s.spec, hourly: provider.and_then(|p| p.hourly(s)) }).collect()
+}
+
+pub fn size(id: &str) -> Result<&'static shape::Size> {
+    shape::size(id).ok_or_else(|| anyhow!("unknown size {id}; {} offers small and large", crate::branding::NAME))
 }
 
 /// How long a machine stays up after the last agent turn and the last action through A3Dock.
@@ -77,7 +80,7 @@ pub fn size(id: &str) -> Result<&'static pricing::Size> {
 /// takes about a second.
 pub const SLEEP_AFTER_SECS: u64 = 180;
 
-/// The machine's VM, as Agent37's dashboard lists it.
+/// Dashboard label for a machine when the provider supports display names.
 pub fn instance_name(name: &str) -> String {
     format!("{}: {name}", crate::branding::NAME)
 }
@@ -110,7 +113,7 @@ fn script(s: &Setup) -> Result<String> {
         w = b64(WATCHDOG_MJS),
         t = b64(TOOLS_SH),
         secret = shell_word(s.watchdog_secret)?,
-        keepalive = agent37::shell_quote(s.keepalive_url),
+        keepalive = cloud::shell_quote(s.keepalive_url),
         v = shell_word(s.t3_version.unwrap_or("-"))?,
         sleep = SLEEP_AFTER_SECS,
         mint = u8::from(s.mint_upstream_token),
@@ -123,20 +126,29 @@ fn script(s: &Setup) -> Result<String> {
 /// Uploads the scripts as a file (the watchdog secret must not appear in any command line) and
 /// runs `provision.sh`, once: a retried exec returns the first run's result.
 pub async fn run(cloud: &Provider, s: &Setup<'_>) -> Result<Provisioned> {
+    install(cloud, s, None).await
+}
+
+async fn install(cloud: &Provider, s: &Setup<'_>, size_id: Option<&str>) -> Result<Provisioned> {
     let run = format!("a3dock-provision-{}", random_token());
     let remote = format!("/tmp/{run}.sh");
-    let mut content = script(s)?;
-    if cloud.agent37().is_none() {
-        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
-        let extra = format!(
-            "echo {} | base64 -d > \"$d/portable.sh\"\necho {} | base64 -d > \"$d/gateway.mjs\"\nexport A3DOCK_PROVIDER={} A3DOCK_CAN_SLEEP={}\n",
-            b64(PORTABLE_SH),
-            b64(GATEWAY_MJS),
-            cloud.id().as_str(),
-            u8::from(cloud.capabilities().auto_sleep)
-        );
-        content = content.replacen("A3DOCK_SECRET=", &(extra + "A3DOCK_SECRET="), 1);
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let mut extra = format!("echo {} | base64 -d > \"$d/gateway.mjs\"\n", b64(GATEWAY_MJS));
+    for (name, source) in cloud.guest_files() {
+        extra.push_str(&format!("echo {} | base64 -d > \"$d/{name}\"\n", b64(source)));
     }
+    if let Some(size_id) = size_id {
+        let shape = size(size_id)?;
+        extra.push_str(&format!("echo '{} {}' > \"$d/workload\"\n", shape.cpu, shape.memory_gb));
+    }
+    if !cloud.boot_hook() {
+        extra.push_str(&format!("echo {} | base64 -d > \"$d/portable.sh\"\n", b64(PORTABLE_SH)));
+    }
+    extra.push_str(&format!(
+        "export A3DOCK_PROVIDER={} A3DOCK_BOOT_HOOK={} A3DOCK_LOOPBACK={}\n",
+        cloud.id().as_str(), u8::from(cloud.boot_hook()), u8::from(cloud.detach_only(s.instance))
+    ));
+    let content = script(s)?.replacen("A3DOCK_SECRET=", &(extra + "A3DOCK_SECRET="), 1);
     cloud.upload(s.instance, content.as_bytes(), &remote, 0o600).await?;
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(PROVISION_TIMEOUT_SECS),
@@ -168,18 +180,7 @@ fn shell_word(s: &str) -> Result<&str> {
 
 /// The keepalive port's public URL: made now, or read back when it exists already.
 pub async fn keepalive_url(cloud: &Provider, instance: &str) -> Result<String> {
-    let Some(a37) = cloud.agent37() else { return Ok(String::new()) };
-    match a37.create_public_port(instance, KEEPALIVE_PORT, Some(&format!("{} keepalive", crate::branding::NAME))).await {
-        Ok(port) => Ok(port.url),
-        Err(e) if agent37::is_code(&e, "public_port_exists") => a37
-            .public_ports(instance)
-            .await?
-            .into_iter()
-            .find(|p| p.port == KEEPALIVE_PORT)
-            .map(|p| p.url)
-            .ok_or_else(|| anyhow!("Agent37 has a keepalive port for the machine but won't show it")),
-        Err(e) => Err(e.context("opening the machine's keepalive port")),
-    }
+    cloud.keepalive_url(instance).await
 }
 
 /// What a new machine is made of.
@@ -197,21 +198,23 @@ pub struct NewMachine<'a> {
     pub machine_tag: &'a str,
 }
 
-/// The instance a new machine asks for.
-pub fn new_instance(m: &NewMachine) -> Result<NewInstance> {
-    let disk = m.template.map_or(pricing::DEFAULT_DISK_GB, |t| t.disk_gb.max(pricing::DEFAULT_DISK_GB));
-    let template = m.template.map_or(BASE_TEMPLATE, |t| t.name.as_str());
-    let mut new = NewInstance::vm(template, size(m.size)?.resources(disk));
-    if m.template.is_some() {
-        // A snapshot carries its own type.
-        new.kind = None;
+/// Normalize a new machine, including the disk floor of an earlier saved
+/// environment, before handing the launch to the account's adapter.
+pub(crate) fn launch<'a>(m: &'a NewMachine<'_>, options: &LaunchOptions) -> Result<Launch<'a>> {
+    let mut options = options.clone();
+    let mut disk = shape::DEFAULT_DISK_GB;
+    if let Some(legacy) = m.template {
+        disk = disk.max(legacy.disk_gb);
+        options.template.clone_from(&legacy.name);
     }
-    new.name = Some(instance_name(m.name));
-    new.metadata = Some(serde_json::json!({ "app": m.app_tag, "machine": m.machine_tag }));
-    new.auto_sleep = true;
-    new.idle_timeout_seconds = Some(IDLE_TIMEOUT_SECS);
-    new.auto_wake = Some(true);
-    Ok(new)
+    Ok(Launch {
+        app: m.app_tag,
+        tag: m.machine_tag,
+        name: Some(m.name),
+        size: m.size,
+        resources: size(m.size)?.resources(disk),
+        options,
+    })
 }
 
 /// Creates a new machine end to end: the VM, its keepalive URL, then T3 and the watchdog. About
@@ -224,14 +227,13 @@ pub async fn create(
     created: impl FnOnce(&Instance),
     progress: impl Fn(&str),
 ) -> Result<Machine> {
-    let new = new_instance(m)?;
+    let request = launch(m, options)?;
     let provider = &cloud.info().name;
     progress(&format!("Creating the machine on {provider}"));
-    let request = Launch { app: m.app_tag, tag: m.machine_tag, size: m.size, options, vm: &new };
     let instance = cloud.create(&request).await.with_context(|| format!("creating the machine on {provider}"))?;
     created(&instance);
     let id = instance.id.as_str();
-    cloud.wait_ready(&instance).await?;
+    let ready = cloud.wait_ready(&instance).await?;
     let keepalive = keepalive_url(cloud, id).await?;
     progress("Installing T3 Code");
     let secret = random_token();
@@ -243,12 +245,13 @@ pub async fn create(
         keepalive_url: &keepalive,
         mint_upstream_token: true,
     };
-    let provisioned = run(cloud, &setup).await?;
+    let provisioned = install(cloud, &setup, cloud.uses_workload(&ready).then_some(m.size)).await?;
     cloud.prepare(id).await?;
     Ok(Machine {
         id: id.to_owned(),
         name: m.name.to_owned(),
         size: m.size.to_owned(),
+        size_selected: true,
         upstream_token: provisioned.upstream_token.ok_or_else(|| anyhow!("provisioning issued no token"))?,
         watchdog_secret: secret,
         keepalive_url: keepalive,
@@ -269,37 +272,6 @@ pub async fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn template() -> TemplateRecord {
-        TemplateRecord { name: "a3dock-base-2".into(), snapshot_id: "snap".into(), disk_gb: 12, saved_at_ms: 0, size_bytes: 1 }
-    }
-
-    #[test]
-    fn asks_for_an_auto_sleeping_vm() {
-        let m = NewMachine {
-            name: "dev",
-            size: "large",
-            template: None,
-            t3_version: "0.1.17",
-            local_port: 1,
-            app_tag: "a3dock",
-            machine_tag: "tag1",
-        };
-        let v = serde_json::to_value(new_instance(&m).unwrap()).unwrap();
-        assert_eq!(
-            v,
-            serde_json::json!({"template":"agent37-ubuntu","type":"vm","resources":{"cpu":4,"memory":8,"disk":10},
-                "region":"us","name":"A3Dock: dev","metadata":{"app":"a3dock","machine":"tag1"},
-                "auto_sleep":true,"idle_timeout_seconds":300,"auto_wake":true})
-        );
-        // From the template: its disk floor, and no type (the snapshot has one).
-        let t = template();
-        let v = serde_json::to_value(new_instance(&NewMachine { template: Some(&t), size: "small", ..m }).unwrap()).unwrap();
-        assert_eq!(v["template"], "a3dock-base-2");
-        assert_eq!(v["resources"], serde_json::json!({"cpu":2,"memory":4,"disk":12}));
-        assert!(v.get("type").is_none());
-        assert!(new_instance(&NewMachine { size: "default", ..m }).is_err());
-    }
 
     /// `tools.sh stage-t3` downloads a version once, and another version again (T3 Code updated
     /// twice between wakes), with a stand-in for T3's installer.

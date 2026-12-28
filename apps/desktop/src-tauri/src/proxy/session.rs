@@ -1,6 +1,5 @@
 //! One T3 Code WebSocket. While the machine runs, frames pass through to its server. As it goes
-//! to sleep the upstream socket closes: Agent37 keeps a socket open across a sleep, and its
-//! pings would keep the VM awake. While it sleeps, the proxy answers what it truthfully can
+//! to sleep, drop the upstream connection so pings cannot keep the guest awake. While it sleeps, the proxy answers what it truthfully can
 //! (nothing changes on a sleeping machine) and wakes the machine for everything else, bar the
 //! side information a chat shows: that waits for the next wake. After a wake it closes the
 //! socket once the calls in flight are answered, so T3 Code reconnects and resyncs on its own.
@@ -391,7 +390,7 @@ impl Session {
         });
     }
 
-    /// Asks Agent37 how the machine is, off the loop, and waits out a sleep: the power known here
+    /// Asks the provider how the machine is, off the loop, and waits out a sleep: the power known here
     /// may be stale (the app just started, the machine slept since).
     fn recheck_power(&mut self, then: fn(Power) -> Internal) {
         self.phase = Phase::Settling;
@@ -446,13 +445,13 @@ impl Session {
             // Drained, about to sleep: no new upstream, whose pings would keep the VM up. Parked
             // as if asleep; what needs the machine calls the sleep off and wakes it.
             Internal::Settled(Power::Running) if self.m.is_quiet() => self.go_asleep().await?,
-            // Agent37 may have reported it asleep during the flush.
+            // The provider may have reported it asleep during the flush.
             Internal::Settled(Power::Running) if self.m.power() == Power::Running => self.connect(),
             Internal::Settled(_) => self.go_asleep().await?,
             Internal::Undelivered => return Ok(self.unreached()),
             Internal::Woke(Ok(())) => self.settle(),
             Internal::Woke(Err(e)) => {
-                let msg = format!("The machine could not wake: {}", crate::agent37::plain(&e));
+                let msg = format!("The machine could not wake: {}", crate::cloud::plain(&e));
                 for req in std::mem::take(&mut self.held) {
                     self.send(&exit_die(&req["id"], &msg)).await?;
                 }
@@ -472,7 +471,7 @@ impl Session {
             }
             // Not ready yet (booting): a wake waits for T3, and returns at once if it answers.
             Internal::Unreached(Power::Running) => self.wake("a T3 Code connection".into()),
-            // Agent37 didn't answer either: T3 Code reconnects, and the new session looks again.
+            // The provider didn't answer either: T3 Code reconnects, and the new session looks again.
             // Taken for asleep, it would answer from the cache while the machine runs.
             Internal::Unreached(Power::Unknown) => return Ok(Some("machine unreachable".into())),
             // Running again by now, its update come while this settled: settled anew.
@@ -489,7 +488,7 @@ impl Session {
     }
 
     /// Connecting to T3 failed, or it did not take the messages accepted while the machine slept:
-    /// counted, then Agent37 says how the machine is. It may have slept since last seen running.
+    /// counted, then the provider says how the machine is. It may have slept since last seen running.
     fn unreached(&mut self) -> Option<String> {
         self.connect_attempts += 1;
         if self.connect_attempts >= MAX_CONNECT_ATTEMPTS {
@@ -651,7 +650,7 @@ impl Session {
     async fn after_upstream_lost(&mut self, power: Power) -> Step {
         // This app's sleep call failed and the machine is still drained: nothing changed since,
         // so the client's view holds. Parked rather than reconnected, which would keep the VM up
-        // while Agent37 is about to sleep it on its own.
+        // while the provider is about to sleep it on its own.
         if power == Power::Running && self.m.is_quiet() {
             tracing::info!("{} stays up after a failed sleep: its client is parked", self.m.id());
             self.go_asleep().await?;

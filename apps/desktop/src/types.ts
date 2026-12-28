@@ -1,5 +1,5 @@
 import { APP_NAME } from "./cloud";
-import type { AccountView, Catalog, Choice, Developer, LaunchOptions, Profile, Provider, ProviderId, Target, TemplateAction } from "./cloud";
+import type { AccountView, Catalog, Choice, Developer, LaunchOptions, Profile, Provider, ProviderId, Target, TemplateAction, TerminalRequest } from "./cloud";
 
 /**
  * apiKey: no connected provider yet (set_api_key).
@@ -7,8 +7,8 @@ import type { AccountView, Catalog, Choice, Developer, LaunchOptions, Profile, P
  */
 export type Setup = "starting" | "ready" | "apiKey" | "installT3";
 
-/** set_api_key rejects with a message starting so when the key reaches none of the machines A3Dock tracks (another Agent37 workspace's); `confirm: true` takes it anyway. */
-export const OTHER_WORKSPACE = `None of your ${APP_NAME} machines are in this key's Agent37 workspace`;
+/** set_api_key rejects with a message starting so when the key reaches none of the machines A3Dock tracks (another workspace's); `confirm: true` takes it anyway. */
+export const OTHER_WORKSPACE = `None of your ${APP_NAME} machines are in this key's workspace`;
 
 export type MachineState =
   | "working"
@@ -25,6 +25,8 @@ export type SizeId = "small" | "large";
 
 export interface MachineView {
   provider: ProviderId;
+  detachOnly: boolean;
+  workload: boolean;
   sleepWarning: string | null;
   budgetWarning: string | null;
   monthCost: number | null;
@@ -32,6 +34,7 @@ export interface MachineView {
   id: string;
   name: string;
   size: SizeId;
+  sizeSelected: boolean;
   state: MachineState;
   detail: string;
   wakeError: string | null; // why the last wake failed, in plain words, until one succeeds or T3 answers anyway; not while it wakes again
@@ -123,7 +126,7 @@ export interface Settings {
 export interface Size {
   id: SizeId;
   spec: string; // "2 vCPU · 4 GB"
-  hourly: number; // dollars per awake hour, compute only
+  hourly: number | null; // published compute price, when the adapter has one
 }
 
 export type McpClient = "claudeCode" | "codex";
@@ -131,7 +134,7 @@ export type McpClient = "claudeCode" | "codex";
 /** The user's one base env template: a snapshot of a VM they set up, without T3. */
 export interface TemplateView {
   savedAt: number; // unix ms
-  sizeGb: number; // what Agent37 bills storage on
+  sizeGb: number; // allocated storage
   monthly: number; // dollars per month for storing it
   diskGb: number; // machines made from it start with at least this disk
 }
@@ -151,7 +154,7 @@ export interface BaseEnvStep {
  * save_base_env or discard_base_env. Has no T3 on it. Only one at a time.
  */
 export interface BaseEnvView {
-  id: string; // the Agent37 instance id, "" while creating
+  id: string; // the setup instance id, "" while creating
   /** creating: VM starting (detail = step); ready: the checklist works; saving: snapshot running; failed: see detail */
   state: "creating" | "ready" | "saving" | "failed";
   detail: string;
@@ -164,20 +167,21 @@ export interface BaseEnvView {
 }
 
 export interface Account {
-  workspace: string | null; // Agent37 workspace name, if it has one
   balance: number; // dollars in the prepaid wallet
-  autoTopUp: boolean;
+  autoTopUp: boolean | null;
 }
 
 export interface UiState {
   providers: Provider[];
   activeProfile: Profile | null;
+  connection: string | null;
   activeProvider: Provider | null;
   accounts: AccountView[];
   appName: string;
   oauthClientId: string | null;
   catalog: Catalog;
   templateBusy: boolean;
+  checklist: Pick<BaseEnvView, "steps" | "login">;
   setup: Setup;
   setupBusy: boolean;
   account: Account | null;
@@ -186,7 +190,7 @@ export interface UiState {
   costs: { today: number; month: number; current: boolean; source: "billed" | "estimated" | null };
   settings: Settings;
   sizes: Size[];
-  diskMonthlyPerGb: number; // 0.08
+  diskMonthlyPerGb: number | null;
   template: TemplateView | null;
   baseEnv: BaseEnvView | null;
   /** null = that CLI isn't installed */
@@ -205,14 +209,15 @@ export type SetupAction = "installT3" | "recheck";
 
 export interface Commands {
   get_state: [undefined, UiState];
-  /** Validate a provider connection before saving it. Only Agent37 supports the workspace override. */
+  /** Validate a provider connection before saving it. Protect saved workspace bindings. */
   set_api_key: [{ key: string; profile: Profile; confirm?: boolean; oauthClient?: string }, void];
   select_account: [{ id: string }, void];
   listening_ports: [{ id: string }, number[]];
   open_preview: [{ id: string; port: number }, void];
   template_action: [{ request: TemplateAction }, void];
-  developer_targets: [undefined, Choice[]];
-  sync_developer: [{ targets: Target[]; settings: Developer | null }, number];
+  developer_targets: [undefined | { includeMachines: boolean }, Choice[]];
+  sync_template: [{ source: Target; targets: Target[]; credentials: boolean }, number];
+  sync_developer: [{ targets: Target[]; settings: Developer | null; source?: Target }, number];
   git_identity: [undefined, [string, string]];
   /** Disconnect this profile and forget its credential. Remote resources remain with the provider. */
   clear_api_key: [undefined, void];
@@ -232,8 +237,8 @@ export interface Commands {
   sign_in_github: [{ id: string }, boolean]; // `gh auth login` on that machine; false: cancelled
   turn_on_connect: [{ id: string }, boolean]; // resolves once reachable, after the browser sign-in; false: cancelled
   cancel_login: [{ id: string }, void];
-  /** Opens a shell on that machine (or the base env, by its id) in the system terminal. */
-  open_terminal: [{ id: string }, void];
+  /** Opens an authenticated browser terminal. */
+  open_terminal: [{ id: string; request?: TerminalRequest }, void];
   latest_thread: [{ id: string }, string | null]; // thread id
   get_machine_details: [{ id: string }, MachineDetails];
   /** Creates the setup VM: fresh Ubuntu, or from the template when there is one and `edit` is true. */

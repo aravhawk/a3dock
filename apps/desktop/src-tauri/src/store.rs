@@ -9,11 +9,15 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Machine {
-    /// Never changes: its Agent37 instance id.
+    /// Stable logical machine ID. An adapter can replace the underlying sandbox on wake.
     pub id: String,
     pub name: String,
     /// The size the user picked; the VM is moved onto it once idle (`resize.rs`).
     pub size: String,
+    /// Older records can contain a placeholder "small" even for machines
+    /// whose provider did not offer sizing. Never treat that as a resize.
+    #[serde(default)]
+    pub size_selected: bool,
     /// Bearer token the proxy uses upstream. Never leaves this computer except to that server.
     pub upstream_token: String,
     pub watchdog_secret: String,
@@ -90,7 +94,7 @@ pub struct Spend {
     /// When it was looked up, unix seconds.
     #[serde(default)]
     pub at: i64,
-    /// Start of the UTC day of the lookup, unix seconds: Agent37 bills by UTC day.
+    /// Start of the UTC day of the lookup, in Unix seconds.
     pub day: i64,
     /// Dollars since `day`.
     pub today: f64,
@@ -109,9 +113,9 @@ pub struct State {
     /// Local ports of deleted machines, never given out again: T3 Code may still list one (it
     /// cannot be told to forget a backend), and would reach a new machine there as the old.
     pub retired_ports: Vec<u16>,
-    /// What to delete on Agent37 until Agent37 confirms each gone.
+    /// Pending deletions until the provider confirms each resource is gone.
     pub doomed: Vec<Doomed>,
-    /// `app::key_id` of the Agent37 key last seen to reach the instances above. None: saved
+    /// `app::key_id` of the credential last seen to reach the instances above. None: saved
     /// before it was kept, by the key in use since.
     pub key_id: Option<String>,
 }

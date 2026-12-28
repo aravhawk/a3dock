@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { createContext, useContext, useCallback, useEffect, useRef, useState } from "react";
 import type { CommandArgs, CommandName, CommandResult, MachineDetails, UiState } from "./types";
 
 export interface Backend {
-  call<C extends CommandName>(cmd: C, args: CommandArgs<C>): Promise<CommandResult<C>>;
+  call<C extends CommandName>(cmd: C, args: CommandArgs<C>, connection?: string): Promise<CommandResult<C>>;
   /** Calls `cb` on every "state" event. Resolves to an unsubscribe function once listening. */
   subscribe(cb: (s: UiState) => void): Promise<() => void>;
 }
@@ -10,12 +12,8 @@ export interface Backend {
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 async function tauriBackend(): Promise<Backend> {
-  const [{ invoke }, { listen }] = await Promise.all([
-    import("@tauri-apps/api/core"),
-    import("@tauri-apps/api/event"),
-  ]);
   return {
-    call: (cmd, args) => invoke(cmd, args ?? undefined),
+    call: (cmd, args, connection) => invoke(cmd, connection ? { ...args, connection } : args ?? undefined),
     subscribe: (cb) => listen<UiState>("state", (e) => cb(e.payload)),
   };
 }
@@ -29,6 +27,16 @@ function backend(): Promise<Backend> {
 
 export function call<C extends CommandName>(cmd: C, args: CommandArgs<C>): Promise<CommandResult<C>> {
   return backend().then((b) => b.call(cmd, args));
+}
+
+/** Capture the connection at render time. A delayed click or asynchronous
+ * continuation must never act on the next account's identically named VM. */
+export const Connection = createContext<string | null>(null);
+
+export function useAccountCall(): typeof call {
+  const connection = useContext(Connection);
+  return useCallback(<C extends CommandName>(cmd: C, args: CommandArgs<C>) =>
+    backend().then((b) => b.call(cmd, args, connection ?? undefined)), [connection]);
 }
 
 /** Rejections are strings per contract; normalise anything else. */
@@ -82,6 +90,7 @@ export function useUiState(): { state: UiState | null; loadError: string | null;
  * keeps the last data; `onError` fires once per run of failures.
  */
 export function useMachineDetails(id: string, version: unknown, onError: (text: string) => void): MachineDetails | null {
+  const call = useAccountCall();
   const [details, setDetails] = useState<MachineDetails | null>(null);
   const failing = useRef(false);
   const latest = useRef(0);
@@ -100,13 +109,14 @@ export function useMachineDetails(id: string, version: unknown, onError: (text: 
         onError(errorText(e));
       },
     );
-  }, [id, version, onError]);
+  }, [call, id, version, onError]);
 
   return details?.id === id ? details : null;
 }
 
 /** The machine's latest thread id, looked up once per machine; null when it has none. */
 export function useLatestThread(id: string): string | null {
+  const call = useAccountCall();
   const [latest, setLatest] = useState<{ id: string; thread: string | null } | null>(null);
   useEffect(() => {
     let live = true;
@@ -117,6 +127,6 @@ export function useLatestThread(id: string): string | null {
     return () => {
       live = false;
     };
-  }, [id]);
+  }, [call, id]);
   return latest?.id === id ? latest.thread : null;
 }

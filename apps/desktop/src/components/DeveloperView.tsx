@@ -1,3 +1,7 @@
+import { Checkbox } from "./ui/checkbox";
+import { NativeSelect } from "./ui/native-select";
+import { Button, InlineButton } from "./ui/button";
+import { Input } from "./ui/input";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { call, errorText } from "../api";
 import { providerFor, type Choice, type Developer, type ProviderId } from "../cloud";
@@ -10,6 +14,11 @@ const fields = [
   ["githubToken", "GitHub CLI and Git", "GitHub token"],
   ["publicKey", "SSH access", "OpenSSH public key (.pub)"],
 ] as const;
+
+function accountLabel(id: string) {
+  const [provider, account] = id.split("/");
+  return `${providerFor(provider as ProviderId).name} · ${account}`;
+}
 
 const empty: Developer = {
   claudeKey: "", codexKey: "", githubToken: "", gitName: "", gitEmail: "", publicKey: "", signCommits: false,
@@ -27,6 +36,7 @@ export async function readPublicKey(file: File): Promise<string> {
 export function DeveloperView({ onBack }: { onBack: () => void }) {
   const picker = useRef<HTMLInputElement>(null);
   const [choices, setChoices] = useState<Choice[] | null>(null);
+  const [sourceIndex, setSource] = useState(-1);
   const [selected, setSelected] = useState<number[]>([]);
   const [include, setInclude] = useState<string[]>([]);
   const [config, set] = useState(empty);
@@ -34,7 +44,7 @@ export function DeveloperView({ onBack }: { onBack: () => void }) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    call("developer_targets", undefined).then(setChoices, (e) => setError(errorText(e)));
+    call("developer_targets", { includeMachines: true }).then(setChoices, (e) => setError(errorText(e)));
   }, []);
   const toggle = (id: string) => {
     setInclude((old) => old.includes(id) ? old.filter((s) => s !== id) : [...old, id]);
@@ -52,7 +62,11 @@ export function DeveloperView({ onBack }: { onBack: () => void }) {
   };
   const incomplete = fields.some(([key]) => include.includes(key) && !config[key].trim()) ||
     (include.includes("git") && (!config.gitName.trim() || !config.gitEmail.trim()));
-  const eligible = !incomplete && (include.length > 0 || config.signCommits) && selected.length > 0;
+  const source = choices?.[sourceIndex];
+  const saved = choices?.flatMap((c, i) => c.enabled && !c.target.machine ? [i] : []) ?? [];
+  const profiles = choices?.flatMap((c, i) => !c.target.machine && sourceIndex !== i ? [i] : []) ?? [];
+  const hasMachine = selected.some((i) => !!choices?.[i]?.target.machine);
+  const eligible = (!!source || (!incomplete && (include.length > 0 || config.signCommits))) && selected.length > 0;
   const save = async (remove: boolean) => {
     if (!choices || busy || !selected.length || (!eligible && !remove)) return;
     setBusy(true);
@@ -62,12 +76,17 @@ export function DeveloperView({ onBack }: { onBack: () => void }) {
     for (const [key] of fields) if (include.includes(key)) settings[key] = config[key].trim();
     if (include.includes("git")) Object.assign(settings, { gitName: config.gitName.trim(), gitEmail: config.gitEmail.trim() });
     try {
-      const count = await call("sync_developer", { targets: selected.map((i) => choices[i].target), settings: remove ? null : settings });
+      const count = await call("sync_developer", {
+        targets: selected.map((i) => choices[i].target),
+        settings: remove || source ? null : settings,
+        source: remove ? undefined : source?.target,
+      });
       set(empty);
       setInclude([]);
       setSelected([]);
-      setChoices(await call("developer_targets", undefined));
-      setMessage(`${remove ? "Disabled sync for" : "Updated"} ${count} ${count === 1 ? "destination" : "destinations"}.${remove ? "" : " Applies to new machines."}`);
+      setSource(-1);
+      setChoices(await call("developer_targets", { includeMachines: true }));
+      setMessage(`${remove ? "Disabled sync for" : "Updated"} ${count} ${count === 1 ? "destination" : "destinations"}.${remove || hasMachine ? "" : " Applies to new machines."}`);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -79,14 +98,30 @@ export function DeveloperView({ onBack }: { onBack: () => void }) {
     <form className="view" onSubmit={submit}>
       <SubHeader title="Sync credentials and keys" onBack={onBack} />
       <div className="view-body">
-        <p className="hint">Choose what to provision on new machines. Your system keychain keeps a separate profile for each destination. Existing machines and tools stay as they are.</p>
-        <fieldset disabled={busy} className="card group sync-fields">
+        <p className="hint">Save a separate Keychain profile for each image or apply it to selected machines. Private SSH keys and browser sign-ins stay in place.</p>
+        {!!saved.length && choices && <label className="field">
+          <span className="section-title">Source</span>
+          <NativeSelect disabled={busy} value={sourceIndex} onChange={(e) => {
+            setSource(Number(e.target.value));
+            setSelected([]);
+            setError("");
+            setMessage("");
+            set(empty);
+            setInclude([]);
+          }}>
+            <option value="-1">Enter new settings</option>
+            {saved.map((index) => <option value={index} key={index}>
+              {accountLabel(choices[index].target.account)} · {choices[index].name}
+            </option>)}
+          </NativeSelect>
+        </label>}
+        {!source && <fieldset disabled={busy} className="card group sync-fields">
           {fields.map(([key, title, label]) => <div className="line is-stacked" key={key}>
             <label className="summary-line">
               <span>{title}</span>
-              <input type="checkbox" checked={include.includes(key)} onChange={() => { change({ [key]: "" }); toggle(key); }} />
+              <Checkbox checked={include.includes(key)} onCheckedChange={() => { change({ [key]: "" }); toggle(key); }} />
             </label>
-            {include.includes(key) && <input className="input mono" type={key === "publicKey" ? "text" : "password"}
+            {include.includes(key) && <Input nativeInput size="compact" font="mono" type={key === "publicKey" ? "text" : "password"}
               autoComplete="off" spellCheck={false} placeholder={label} aria-label={label}
               value={config[key]} onChange={(e) => change({ [key]: e.target.value })} />}
             {key === "publicKey" && include.includes(key) && <>
@@ -101,57 +136,60 @@ export function DeveloperView({ onBack }: { onBack: () => void }) {
                   setError(errorText(e));
                 }
               }} />
-              <button type="button" className="btn btn-link self-start" onClick={() => picker.current?.click()}>Choose a .pub file…</button>
+              <InlineButton type="button" className="self-start" onClick={() => picker.current?.click()}>Choose a .pub file…</InlineButton>
               <span className="hint">Adds the public key to authorized_keys. SSH access also requires a provider SSH endpoint.</span>
             </>}
           </div>)}
           <div className="line is-stacked">
             <label className="summary-line">Git identity
-              <input type="checkbox" checked={include.includes("git")} onChange={() => toggle("git")} />
+              <Checkbox checked={include.includes("git")} onCheckedChange={() => toggle("git")} />
             </label>
             {include.includes("git") && <>
-              <button type="button" className="btn btn-link self-start" onClick={() => void importGit()}>Use my local Git identity</button>
-              <input className="input" aria-label="Git name" placeholder="Name" value={config.gitName} onChange={(e) => change({ gitName: e.target.value })} />
-              <input className="input" aria-label="Git email" placeholder="Email" value={config.gitEmail} onChange={(e) => change({ gitEmail: e.target.value })} />
+              <InlineButton type="button" className="self-start" onClick={() => void importGit()}>Use my local Git identity</InlineButton>
+              <Input nativeInput size="compact" aria-label="Git name" placeholder="Name" value={config.gitName} onChange={(e) => change({ gitName: e.target.value })} />
+              <Input nativeInput size="compact" aria-label="Git email" placeholder="Email" value={config.gitEmail} onChange={(e) => change({ gitEmail: e.target.value })} />
             </>}
           </div>
           <label className="line is-toggle"><span className="line-text">Sign Git commits
             <span className="hint">Generate a new Ed25519 key on each VM.</span></span>
-            <input type="checkbox" checked={config.signCommits} onChange={(e) => change({ signCommits: e.target.checked })} />
+            <Checkbox checked={config.signCommits} onCheckedChange={(signCommits) => change({ signCommits })} />
           </label>
-        </fieldset>
+        </fieldset>}
         <section className="section">
           <div className="summary-line">
             <h2 className="section-title">Destinations</h2>
-            {choices && <button type="button" className="btn btn-link" disabled={busy}
-              onClick={() => setSelected(selected.length === choices.length ? [] : choices.map((_, i) => i))}>
-              {selected.length === choices.length ? "Clear" : "Select all"}
-            </button>}
+            {choices && <InlineButton type="button" disabled={busy}
+              onClick={() => setSelected(selected.length ? [] : profiles)}>
+              {selected.length ? "Clear" : "Select all images"}
+            </InlineButton>}
           </div>
           {choices ? <div className="card group">
             {choices.map(({ target, name, enabled }, index) => {
-              const [provider, account] = target.account.split("/");
-              return <label className="line is-toggle" key={target.account + "/" + target.reference}>
+              if (index === sourceIndex) return null;
+              return <label className="line is-toggle" key={JSON.stringify([target.account, target.reference, target.machine])}>
                 <span className="line-text">
-                  <span className="line-title truncate">{providerFor(provider as ProviderId).name} · {account}</span>
+                  <span className="line-title truncate">{accountLabel(target.account)}</span>
                   <span className="hint truncate">{name}{enabled && " · Sync on"}</span>
                 </span>
-                <input type="checkbox" disabled={busy} checked={selected.includes(index)}
-                  onChange={() => setSelected((s) => s.includes(index) ? s.filter((i) => i !== index) : [...s, index])} />
+                <Checkbox disabled={busy} checked={selected.includes(index)}
+                  onCheckedChange={() => setSelected((s) => s.includes(index) ? s.filter((i) => i !== index) : [...s, index])} />
               </label>;
             })}
           </div> : !error && <Spinner />}
           <span className="hint">Only choose images you trust. Sync replaces previous settings for selected destinations.</span>
-          {choices && selected.some((i) => choices[i]?.enabled) && <button type="button" className="btn btn-sm btn-danger-outline"
-            disabled={busy} onClick={() => void save(true)}>Disable sync for selection</button>}
+          {hasMachine && <p className="hint billing-alert" role="status">
+            Selected machines wake and may incur charges. Applying keys restarts T3. Busy machines are skipped.
+          </p>}
+          {choices && !hasMachine && selected.some((i) => choices[i]?.enabled) && <Button type="button" variant="destructive-outline" size="compact"
+            disabled={busy} onClick={() => void save(true)}>Disable sync for selection</Button>}
         </section>
       </div>
       <div className="view-foot">
         {error && <p className="hint is-error" role="alert">{error}</p>}
         {message && <p className="hint" role="status">{message}</p>}
-        <button disabled={busy || !eligible} className="btn btn-lg btn-primary" type="submit">
-          {busy ? <><Spinner /> Updating…</> : "Sync credentials & keys across providers"}
-        </button>
+        <Button disabled={busy || !eligible} type="submit">
+          {busy ? <><Spinner /> Updating…</> : "Sync selected destinations"}
+        </Button>
       </div>
     </form>
   );

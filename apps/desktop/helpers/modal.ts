@@ -5,7 +5,7 @@ import { ModalClient, NotFoundError, type Sandbox } from "modal";
 interface Request {
   tokenId: string;
   tokenSecret: string;
-  action: "list" | "get" | "create" | "exec" | "route" | "snapshot" | "delete";
+  action: "list" | "get" | "create" | "exec" | "route" | "snapshot" | "deleteImage" | "delete";
   app: string;
   id: string;
   args: {
@@ -56,6 +56,15 @@ export async function dispatch(client: ModalClient, request: Request) {
     });
     // Persist the ID before any additional round trip.
     return { id: sandbox.sandboxId, state: "created", tags: args.tags };
+  }
+  if (action === "deleteImage") {
+    if (!/^im-[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid checkpoint ID");
+    try {
+      await client.images.delete(id);
+    } catch (error) {
+      if (!(error instanceof NotFoundError)) throw error;
+    }
+    return null;
   }
   let sandbox: Sandbox;
   try {

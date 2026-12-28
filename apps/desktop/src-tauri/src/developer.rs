@@ -44,8 +44,10 @@ fn public_key(text: &str) -> Result<String> {
     let kind = parts.next().unwrap_or_default();
     let data = parts.next().unwrap_or_default();
     ensure!(
-        matches!(kind, "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521")
-            && data.len() <= 8192
+        matches!(
+            kind,
+            "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521"
+        ) && data.len() <= 8192
             && !text.trim().contains(['\r', '\n']),
         "Paste one OpenSSH public key from a .pub file."
     );
@@ -135,11 +137,16 @@ impl Settings {
     }
 }
 
-#[derive(PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Target {
     account: String,
     reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
+    /// Bound to this connection. Prevent a stale selection from addressing a
+    /// reconnected account with an identical display name and image reference.
+    connection: String,
 }
 
 #[derive(Serialize)]
@@ -217,14 +224,27 @@ impl App {
         Binding::new(&self.data_dir, &self.profile.id(), reference)
     }
 
+    pub(crate) fn forget_developer(&self, reference: &str) -> Result<()> {
+        let binding = self.binding(reference);
+        if binding.marker.try_exists()? {
+            binding.set(&self.credential_id, None)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn developer_settings(&self, reference: &str) -> Result<Option<Settings>> {
         self.binding(reference).load(&self.credential_id)
     }
 
-    fn choices(&self) -> Vec<Choice> {
+    fn choices(&self, include_machines: bool) -> Vec<Choice> {
         let choice = |reference: String, name: String| Choice {
             enabled: self.binding(&reference).enabled(&self.credential_id),
-            target: Target { account: self.profile.id(), reference },
+            target: Target {
+                account: self.profile.id(),
+                reference,
+                machine: None,
+                connection: self.connection.clone(),
+            },
             name,
         };
         let mut choices = Vec::new();
@@ -232,43 +252,160 @@ impl App {
             choices.push(choice(template.snapshot_id, "Base environment".into()));
         }
         choices.extend(self.templates.view().images.into_iter().map(|i| choice(i.reference, i.name)));
-        choices.push(choice(
-            String::new(),
-            if self.provider().id() == crate::cloud::ProviderId::Ssh {
-                "Dedicated SSH host".into()
-            } else {
-                "Default image".into()
-            },
-        ));
+        choices.push(choice(String::new(), "Default image".into()));
+        if include_machines {
+            for machine in self.machines() {
+                if matches!(machine.power(), crate::machine::Power::Missing) {
+                    continue;
+                }
+                let mut row = choice(String::new(), format!("Machine · {}", machine.record().name));
+                row.enabled = false;
+                row.target.machine = Some(machine.id());
+                choices.push(row);
+            }
+        }
         choices
     }
 }
 
 impl Fleet {
-    pub fn developer_targets(&self) -> Vec<Choice> {
+    pub fn developer_targets(&self, include_machines: bool) -> Vec<Choice> {
         self.accounts()
             .into_iter()
             .filter_map(|a| self.app(Some(&a.profile.id())).ok())
-            .flat_map(|app| app.choices())
+            .flat_map(|app| app.choices(include_machines))
             .collect()
     }
 
-    pub fn sync_developer(&self, targets: Vec<Target>, mut settings: Option<Settings>) -> Result<usize> {
+    /// Transfer only the user's declared tools and, if explicitly selected, the
+    /// existing Keychain enrollment. Native image IDs never leave their account.
+    pub fn sync_template(&self, source: Target, targets: Vec<Target>, credentials: bool) -> Result<usize> {
+        let choices: HashSet<_> = self.developer_targets(false).into_iter().map(|c| c.target).collect();
+        let targets: HashSet<_> = targets.into_iter().collect();
+        ensure!(
+            choices.contains(&source)
+                && !source.reference.is_empty()
+                && !targets.is_empty()
+                && targets.is_subset(&choices)
+                && targets.iter().all(|t| t.account != source.account && t.reference.is_empty()),
+            "The selection changed. Choose the source and destination accounts again."
+        );
+        let from = self.app(Some(&source.account))?;
+        let mut image = from
+            .templates
+            .view()
+            .images
+            .into_iter()
+            .find(|i| i.reference == source.reference)
+            .context("Choose a saved template.")?;
+        let recipe = image.recipe.as_ref().context("Save this older template again to record a setup recipe.")?;
+        crate::recipe::Recipe::checked(recipe.tools, recipe.packages.clone())?;
+        let enrollment = if credentials {
+            Some(from.developer_settings(&source.reference)?.context("Set up developer sync on this template first.")?)
+        } else {
+            None
+        };
+        if !image.portable {
+            let key = crate::app::key_id(&format!("template\0{}\0{}", source.account, source.reference));
+            image.reference = format!("portable:{key}");
+        }
+        image.portable = true;
+        image.source = None;
+        image.meter = None;
+        image.saved_at = chrono::Utc::now().timestamp();
+        let mut failures = Vec::new();
+        let mut count = 0;
+        for target in targets {
+            let app = self.app(Some(&target.account))?;
+            let result = app.templates.import(image.clone()).and_then(|()| {
+                if let Some(settings) = &enrollment {
+                    app.binding(&image.reference).set(&app.credential_id, Some(settings))?;
+                }
+                Ok(())
+            });
+            app.shared.changed();
+            if result.is_ok() {
+                count += 1;
+            } else {
+                failures.push(target.account);
+            }
+        }
+        ensure!(
+            failures.is_empty(),
+            "Synced {count} accounts. Check template and Keychain access on {} and retry.",
+            failures.join(", ")
+        );
+        Ok(count)
+    }
+
+    /// The caller holds the connection-change lock. Provider credentials, CLI
+    /// browser sessions and private SSH keys are never eligible as sources.
+    pub async fn sync_developer(
+        &self,
+        targets: Vec<Target>,
+        mut settings: Option<Settings>,
+        source: Option<Target>,
+    ) -> Result<usize> {
+        let choices: HashSet<_> = self.developer_targets(true).into_iter().map(|c| c.target).collect();
+        let mut seen = HashSet::new();
+        let targets: Vec<_> = targets.into_iter().filter(|t| seen.insert(t.clone())).collect();
+        ensure!(
+            !targets.is_empty() && seen.is_subset(&choices),
+            "The selection changed. Choose connected destinations again."
+        );
+        if let Some(source) = source {
+            ensure!(
+                settings.is_none() && source.machine.is_none() && choices.contains(&source),
+                "Choose one saved profile."
+            );
+            let app = self.app(Some(&source.account))?;
+            settings = Some(app.developer_settings(&source.reference)?.context("This profile is no longer enabled.")?);
+        }
         if let Some(config) = &mut settings {
             config.validate()?;
+        } else {
+            ensure!(targets.iter().all(|t| t.machine.is_none()), "Disable sync only for saved profiles.");
         }
-        let choices: HashSet<_> = self.developer_targets().into_iter().map(|c| c.target).collect();
-        let targets: HashSet<_> = targets.into_iter().collect();
-        ensure!(!targets.is_empty() && targets.is_subset(&choices), "Choose a connected account and a saved template.");
+        let mut failures = Vec::new();
         let mut success = 0;
         for target in targets {
             let app = self.app(Some(&target.account))?;
-            app.binding(&target.reference).set(&app.credential_id, settings.as_ref()).with_context(|| {
-                format!("Updated {success} destinations. Check Keychain access for {} and retry.", target.account)
-            })?;
-            success += 1;
+            let result = if let Some(id) = &target.machine {
+                let m = app.machines().into_iter().find(|m| m.id() == *id).context("Machine was removed.")?;
+                let config = settings.as_ref().context("Choose a profile to apply.")?;
+                m.apply_developer(config).await
+            } else {
+                app.binding(&target.reference).set(&app.credential_id, settings.as_ref())
+            };
+            if result.is_ok() {
+                success += 1;
+            } else {
+                // Provider and keychain errors can include arbitrary remote text.
+                failures.push(format!("{} · {}", target.account, target.machine.as_deref().unwrap_or("profile")));
+            }
         }
+        ensure!(
+            failures.is_empty(),
+            "Updated {success} destinations. Check Keychain access and wait for idle machines before retrying {}.",
+            failures.join(", ")
+        );
         Ok(success)
+    }
+}
+
+impl MachineRuntime {
+    async fn apply_developer(&self, config: &Settings) -> Result<()> {
+        self.ensure_awake("applying selected developer settings").await?;
+        let _guard = self.waking.lock().await;
+        ensure!(self.power() == crate::machine::Power::Running && !self.is_stopping(), "Machine is stopping.");
+        let status = self.watchdog_get("/status?fresh").await?;
+        ensure!(
+            crate::machine::resize::idle_for_resize(&status) && self.login_view().is_none(),
+            "Wait for current work to finish before syncing."
+        );
+        self.kept_awake(config.apply(self)).await?;
+        self.shared.changed();
+        Ok(())
     }
 }
 
@@ -304,7 +441,6 @@ mod tests {
         assert_eq!(settings.tools(), ["codex", "ssh-keygen"]);
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn opt_in_is_bound_to_image_provider_and_account_and_revocable() {
         let root = std::env::temp_dir().join(format!("developer-{}", crate::proxy::auth::random_token()));
@@ -327,5 +463,118 @@ mod tests {
         clear(&root).unwrap();
         assert!(binding.load("a").unwrap().is_none());
         assert!(binding.key.load().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod fleet_tests {
+    use super::*;
+    use crate::{
+        app::Workspace,
+        cloud::{LaunchOptions, Profile, ProviderId, ProviderRegistry},
+        machine::tests::{desktop, temp_dir},
+        templates::Action,
+    };
+
+    struct Root(PathBuf);
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn all_accounts_sync_replay_and_revoke_without_crossing_connections() {
+        let root = Root(temp_dir("all-providers"));
+        let fleet = Fleet::default();
+        let mut profiles = fleet.profiles();
+        for &provider in ProviderId::ALL {
+            let workspace = match provider {
+                ProviderId::Ssh => "fixture-host",
+                ProviderId::Blaxel | ProviderId::Vercel => "fixture",
+                _ => "",
+            };
+            let profile =
+                Profile { provider, account: "work".into(), workspace: workspace.into(), endpoint: String::new() };
+            let dir = profile.dir(&root.0).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            if provider == ProviderId::Modal {
+                let catalog = serde_json::json!({
+                    "active":"image:im-native","draft":null,
+                    "images":[{"name":"Tools","savedAt":1,"reference":"image:im-native","meter":"source-only",
+                        "recipe":{"tools":true,"packages":["jq"]}}]
+                });
+                write_private(&dir.join("templates.json"), &serde_json::to_vec(&catalog).unwrap()).unwrap();
+            }
+            let key = "example:fixture";
+            let api =
+                ProviderRegistry::connect(&profile, key, &KeyStore::for_profile(&root.0, &profile).unwrap()).unwrap();
+            let workspace =
+                Workspace { profile: profile.clone(), credential_id: profile.credential_id(key), ports: fleet.ports() };
+            let app = App::with_provider(
+                api,
+                workspace,
+                desktop(&dir, "1.0"),
+                dir,
+                tokio::sync::mpsc::unbounded_channel().0,
+                "a3dock-test",
+                None,
+            )
+            .unwrap();
+            // This current-thread executor has not yielded. Cancel the polling
+            // tasks before their first poll, so no external API is contacted.
+            app.shutdown();
+            assert!(app.base_env().is_none() && app.ssh().is_none());
+            fleet.insert(&profile, app);
+            profiles.select(profile).unwrap();
+        }
+        fleet.commit(&root.0, profiles).unwrap();
+        let choices = fleet.developer_targets(false);
+        assert_eq!(choices.len(), 11);
+        let source = choices.iter().find(|c| !c.target.reference.is_empty()).unwrap().target.clone();
+        let targets: Vec<_> =
+            choices.iter().filter(|c| c.target.account != source.account).map(|c| c.target.clone()).collect();
+        assert_eq!(targets.len(), 9);
+        let selected = fleet.app(None).unwrap();
+        assert!(fleet.connected(&selected.connection).is_ok());
+        assert!(fleet.connected(&source.connection).is_err());
+        let mut stale = targets.clone();
+        stale[0].connection = "disconnected".into();
+        assert!(fleet.sync_template(source.clone(), stale.clone(), false).is_err());
+        let settings = Settings { github_token: "fixture-token".into(), sign_commits: true, ..Default::default() };
+        assert_eq!(fleet.sync_developer(vec![source.clone()], Some(settings), None).await.unwrap(), 1);
+        assert!(fleet.sync_developer(stale, None, Some(source.clone())).await.is_err());
+        for _ in 0..2 {
+            assert_eq!(fleet.sync_template(source.clone(), targets.clone(), true).unwrap(), 9);
+        }
+        assert_eq!(fleet.developer_targets(false).iter().filter(|c| c.enabled).count(), 10);
+        assert_eq!(fleet.sync_developer(targets.clone(), None, Some(source.clone())).await.unwrap(), 9);
+        for target in targets {
+            let app = fleet.app(Some(&target.account)).unwrap();
+            let catalog = app.templates.view();
+            assert!(catalog.active.is_empty());
+            assert_eq!(catalog.images.len(), 1);
+            let image = &catalog.images[0];
+            assert!(image.portable && image.source.is_none() && image.reference.starts_with("portable:"));
+            assert!(image.meter.is_none());
+            let json = serde_json::to_string(&catalog).unwrap();
+            assert!(!json.contains("im-native") && !json.contains("fixture-token"));
+            let mut options = LaunchOptions { template: image.reference.clone(), ..Default::default() };
+            let recipe = catalog.resolve(&mut options).unwrap().unwrap();
+            assert!(recipe.tools && recipe.packages == ["jq"]);
+            assert!(options.template.is_empty());
+            for reference in ["", &image.reference] {
+                let enrolled = app.developer_settings(reference).unwrap().unwrap();
+                assert!(enrolled.sign_commits && enrolled.github_token == "fixture-token");
+            }
+            let reference = image.reference.clone();
+            app.templates.run(&app, Action::Forget { reference: reference.clone() }).await.unwrap();
+            assert!(app.developer_settings(&reference).unwrap().is_none());
+            assert!(app.developer_settings("").unwrap().is_some());
+            options.template = reference;
+            assert!(app.templates.view().resolve(&mut options).is_err());
+        }
+        assert_eq!(fleet.app(Some(&source.account)).unwrap().templates.view().active, "image:im-native");
+        assert!(fleet.connected(&selected.connection).is_ok());
     }
 }

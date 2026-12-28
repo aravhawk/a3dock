@@ -1,8 +1,9 @@
+import { Button, InlineButton } from "./components/ui/button";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, errorText, useUiState } from "./api";
+import { call, Connection, errorText, useAccountCall, useUiState } from "./api";
 import type { BaseEnvStepId, LocalProject, McpClient, MachineView, SetupAction, UiState } from "./types";
 import { machineKey, type Action, type LoginAction } from "./machine";
-import { BaseEnvCard, BaseEnvView, SetupBaseEnvCard } from "./components/BaseEnv";
+import { BaseEnvCard, BaseEnvView } from "./components/BaseEnv";
 import { MachineRow } from "./components/MachineRow";
 import { NewMachine, type NewMachineChoice } from "./components/NewMachine";
 import { supportsUpdates, updates } from "./updates";
@@ -17,7 +18,7 @@ import { accountId, APP_NAME, costSource, currentProvider } from "./cloud";
 import { SetupView } from "./components/SetupView";
 import { Header } from "./components/SubHeader";
 import { Costs } from "./components/Costs";
-import { Spinner, ToastContext, type ShowToast } from "./components/common";
+import { ToastContext, type ShowToast } from "./components/common";
 import { Icon } from "./components/Icons";
 
 /** "machine:<id>" = that machine's details */
@@ -47,10 +48,6 @@ export default function App() {
     return () => clearTimeout(timer);
   }, []);
   const { toast, show, dismiss } = useToast();
-  // kept here so "dismiss" holds for as long as the app runs
-  const [hideBaseEnvHint, setHideBaseEnvHint] = useState(false);
-  const dismissBaseEnvHint = useCallback(() => setHideBaseEnvHint(true), []);
-
   let body;
   if (loadError) {
     body = (
@@ -59,9 +56,9 @@ export default function App() {
         <div className="view">
           <div className="view-body center">
             <p className="lede">Couldn't reach {APP_NAME}. {loadError}</p>
-            <button className="btn btn-primary" onClick={retry}>
+            <Button size="compact" onClick={retry}>
               Try again
-            </button>
+            </Button>
           </div>
         </div>
       </>
@@ -71,7 +68,11 @@ export default function App() {
   } else if (!state || state.setup !== "ready") {
     body = <Setup state={state} onError={show} />;
   } else {
-    body = <Ready key={state.activeProfile ? accountId(state.activeProfile) : ""} state={state} toast={show} baseEnvHint={!hideBaseEnvHint} onDismissBaseEnvHint={dismissBaseEnvHint} />;
+    body = (
+      <Connection.Provider value={state.connection}>
+        <Ready key={state.connection} state={state} toast={show} />
+      </Connection.Provider>
+    );
   }
 
   return (
@@ -107,14 +108,11 @@ function Setup({ state, onError }: { state: UiState | null; onError: ShowToast }
 function Ready({
   state,
   toast,
-  baseEnvHint,
-  onDismissBaseEnvHint,
 }: {
   state: UiState;
   toast: ShowToast;
-  baseEnvHint: boolean;
-  onDismissBaseEnvHint: () => void;
 }) {
+  const call = useAccountCall();
   const [view, setView] = useState<View>("list");
   const provider = currentProvider(state);
   const settings = () => setView("settings");
@@ -305,14 +303,8 @@ function Ready({
     );
   }
 
-  const baseEnvCard = !provider.capabilities.baseEnv ? null : state.baseEnv ? (
+  const baseEnvCard = state.baseEnv ? (
     <BaseEnvCard baseEnv={state.baseEnv} onOpen={() => setView("baseEnv")} />
-  ) : startingBaseEnv ? (
-    <p className="busy card status-card">
-      <Spinner /> Starting your base env…
-    </p>
-  ) : !state.template && baseEnvHint ? (
-    <SetupBaseEnvCard onSetUp={() => openBaseEnv(false)} onDismiss={onDismissBaseEnvHint} />
   ) : null;
 
   return (
@@ -340,18 +332,18 @@ function Ready({
         <>
           <Header>
             <AccountSwitch state={state} onAdd={() => navigate("providers")} onError={toast} />
-            <button className="btn btn-icon btn-ghost" onClick={() => setView("settings")} aria-label="Settings">
+            <Button variant="ghost-muted" size="icon-sm" onClick={() => setView("settings")} aria-label="Settings">
               <Icon name="settings" />
-            </button>
+            </Button>
           </Header>
           <div className="view">
             <div className="view-body list-body">
               {supportsUpdates && <UpdateIndicator onOpen={settings} />}
-              {warnings.length > 0 && <button className="btn btn-link billing-alert" onClick={settings}>
+              {warnings.length > 0 && <InlineButton className="billing-alert" onClick={settings}>
                 <Icon name="alert" size={14} /> Check billing on {warnings.length} other {warnings.length === 1 ? "account" : "accounts"}
-              </button>}
+              </InlineButton>}
               {baseEnvCard}
-              {provider.capabilities.templateBuilder && <button className="card line nav-line" onClick={() => navigate("templates")}>
+              <button className="card line nav-line" onClick={() => navigate("templates")}>
                 <span className="line-text">
                   <span className="line-title">{draft ? draft.name : "Templates"}</span>
                   <span className={draft && !draft.paused ? "billing-alert" : "hint"}>{draft ?
@@ -359,17 +351,16 @@ function Ready({
                     draft.paused ? "Setup VM paused" : "Setup VM may be billing" :
                     state.catalog.images.find((i) => i.reference === state.catalog.active)?.name ?? "Sign in once and install your tools"}</span>
                 </span><Icon name="chevron" size={14} />
-              </button>}
+              </button>
               {state.machines.length === 0 ? (
                 <div className="empty">
                   <h1 className="title">No machines yet</h1>
                   <p className="lede">
-                    {provider.id === "ssh" ? "Attach your Linux host to T3 Code. Your hosting plan stays in effect." :
-                      <>Run T3 Code on {provider.name}. {provider.idleCost}</>}
+                    Run T3 Code on {provider.name}. {provider.idleCost}
                   </p>
-                  <button className="btn btn-primary btn-lg" onClick={() => setView("new")}>
-                    <Icon name="plus" /> {provider.id === "ssh" ? "Attach host" : "New machine"}
-                  </button>
+                  <Button onClick={() => setView("new")}>
+                    <Icon name="plus" /> New machine
+                  </Button>
                 </div>
               ) : (
                 <section className="section">
@@ -378,9 +369,9 @@ function Ready({
                       Machines
                       <span className="count">{state.machines.length}</span>
                     </h2>
-                    {provider.id !== "ssh" && <button className="btn btn-sm btn-outline" onClick={() => setView("new")}>
+                    <Button variant="outline" size="compact" onClick={() => setView("new")}>
                       <Icon name="plus" size={14} /> New machine
-                    </button>}
+                    </Button>
                   </div>
                   <ul className="list">
                     {state.machines.map((m) => (
@@ -406,8 +397,8 @@ function Ready({
         </>
       )}
       {view === "list" && (costSource(state)
-        ? <Costs costs={state.costs} account={state.account} estimated={costSource(state) === "estimated"} />
-        : <button className="btn btn-link cost-link" onClick={() => navigate("spending")}>Set a rate to estimate costs</button>)}
+        ? <Costs costs={state.costs} limit={state.settings.monthlyLimit} account={state.account} estimated={costSource(state) === "estimated"} />
+        : <InlineButton className="cost-link" onClick={() => navigate("spending")}>Set a rate to estimate costs</InlineButton>)}
     </>
   );
 }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { ModalClient } from "modal";
+import { type ModalClient, NotFoundError } from "modal";
 import { dispatch } from "../helpers/modal";
 
 test("Modal creates a tagged GPU sandbox, executes through the SDK and closes only on delete", async () => {
@@ -73,4 +73,22 @@ test("Modal captures a filesystem image and launches it through the image servic
   };
   expect(await dispatch(client, { ...request, action: "snapshot" })).toEqual({ id: "im-test" });
   expect(await dispatch(client, { ...request, action: "create" })).toMatchObject({ id: "sb-test" });
+});
+
+test("Modal releases only valid internal checkpoint IDs and retries safely", async () => {
+  const released: string[] = [];
+  const client = { images: { delete: async (id: string) => {
+    released.push(id);
+    if (id === "im-gone") throw new NotFoundError("gone");
+    if (id === "im-unconfirmed") throw new Error("unconfirmed");
+  } } } as unknown as ModalClient;
+  const remove = (id: string) => dispatch(client, {
+    action: "deleteImage", id, tokenId: "test", tokenSecret: "test", port: 3777, app: "a3dock", args: {},
+  });
+  expect(await remove("im-checkpoint")).toBeNull();
+  expect(await remove("im-gone")).toBeNull();
+  await expect(remove("im-unconfirmed")).rejects.toThrow("unconfirmed");
+  await expect(remove("sb-other")).rejects.toThrow("Invalid checkpoint ID");
+  await expect(remove("im-../other")).rejects.toThrow("Invalid checkpoint ID");
+  expect(released).toEqual(["im-checkpoint", "im-gone", "im-unconfirmed"]);
 });

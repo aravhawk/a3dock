@@ -6,7 +6,7 @@ The UI is one frameless popover window (label `panel`, 380×560, fixed size) ope
 
 The checked contract is in [types.ts](../src/types.ts) and [cloud.ts](../src/cloud.ts). `providers` is the shared catalog. `activeProvider` includes endpoint-specific overrides for the current account. A compatible E2B host may accept named templates without offering the image builder.
 
-`accounts` has nonsecret profiles, readiness, awake counts and billing warnings. `activeProfile` selects the displayed account. Machine IDs and template references are account-local. Changing the selection remounts the active panel. `catalog` holds images, the default reference and any in-progress setup VM. `templateBusy` locks conflicting operations. Credentials and developer profile values never appear in state events.
+`accounts` holds nonsecret profiles, readiness, awake counts and billing warnings. `activeProfile` selects the displayed account. The panel remounts when `connection` changes. `useAccountCall` includes that connection in each scoped command so stale work cannot address another account’s machine with the same ID. Cross-account actions validate the connection on every target. `catalog`, `checklist` and `templateBusy` describe setup progress. Credentials stay out of state events.
 
 ## State
 
@@ -31,9 +31,12 @@ interface MachineView {
   budgetWarning: string | null;
   monthCost: number | null;
   dataDiskGib: number | null;
-  id: string;          // never changes (provider instance id), "" while creating
+  id: string;          // stable logical ID, empty during allocation
   name: string;
-  size: "small" | "large"; // VMs: small 2 vCPU / 4 GB, large 4 vCPU / 8 GB
+  size: "small" | "large";
+  sizeSelected: boolean; // false on older placeholder sizes
+  workload: boolean;     // guest profile within fixed hardware
+  detachOnly: boolean;   // earlier direct host attachment
   state: MachineState;
   detail: string;      // human line, e.g. "Idle · sleeps in 2m"
   wakeError: string | null; // why the last wake failed, in plain words, until one succeeds or T3
@@ -80,7 +83,7 @@ interface MachineView {
                        // billed disk. null until the machine was first read running
   } | null;
   github: boolean | null; // gh is signed in there; null while unknown. Not signed in → "Sign in" (sign_in_github)
-  fromTemplate: boolean;  // created from the user's base env template
+  fromTemplate: boolean;  // created from a saved image or synced recipe
 }
 
 interface UiState {
@@ -88,16 +91,18 @@ interface UiState {
   providers: Provider[];
   activeProvider: Provider | null;
   activeProfile: Profile | null;
+  connection: string | null;
   accounts: AccountView[];
   oauthClientId: string | null;
   catalog: Catalog;
+  checklist: Pick<BaseEnvView, "steps" | "login">;
   templateBusy: boolean;
   setup: Setup;
   setupBusy: boolean;              // an install / sign-in started from the UI is running
-  account: { workspace: string | null; balance: number; autoTopUp: boolean } | null; // Agent37 wallet
+  account: { balance: number; autoTopUp: boolean | null } | null; // prepaid balance when available
   machines: MachineView[];
   costs: { today: number; month: number; current: boolean; source: "billed" | "estimated" | null }; // dollars, A3Dock's machines (deleted ones included in their period),
-                                   // the base env VM and the template's storage, by UTC day as Agent37 bills (settling within 2 h).
+                                   // setup machines and metered image storage, by UTC day
                                    // Looked up every 5 min, when a machine starts or stops,
                                    // and as the panel opens (at most every 30 s)
   settings: {
@@ -119,13 +124,13 @@ interface UiState {
 }
 ```
 
-### Base env
+### Templates and earlier setups
 
-The user's template is made on a setup VM, the base env: a plain Ubuntu VM (or one made from the current template, to edit it) with no T3 on it. A checklist walks the user through signing in there; then "Save as template" snapshots it and deletes it. Machines are made from the template, then A3Dock installs T3 on them. One template per user: a save makes a new one and deletes the old one once the new one is saved.
+Each account gets a setup draft and a list of native and synced images. See `Catalog` in `cloud.ts`. The checklist uses the step and login fields below. `BaseEnvView` also lets users finish, edit or delete an earlier setup from before the shared catalog.
 
 ```ts
 interface BaseEnvView {
-  id: string;                                   // Agent37 instance id, "" while creating
+  id: string;                                   // setup instance ID, empty during creation
   state: "creating" | "ready" | "saving" | "failed"; detail: string;
   fromTemplate: boolean;                        // editing the existing template
   size: "small" | "large";
@@ -153,7 +158,9 @@ interface MachineDetails {
 }
 ```
 
-## Commands (`invoke(name, args)`), all reject with a string message on failure (Agent37's refusals in plain words)
+## Commands
+
+Use `invoke(name, args)`. Failures reject with a message. The table omits the `connection` argument added automatically for account-scoped calls. The earlier `base_env` commands handle persisted setups only.
 
 | command | args | notes |
 |---|---|---|
@@ -162,22 +169,23 @@ interface MachineDetails {
 | `listening_ports` | `{ id }` | Find dev ports on demand |
 | `open_preview` | `{ id, port }` | Open a local HTTP and WebSocket preview |
 | `grow_disk` | `{ id, gib }` | Grow an eligible running data disk without a reboot. Shrink requests are rejected |
-| `template_action` | `{ request }` | Actions are `start`, `open`, `pause`, `save`, `discard` and `select` |
-| `developer_targets` | – | Account and template references with a boolean indicating enrollment |
-| `sync_developer` | `{ targets, settings }` | Set or clear launch provisioning for the chosen references. Returns the count. Null clears it |
+| `template_action` | `{ request }` | Start, open, pause, resume, refresh, sign in, cancel login, save, discard, select or forget a template. `saveRecipe` records tools and packages without allocating a sandbox |
+| `developer_targets` | `{ includeMachines? }` | Account defaults, templates and optionally live machines, with connection and enrollment status |
+| `sync_developer` | `{ targets, settings, source? }` | Apply new settings or one saved enrollment. Null without a source clears future provisioning. Live machines must be selected individually |
+| `sync_template` | `{ source, targets, credentials }` | Upsert a portable package and tool recipe on selected accounts. Optionally enroll the destination copies. Returns the number of accounts |
 | `git_identity` | – | Read global Git name and email when explicitly requested |
-| `set_api_key` | `{ key, profile, confirm?, oauthClient? }` | Validates and saves the selected connection. For Agent37, with machines tracked (in the saved state), the key must reach one of them: a key for another workspace rejects with a message starting `None of your A3Dock machines are in this key's Agent37 workspace` (`OTHER_WORKSPACE` in types.ts), and the UI offers to use it anyway with `confirm: true`. Under such a key no machine shows as deleted and no pending delete is dropped: their rows read "Not in this key's Agent37 workspace" until a key for their workspace is set again. Rejects while the base env is being set up or saved, or a sign-in is open on it. When the new key's workspace has none of the base env's records, they are set aside (template null) and a notification names the template |
+| `set_api_key` | `{ key, profile, confirm?, oauthClient? }` | Validate the connection before saving it. Warn if the credential reaches none of the tracked machines. An explicit confirmation can retain the prior records for reconnection. Block changes while setup or login is in progress |
 | `clear_api_key` | – | Disconnects the selected account and forgets its key. Machines and templates remain with the provider |
-| `create_machine` | `{ name, size, template, projects?, options? }` | `options` includes an image reference, Org Secrets names and optional GPU. `template: true` starts it from the user's template (the default when there is one; rejects when there is none). Resolves when done (~15–30 s); a `creating` row shows progress meanwhile; at the end T3 Code shows its own "Add backend?" dialog. `projects`: `local_projects` ids, added one after another once it is up (progress in `projects`; a failure notifies) |
+| `create_machine` | `{ name, size, template, projects?, options? }` | `options` includes an image reference, optional account-local base for a portable recipe, Org Secrets names and optional GPU. `template: true` starts it from the user's template (the default when there is one; rejects when there is none). Resolves when done (~15–30 s); a `creating` row shows progress meanwhile; at the end T3 Code shows its own "Add backend?" dialog. `projects`: `local_projects` ids, added one after another once it is up (progress in `projects`; a failure notifies) |
 | `local_projects` | – | → `{ id, title, path, repoKey, icon: string \| null }[]`: this computer's T3 Code projects that have a git remote (what T3's own "Add to another machine" accepts), pinned first then most recent, read from T3 Code's server with A3Dock's own session. `icon`: favicon as a `data:` URL, null if none (UI shows a letter tile). A project counts as on a machine when one of its `projects` has the same `repoKey` |
 | `add_project` | `{ id, projectId }` | adds that project the way T3 Code's "Add to another machine" does: `projectClone.start` on the machine (clone over HTTPS from its remote, registered as a T3 project, progress in T3 Code too), then the branch and committed changes on a fresh clone and its `.env` files via `projects.writeFile`. Resolves once cloned; not a tracked action, the machine's `projects` show progress. A clone GitHub refuses rejects with a pointer to signing in to GitHub on that machine (`sign_in_github`): its git uses the GitHub login made there |
 | `wake_machine` | `{ id }` | tries again even right after a failed wake |
-| `sleep_machine` | `{ id }` | drains it; it sleeps on Agent37 a few seconds later. Rejects with "an agent is working" mid-turn; a run waiting only on the user does sleep, and the approval it waits on survives (Agent37 keeps memory) unless the next wake boots cold |
+| `sleep_machine` | `{ id }` | Reject during active work. Drain connections, request sleep, then confirm the provider state. Disk restores restart processes |
 | `open_machine` | `{ id, thread? }` | brings T3 Code forward, into `thread` (an id from `latest_thread`) if given; re-sends the "add to T3 Code" dialog if not paired |
 | `pair_machine` | `{ id }` | re-sends T3 Code's "add backend" dialog (secondary "Add to T3 Code again") |
 | `sign_in_agent` | `{ id, instanceId }` | instanceId = an `agents` one's with `canSignIn`; resolves `true` once signed in (user finishes in the browser, up to 10 min), `false` when cancelled. Not a tracked action: the machine's `login` shows it |
 | `sign_in_github` | `{ id }` | `gh auth login` there (device code in the browser), then `gh auth setup-git`; resolves `true` once signed in, `false` when cancelled; shown in `login` like an agent sign-in (`name` "GitHub", `instanceId` "github") |
-| `open_terminal` | `{ id }` | a machine's or the base env's id: opens a shell there in the system terminal (Terminal.app on macOS), over Agent37's SSH with `a3dock` as the ProxyCommand |
+| `open_terminal` | `{ id, request? }` | Authenticated browser session. `TerminalRequest` selects a shell, tmux session, custom command, service logs or diagnostics. Omitting it opens a shell |
 | `start_base_env` | `{ edit }` | creates the base env VM (from the template if `edit`) and installs the tools there; resolves once it is ready (about 20–30 s), or once discarded meanwhile; `baseEnv` shows `creating` with the step in `detail` until then. One base env operation runs at a time: another rejects with a plain message (e.g. "your base env is still being set up"). While a base env is being set up or saved, or a sign-in is open on it, `set_api_key` and `clear_api_key` reject too. Its checklist is read again every 20 s while the panel is shown |
 | `base_env_step` | `{ step }` | runs that checklist step there; resolves `true` when done, `false` when cancelled. `github`, `claude`, `codex` open the sign-in page in the browser (`login` shows it, with GitHub's device code); `ssh` rejects with "Sign in to GitHub first" until GitHub is signed in |
 | `cancel_base_env_login` | – | ends the sign-in running there (its step resolves `false`), unless it is already finishing |
@@ -187,10 +195,10 @@ interface MachineDetails {
 | `turn_on_connect` | `{ id }` | turns on T3 Connect with T3's own `t3 connect link` on the machine, then restarts T3 there under A3Dock's supervisor, which starts the tunnel: T3's sign-in page opens in the browser (its code in `login.code`), the user approves it, T3 restarts (no longer cancellable); resolves `true` once other devices can reach it (up to ~15 min), `false` when cancelled; not a tracked action, the machine's `login` shows it. Rejects while an agent works or waits on the user there, before the sign-in and again before the restart (the restart would stop it, or expire the approval it waits on). Details shows "other devices · T3 Connect" with Turn on, or "on" |
 | `cancel_login` | `{ id }` | ends the sign-in running there (`login`): stops it on the machine, and its keeping the machine awake |
 | `keep_awake` | `{ id, minutes }` | keeps the machine up that long even unused (`null`: until stopped, i.e. no auto sleep; 0 ends it; "Sleep now" ends it too); wakes it if asleep; enforced on the machine, so it holds with the laptop closed. Details has an **Auto sleep** switch (on = `!keepAwakeForever`; off → `null`, on → `0`) and, while auto sleep is on, a one-time "Stay awake for…" (15m · 30m · 1h · 2h) that runs out by itself, with Stop (`0`) while `keepAwakeUntil` is set |
-| `resize_machine` | `{ id, size }` | Agent37 resizes only an awake VM, and the resize reboots it (T3 back in ~10 s). Idle or asleep: resized now (woken first if asleep), keeping a "keep awake"; working (an agent or a build), or an agent there waits on the user: resized once it next goes idle, never mid-turn. Resolves once resized, or once the resize is queued |
-| `delete_machine` | `{ id, discard? }` | permanent; UI must confirm first. Rejects while an agent or build works on it, or while its state can't be told yet (e.g. mid-wake); then offer "Delete anyway" = `discard: true`. An agent there waiting on the user doesn't stop it. T3 Code cannot be told to forget a backend, so deleting a paired machine brings T3 Code to the front with a notification naming the entry to remove under Settings → Environments. Its local port is never given to another machine, so that entry can't reach one. Resolves once the machine is gone here; its instance is deleted on Agent37 in the background until Agent37 confirms (retried, also across launches) |
+| `resize_machine` | `{ id, size }` | Set a work profile. Wait for an idle guest before changing VM, container, session or workload limits |
+| `delete_machine` | `{ id, discard? }` | Confirm in the UI. Active work or an unknown state requires a separate discard confirmation. The background queue retries until deletion is confirmed. A retired T3 pairing keeps its address reserved. Earlier direct SSH attachments detach without deleting the host |
 | `latest_thread` | `{ id }` | → thread id or null: the machine's most recent non-subagent thread; never wakes it. The details footer reads “Open last thread in T3 Code” (“Open T3 Code” if none) and calls `open_machine` with that id |
-| `get_machine_details` | `{ id }` | → `MachineDetails`; should work while asleep (from cache / the Agent37 API, without waking it). Rejection = toast, last data stays |
+| `get_machine_details` | `{ id }` | → `MachineDetails`; should work while asleep (from cache / the provider API, without waking it). Rejection = toast, last data stays |
 | `add_mcp` | `{ client }` | `"claudeCode" \| "codex"`: registers A3Dock as an MCP server in that CLI's config so its agents can control A3Dock; resolves when done, then `UiState.mcp[client]` is `true` |
 | `update_settings` | `{ settings }` | full settings object |
 | `open_url` | `{ url }` | opens an `https:` page in the default browser (reject anything else). The webview doesn't follow links: the UI uses it for the Agent37 dashboard, billing, and a sign-in's page |
@@ -199,4 +207,4 @@ interface MachineDetails {
 
 The default idle delay is 3 minutes. `idleMinutes` accepts 1–1440. A long rate-limit wait can shorten the target to 30 seconds. Display `sleepWarning` until the provider confirms the transition. Show estimated costs as estimates and distinguish an unavailable meter from a confirmed zero. Account and machine limits reset on UTC month boundaries.
 
-Agent37 disks start at 10 GB or the template size and grow by 5 GB up to 30 GB while idle once over 80% full. Hide disk growth and wallet controls on providers without those capabilities. See [providers.md](providers.md) for the matrix.
+Display home storage usage and pressure on every machine. Resizable home disks can grow by 5 GB up to 30 GB while idle over 80% use. Offer explicit growth only for an eligible separate data disk. A monthly budget is available with provider charges or an estimate. Show prepaid balances only when returned. See [providers.md](providers.md).

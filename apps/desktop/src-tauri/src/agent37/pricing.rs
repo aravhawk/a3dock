@@ -2,7 +2,7 @@
 //! the default rate of $0.80 per vCPU-month and $0.70 per GB-month of memory (730 hours a month);
 //! disk and snapshot storage at $0.08 per GB-month, awake or asleep.
 
-use super::Resources;
+pub use crate::cloud::shape::*;
 
 pub const HOURS_PER_MONTH: f64 = 730.0;
 pub const CPU_USD_PER_MONTH: f64 = 0.80;
@@ -11,41 +11,12 @@ pub const MEMORY_USD_PER_GB_MONTH: f64 = 0.70;
 pub const VM_MULTIPLIER: f64 = 2.5;
 pub const DISK_USD_PER_GB_MONTH: f64 = 0.08;
 pub const SNAPSHOT_USD_PER_GB_MONTH: f64 = 0.08;
-/// The disk A3Dock gives a new machine, in GB.
-pub const DEFAULT_DISK_GB: u32 = 10;
-
-/// A machine size A3Dock offers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Size {
-    pub id: &'static str,
-    pub cpu: u32,
-    pub memory_gb: u32,
-    pub spec: &'static str,
-}
-
-pub const SMALL: Size = Size { id: "small", cpu: 2, memory_gb: 4, spec: "2 vCPU · 4 GB" };
-pub const LARGE: Size = Size { id: "large", cpu: 4, memory_gb: 8, spec: "4 vCPU · 8 GB" };
-pub const SIZES: &[Size] = &[SMALL, LARGE];
 
 impl Size {
     /// Dollars per awake hour.
     pub fn hourly(&self) -> f64 {
         compute_hourly(self.cpu, self.memory_gb)
     }
-
-    pub fn resources(&self, disk_gb: u32) -> Resources {
-        Resources { cpu: self.cpu, memory: self.memory_gb, disk: disk_gb }
-    }
-
-    /// The size with this shape, if A3Dock offers it.
-    pub fn of(resources: &Resources) -> Option<&'static Size> {
-        SIZES.iter().find(|s| s.cpu == resources.cpu && s.memory_gb == resources.memory)
-    }
-}
-
-pub fn size(id: &str) -> Option<&'static Size> {
-    SIZES.iter().find(|s| s.id == id)
 }
 
 /// Dollars per awake hour of a VM with this shape.
@@ -67,13 +38,9 @@ pub fn snapshot_monthly(size_bytes: u64) -> f64 {
     size_bytes as f64 / 1e9 * SNAPSHOT_USD_PER_GB_MONTH
 }
 
-/// Usage's USD millionths as dollars.
-pub fn usd(micros: i64) -> f64 {
-    micros as f64 / 1e6
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::cloud::Resources;
     use super::*;
 
     #[test]

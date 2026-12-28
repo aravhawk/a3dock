@@ -1,3 +1,4 @@
+import { Button, InlineButton } from "./ui/button";
 import type { Setup, SetupAction } from "../types";
 import { Spinner } from "./common";
 
@@ -26,7 +27,7 @@ export function SetupView({
       <div className="view-body setup">
         <h1 className="title">Install T3 Code</h1>
         <p className="lede">Open your remote machines and chats in the T3 Code desktop app.</p>
-        <button className="btn btn-primary btn-lg" disabled={busy} aria-busy={busy} onClick={() => onAction("installT3")}>
+        <Button disabled={busy} aria-busy={busy} onClick={() => onAction("installT3")}>
           {busy ? (
             <>
               <Spinner /> Installing…
@@ -34,10 +35,10 @@ export function SetupView({
           ) : (
             "Install T3 Code"
           )}
-        </button>
-        <button className="btn btn-link self-center" disabled={busy} onClick={() => onAction("recheck")}>
+        </Button>
+        <InlineButton className="self-center" disabled={busy} onClick={() => onAction("recheck")}>
           Installed already? Check again
-        </button>
+        </InlineButton>
       </div>
     </div>
   );

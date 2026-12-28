@@ -1,5 +1,4 @@
-//! WebSocket connections to a T3 server: the machine's through Agent37's edge (the workspace key,
-//! then the proxy's token), or the desktop app's own on loopback.
+//! WebSocket connections to T3 through a private provider route or desktop loopback.
 
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};

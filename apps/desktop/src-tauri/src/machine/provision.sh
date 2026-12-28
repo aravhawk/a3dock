@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs on an Agent37 VM, as root (HOME=/root). Idempotent; also used to upgrade a machine. A
+# Runs as root (HOME=/root) on a managed guest. Idempotent; also used to upgrade a machine. A
 # version of `-` upgrades a running machine live: T3 is left as it runs, neither installed nor
 # restarted.
 #   A3DOCK_SECRET=<watchdog-secret> A3DOCK_KEEPALIVE_URL=<public-port-url> \
@@ -12,8 +12,9 @@ set -euo pipefail
 version="$1" sleep_after="$2" mint_upstream="$3" name="$4" instance="$5" idle_timeout="$6"
 secret="${A3DOCK_SECRET:?A3DOCK_SECRET is required}"
 keepalive="${A3DOCK_KEEPALIVE_URL:-}"
-provider="${A3DOCK_PROVIDER:-agent37}"
-[ "$provider" != agent37 ] || [ -n "$keepalive" ] || { echo "Missing Agent37 keepalive" >&2; exit 1; }
+provider="${A3DOCK_PROVIDER:-direct}"
+boot_hook="${A3DOCK_BOOT_HOOK:-1}"
+[ "$boot_hook" != 1 ] || [ -n "$keepalive" ] || { echo "Missing provider keepalive" >&2; exit 1; }
 [[ "$sleep_after" =~ ^[0-9]+$ && "$idle_timeout" =~ ^[0-9]+$ ]] || { echo "sleep and idle timeout must be seconds" >&2; exit 2; }
 
 export HOME=/root
@@ -21,10 +22,9 @@ export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 here="$(cd "$(dirname "$0")" && pwd)"
 t3="$HOME/.local/bin/t3"
 dir="$HOME/.a3dock"
-entrypoint=/usr/local/bin/agent37-entrypoint.sh
 mkdir -p "$dir" "$HOME/.t3/userdata"
 chmod 700 "$dir"
-if [ "$provider" != agent37 ]; then
+if [ "$boot_hook" != 1 ]; then
   bash "$here/portable.sh" >&2
   export PATH="$dir/node/bin:$PATH"
   printf '%s\n' "$provider" >"$dir/provider"
@@ -36,30 +36,6 @@ install_if_changed() {
   if cmp -s "$1" "$2"; then return 1; fi
   install -m "$3" "$1" "$2.next"
   mv -f "$2.next" "$2"
-}
-
-# The image's entrypoint (`tini -- agent37-entrypoint.sh`, which ends in `exec dockerd`) is the
-# only thing that runs at every boot: no systemd, and ~/.agent37/hooks don't run on this image.
-# One line before its final exec starts the supervisor. Kept on the VM's overlay root, which
-# survives reboots, snapshots and forks. Refuses an entrypoint it does not understand.
-patch_entrypoint() {
-  local marker='# a3dock-boot' line tmp
-  line="[ ! -x /root/.a3dock/boot.sh ] || /root/.a3dock/boot.sh start || true $marker"
-  [ -f "$entrypoint" ] || { echo "no $entrypoint: not an agent37-ubuntu VM?" >&2; return 1; }
-  if [ "$(grep -cxF -- "$line" "$entrypoint")" = 1 ] && [ "$(grep -cF -- "$marker" "$entrypoint")" = 1 ] &&
-    awk -v m="$marker" 'index($0, m) { p = 1; next } p && /^exec[[:space:]]/ { ok = 1 } p && NF && !/^#/ { exit } END { exit !ok }' "$entrypoint"; then
-    return 0
-  fi
-  if [ "$(grep -cE '^exec[[:space:]]' "$entrypoint")" != 1 ]; then
-    echo "cannot patch $entrypoint: expected exactly one top-level 'exec' line, found $(grep -cE '^exec[[:space:]]' "$entrypoint")" >&2
-    return 1
-  fi
-  tmp="$(mktemp)"
-  grep -vF -- "$marker" "$entrypoint" | awk -v l="$line" '/^exec[[:space:]]/ { print l } { print }' >"$tmp"
-  # Written in place: keeps its mode and owner.
-  cat "$tmp" >"$entrypoint"
-  rm -f "$tmp"
-  grep -qxF -- "$line" "$entrypoint" || { echo "patching $entrypoint failed" >&2; return 1; }
 }
 
 # T3 server pinned to the desktop app's version. It is restarted only when something it runs on
@@ -94,7 +70,7 @@ node -e '
 # The machine's name, as other devices show it (T3 Connect, linked environments). T3 reads it
 # from here as it starts; without it, they show the instance id.
 machine_info="PRETTY_HOSTNAME=$name"
-if [ "$provider" != ssh ] && [ "$(cat /etc/machine-info 2>/dev/null || true)" != "$machine_info" ]; then
+if [ "${A3DOCK_LOOPBACK:-0}" != 1 ] && [ "$(cat /etc/machine-info 2>/dev/null || true)" != "$machine_info" ]; then
   printf '%s\n' "$machine_info" >/etc/machine-info
   restart_t3=1
 fi
@@ -106,11 +82,17 @@ supervisor_changed=0
 install_if_changed "$here/watchdog.mjs" "$dir/watchdog.mjs" 600 && watchdog_changed=1
 install_if_changed "$here/boot.sh" "$dir/boot.sh" 700 && supervisor_changed=1
 install_if_changed "$here/tools.sh" "$dir/tools.sh" 700 || true
+if [ -s "$here/workload" ]; then install_if_changed "$here/workload" "$dir/workload" 600 || true; fi
 bash "$dir/tools.sh" ensure-profile
 gateway_changed=0
-if [ "$provider" = agent37 ]; then
-  patch_entrypoint
-else
+if [ "$boot_hook" = 1 ]; then bash "$here/host-boot.sh"; fi
+if [ -f "$here/host-env.sh" ]; then
+  install_if_changed "$here/host-env.sh" "$dir/host-env.sh" 600 && supervisor_changed=1
+fi
+if [ -f "$here/host-wake.mjs" ]; then
+  install_if_changed "$here/host-wake.mjs" "$dir/host-wake.mjs" 600 && watchdog_changed=1
+fi
+if [ -e "$here/gateway.mjs" ]; then
   install_if_changed "$here/gateway.mjs" "$dir/gateway.mjs" 600 && gateway_changed=1
 fi
 
@@ -135,14 +117,14 @@ SECRET="$secret" TOKEN="$watchdog_token" SLEEP="$sleep_after" INSTANCE="$instanc
   require("fs").writeFileSync(process.argv[1], JSON.stringify({
     secret: e.SECRET, t3Token: e.TOKEN, sleepAfterSecs: Number(e.SLEEP), instanceId: e.INSTANCE,
     keepaliveUrl: e.KEEPALIVE, idleTimeoutSecs: Number(e.IDLE),
-    portable: e.PROVIDER !== "agent37", loopbackOnly: e.PROVIDER === "ssh", canSleep: e.A3DOCK_CAN_SLEEP !== "0"
+    portable: e.A3DOCK_BOOT_HOOK === "0", loopbackOnly: e.A3DOCK_LOOPBACK === "1", canSleep: true
   }, null, 2), { mode: 0o600 });
 ' "$dir/config.new"
 install_if_changed "$dir/config.new" "$config" 600 && watchdog_changed=1
 rm -f "$dir/config.new"
 [ "$watchdog_changed" = 0 ] || "$dir/boot.sh" restart-watchdog
 
-if [ "$provider" != agent37 ]; then
+if [ -f "$dir/gateway.mjs" ]; then
   if [ "$gateway_changed" = 1 ]; then "$dir/boot.sh" restart-gateway; fi
   # The supervisor consumes a restart request before the service is listening.
   # Wait for both local services so a one-time developer enrollment never races them.

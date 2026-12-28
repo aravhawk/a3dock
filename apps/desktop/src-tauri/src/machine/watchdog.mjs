@@ -1,24 +1,6 @@
-// A3Dock watchdog. Runs on the Agent37 VM next to the T3 server and lets the VM sleep once no agent
-// works and nobody used it for `sleepAfterSecs`. It lives here, not on the laptop, so machines
-// finish their work and then sleep even when the laptop is closed.
-//
-// The VM cannot sleep itself (its own token can't call Agent37's API), but Agent37 sleeps an idle
-// VM on its own: `auto_sleep`, after `idleTimeoutSecs` (300 at least) without traffic through
-// its edge. Work on the VM is not traffic, so while the machine must stay up this watchdog sends
-// some: a request to the VM's own keepalive URL (an unauthenticated public port, answered by a
-// 204 on KEEPALIVE_PORT) every minute. To sleep, it stops.
-//
-// Before that it "drains": it publishes a manifest of the final orchestration state so the laptop
-// proxy can keep answering T3 Code truthfully while the machine sleeps. The proxy captures it
-// and acks; on the ack (or after a grace period, laptop gone) the machine is "drained": pings
-// stop, the laptop (if running) sleeps it at once with Agent37's API, else auto-sleep does within
-// idleTimeoutSecs + ~60 s. Any use meanwhile makes it active again. Memory survives a sleep, so a
-// wake resumes this process where it was: a long gap between ticks says it slept.
-//
-// Work T3 runs at a set time (automations, ...) needs the VM awake: when it drains with some due,
-// it asks Agent37 for a one-shot cron shortly before, which wakes the VM (only VMs made from a
-// workspace template accept crons; the status says so, and the laptop then wakes it itself).
-
+// A3Dock guest watchdog. Sample T3 work and scheduled tasks, then drain
+// before confirmed sleep. All machines report their next deadline to the
+// desktop. Optional host hooks maintain edge liveness and an offline alarm.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
@@ -34,10 +16,6 @@ const CONFIG_PATH = join(DIR, "config.json");
 // On disk, so it survives watchdog restarts (upgrades); a sleep ends it (see BOOT_ID).
 const KEEP_AWAKE_PATH = join(DIR, "keep-awake-until");
 const MAX_KEEP_AWAKE_MINUTES = 24 * 60;
-// The wake cron this watchdog made, so a restarted one deletes it.
-const CRON_PATH = join(DIR, "cron.json");
-// boot.sh's copy of the AGENT37_* variables, for a watchdog started without them.
-const AGENT37_ENV_PATH = join(DIR, "agent37.env");
 // Test hook (tests/vm): a due time, ms since epoch, taken as if T3 had work due then.
 const TEST_DUE_PATH = join(DIR, "test-next-due-at");
 const DB_PATH = join(HOME, ".t3", "userdata", "statev2.sqlite");
@@ -47,7 +25,7 @@ const PORT = Number(process.env.A3DOCK_WATCHDOG_PORT || 3774);
 // Reachable without credentials through the VM's public port: it must serve nothing but GET /keepalive.
 const KEEPALIVE_PORT = Number(process.env.A3DOCK_KEEPALIVE_PORT) || 3775;
 const TICK_MS = 5_000;
-// Agent37 counts a VM idle after idleTimeoutSecs without edge traffic; a ping a minute keeps it
+// The provider counts a VM idle after idleTimeoutSecs without edge traffic; a ping a minute keeps it
 // well inside the minimum of 300 s, a missed one or two included.
 const PING_EVERY_MS = 60_000;
 // The app's ack can take a poll, a capture of up to 12 s and the post. A miss only delays the
@@ -57,11 +35,6 @@ const DRAIN_GRACE_MS = 45_000;
 const RESUMED_GAP_MS = 30_000;
 // The wake cron fires this long before work is due: a wake takes seconds, T3 needs a few more.
 const CRON_LEAD_MS = 2 * 60_000;
-// Agent37 refused crons for this VM (made from agent37-ubuntu itself): asked again only this rarely.
-const CRON_UNSUPPORTED_RETRY_MS = 6 * 60 * 60_000;
-const CRON_RETRY_MS = 60_000;
-const STARTER_ORIGIN = (process.env.AGENT37_STARTER_API_ORIGIN || "https://www.agent37.com").replace(/\/+$/, "");
-
 const config = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
 const log = (...args) => console.log(new Date().toISOString(), ...args);
 
@@ -452,7 +425,7 @@ function hold(reason) {
   manifest = null;
   acked = false;
   drainedAt = null;
-  // At once: Agent37 may be about to sleep it.
+  // At once: The provider may be about to sleep it.
   if (wasDrained) ping();
 }
 
@@ -498,7 +471,7 @@ function onResumed(gapMs) {
 const keepalive = { lastPingAt: null, lastOkAt: null, failures: 0, lastError: null };
 let pinging = false;
 
-/** One request to the VM's own public URL: edge traffic, which Agent37 counts as use. */
+/** One request to the VM's own public URL: edge traffic, which the provider counts as use. */
 async function ping() {
   if (config.portable || pinging) return;
   pinging = true;
@@ -528,47 +501,6 @@ function pingIfDue() {
 
 // --- wake cron ----------------------------------------------------------------------------
 
-/** The cron this watchdog made: { id, at (ms, the minute it fires), schedule }, or null. */
-let cron = parseJson(readFileSafe(CRON_PATH));
-/** none | scheduled | unsupported (Agent37 refused: 400) | failed (anything else; retried). */
-const wakeCron = { state: cron ? "scheduled" : "none", error: null, since: 0 };
-let cronSync = null;
-
-function parseJson(s) {
-  try {
-    return JSON.parse(s);
-  } catch {
-    return null;
-  }
-}
-
-function managedToken() {
-  const fromFile = readFileSafe(AGENT37_ENV_PATH)
-    .split("\n")
-    .find((l) => l.startsWith("AGENT37_MANAGED_TOKEN="));
-  return (process.env.AGENT37_MANAGED_TOKEN || fromFile?.slice("AGENT37_MANAGED_TOKEN=".length) || "").trim();
-}
-
-/** Agent37's in-VM API, with the VM's own token. */
-async function starter(method, path, body) {
-  const token = managedToken();
-  if (!token) throw new Error("no AGENT37_MANAGED_TOKEN");
-  const res = await fetch(`${STARTER_ORIGIN}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(15_000),
-  });
-  const json = parseJson(await res.text());
-  return { status: res.status, json, message: json?.error?.message ?? json?.message ?? `HTTP ${res.status}` };
-}
-
-/** Cron fields for the UTC minute of `ms`: "M H D Mon *". Fires again a year later: deleted before. */
-function cronSchedule(ms) {
-  const d = new Date(ms);
-  return `${d.getUTCMinutes()} ${d.getUTCHours()} ${d.getUTCDate()} ${d.getUTCMonth() + 1} *`;
-}
-
 /** The minute the cron should fire, or null for none: going to sleep with work due later. */
 function wantedCron() {
   if (config.budgetHold || phase === "active" || nextDueAt === null) return null;
@@ -577,65 +509,11 @@ function wantedCron() {
   return at > Date.now() + 60_000 ? at : null;
 }
 
-/** Makes the cron match wantedCron(): one at a time. */
-function syncCron() {
-  if (config.portable) return;
-  cronSync ??= reconcileCron()
-    .catch((e) => {
-      wakeCron.state = "failed";
-      wakeCron.error = e.message;
-      wakeCron.since = Date.now();
-      log("wake cron", e.message);
-    })
-    .finally(() => (cronSync = null));
-  return cronSync;
-}
-
-async function reconcileCron() {
-  const want = wantedCron();
-  // Fired already (its minute passed), no longer wanted, or for another time.
-  if (cron && (cron.at !== want || cron.at < Date.now() - 60_000)) await deleteCron(cron.id);
-  if (cron || want === null) return;
-  const retryAfter = wakeCron.state === "unsupported" ? CRON_UNSUPPORTED_RETRY_MS : wakeCron.state === "failed" ? CRON_RETRY_MS : 0;
-  if (Date.now() - wakeCron.since < retryAfter) return;
-  const schedule = cronSchedule(want);
-  const res = await starter("POST", "/api/starter/crons", { schedule, prompt: "a3dock wake", name: "a3dock-wake" });
-  wakeCron.since = Date.now();
-  if (res.status === 200 || res.status === 201) {
-    cron = { id: res.json.id, at: want, schedule };
-    writeFileSync(CRON_PATH, JSON.stringify(cron));
-    wakeCron.state = "scheduled";
-    wakeCron.error = null;
-    log(`wake cron ${cron.id} at ${new Date(want).toISOString()} (${schedule})`);
-  } else {
-    // 400: this VM takes no crons (made from agent37-ubuntu itself). The app wakes it instead.
-    wakeCron.state = res.status === 400 ? "unsupported" : "failed";
-    wakeCron.error = res.message;
-    log(`wake cron refused: ${res.status} ${res.message}`);
-  }
-}
-
-async function deleteCron(id) {
-  const res = await starter("DELETE", `/api/starter/crons/${encodeURIComponent(id)}`);
-  if (res.status !== 200 && res.status !== 404) throw new Error(`deleting cron ${id}: ${res.status} ${res.message}`);
-  if (cron?.id === id) {
-    cron = null;
-    rmSync(CRON_PATH, { force: true });
-    if (wakeCron.state === "scheduled") wakeCron.state = "none";
-  }
-  log(`wake cron ${id} deleted`);
-}
-
-/** At start: any A3Dock wake cron left by an earlier watchdog (one killed mid-way) goes. */
-async function deleteLeftoverCrons() {
-  try {
-    const res = await starter("GET", "/api/starter/crons");
-    if (res.status !== 200) return;
-    for (const c of res.json?.data ?? []) if (c.name === "a3dock-wake") await deleteCron(c.id);
-  } catch (e) {
-    log("listing crons", e.message);
-  }
-}
+// The desktop observes nextDueAt on every machine. A provider can also
+// arm an independent wake alarm while this computer is offline.
+const wakeService = config.portable ? null
+  : (await import("./host-wake.mjs")).wakeService(DIR, log, readFileSafe);
+const syncCron = () => wakeService?.sync(wantedCron());
 
 // --- loop and API -------------------------------------------------------------------------
 
@@ -686,7 +564,9 @@ function sshSessions() {
   try {
     let n = 0;
     for (const pid of readdirSync("/proc")) {
-      if (/^\d+$/.test(pid) && /^sshd(-session)?: \S+@/.test(readFileSafe(`/proc/${pid}/cmdline`).split("\0")[0])) n++;
+      if (!/^\d+$/.test(pid)) continue;
+      const program = readFileSafe(`/proc/${pid}/cmdline`).split("\0")[0];
+      if (/^sshd(-session)?: \S+@/.test(program) || program === join(DIR, "ttyd-1.7.7")) n++;
     }
     return n;
   } catch {
@@ -721,8 +601,9 @@ function status() {
     drainedAt,
     resumedAt,
     keepalive,
-    wakeCron: { state: wakeCron.state, at: cron?.at ?? null, error: wakeCron.error },
+    wakeCron: wakeService?.status() ?? { state: "none", at: null, error: null },
     disk: disk(),
+    workload: readFileSafe(join(DIR, "workload")).trim() || null,
     sshSessions: sshSessions(),
   };
 }
@@ -917,7 +798,7 @@ const server = createServer(async (req, res) => {
       return reply(200, status());
     }
     if (req.method === "POST" && req.url === "/sleep-check") {
-      // The app is about to sleep the VM with Agent37's API: only if, checked now, it is still
+      // The app is about to sleep the VM with the provider API: only if, checked now, it is still
       // drained and nothing holds it up. 200 says go. Checked with the tick's own checks, and
       // never beside a tick, so a person's event is seen by one of them.
       const go = await serially(async () => {
@@ -961,6 +842,6 @@ async function loop() {
 server.listen(PORT, config.portable ? "127.0.0.1" : "0.0.0.0", () => log(`watchdog on ${server.address().port}, sleep after ${config.sleepAfterSecs}s`));
 if (!config.portable) {
   keepaliveServer.listen(KEEPALIVE_PORT, "0.0.0.0");
-  deleteLeftoverCrons();
+  void wakeService?.cleanup();
 }
 loop();

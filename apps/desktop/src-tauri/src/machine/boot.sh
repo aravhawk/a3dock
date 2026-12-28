@@ -1,20 +1,6 @@
 #!/usr/bin/env bash
-# A3Dock supervisor, installed as /root/.a3dock/boot.sh. Agent37 VMs have no systemd: the image's
-# entrypoint starts this at every boot (provision.sh patches it in) and provision.sh starts it
-# once after installing. It keeps two programs up, each in a respawn loop with backoff:
-#   T3:       /root/.local/bin/t3 serve --no-browser --host 0.0.0.0 --port 3773
-#   watchdog: node --no-warnings /root/.a3dock/watchdog.mjs (once config.json exists)
-# 0.0.0.0, as Agent37's edge reaches the VM on its eth0 address, never loopback.
-#
-#   boot.sh start              start the supervisor in the background, unless it runs
-#   boot.sh run                the supervisor itself (single instance)
-#   boot.sh stop-supervisor    end the supervisor; T3 and the watchdog run on, the next one adopts them
-#   boot.sh restart-t3         restart T3 now, then wait until it answers (exit 1 if it doesn't)
-#   boot.sh restart-watchdog   restart the watchdog now
-#   boot.sh status             one JSON line: what runs, and whether T3 answers
-#
-# Each program runs in its own session, apart from the supervisor's, so a new supervisor (an
-# upgrade of this file) takes over the running ones by their pidfiles instead of restarting them.
+# A3Dock guest supervisor. Both a host boot hook and the desktop can start
+# it safely. The supervisor adopts existing services during a live upgrade.
 set -euo pipefail
 
 DIR=/root/.a3dock
@@ -48,21 +34,6 @@ cap_log() {
   fi
 }
 
-# The AGENT37_* variables the entrypoint and exec give us, for the watchdog's crons: kept on disk
-# so a supervisor started from a shell without them still passes them on.
-save_agent37_env() {
-  local vars
-  vars="$(env | grep '^AGENT37_' || true)"
-  if [ -n "$vars" ]; then
-    (umask 077 && printf '%s\n' "$vars" >"$DIR/agent37.env.next" && mv -f "$DIR/agent37.env.next" "$DIR/agent37.env")
-  elif [ -f "$DIR/agent37.env" ]; then
-    set -a
-    # shellcheck disable=SC1091
-    . "$DIR/agent37.env"
-    set +a
-  fi
-}
-
 # respawn NAME PATTERN READY CMD...: keeps CMD running. READY is a command that says whether it
 # may start (its files exist). Backs off 2 s doubling to 60 s while it keeps dying early; a
 # restart asked for (NAME.restart) skips the wait.
@@ -80,8 +51,8 @@ respawn() {
       rm -f "$DIR/$name.restart"
       cap_log "$DIR/$name.log"
       # Not fd 9: a program holding the supervisor's lock would keep the next one from starting.
-      if [ "$name" = t3 ] && [ -r "$DIR/developer.env" ]; then
-        (. "$DIR/developer.env"; exec setsid "$@") </dev/null >>"$DIR/$name.log" 2>&1 9>&- &
+      if [ "$name" = t3 ]; then
+        (workload; [ ! -r "$DIR/developer.env" ] || . "$DIR/developer.env"; exec setsid "$@") </dev/null >>"$DIR/$name.log" 2>&1 9>&- &
       else
         setsid "$@" </dev/null >>"$DIR/$name.log" 2>&1 9>&- &
       fi
@@ -132,14 +103,13 @@ run() {
   fi
   echo $$ >"$DIR/boot.pid"
   local bind=0.0.0.0
-  if [ -s "$DIR/provider" ]; then
-    bind=127.0.0.1
-    if [ "$(cat "$DIR/provider")" = instabox ] && [ -r /etc/profile.d/zz-instabox-secrets.sh ]; then
-      . /etc/profile.d/zz-instabox-secrets.sh
-    fi
+  if [ -s "$DIR/provider" ]; then bind=127.0.0.1; fi
+  if [ -f "$DIR/host-env.sh" ]; then
+    # shellcheck disable=SC1091
+    . "$DIR/host-env.sh"
+  fi
+  if [ -f "$DIR/gateway.mjs" ]; then
     respawn gateway "gateway.mjs" watchdog_ready node --no-warnings "$DIR/gateway.mjs" &
-  else
-    save_agent37_env
   fi
   log "supervisor $$ up"
   cd /root
@@ -151,6 +121,7 @@ run() {
 start() {
   mkdir -p "$DIR"
   chmod 700 "$DIR"
+  rm -f "$DIR/suspended"
   if supervisor_pid >/dev/null; then return 0; fi
   # The loops are this script's children; their own programs are setsid'd apart from them.
   setsid "$DIR/boot.sh" run </dev/null >>"$DIR/boot.log" 2>&1 &
@@ -220,8 +191,59 @@ status() {
   printf '{"supervisor":%s,"t3":%s,"t3Answers":%s,"watchdog":%s}\n' "$sup" "$t3" "$up" "$wd"
 }
 
+# Limit only T3 and its descendants. Respect a non-contiguous host cpuset
+# and a smaller cgroup memory budget. Profiles survive a disk-only restore.
+workload() {
+  local cpu memory available allowed
+  [ -s "$DIR/workload" ] || return 0
+  read -r cpu memory <"$DIR/workload" || return 0
+  case "$cpu $memory" in '2 4'|'4 8') ;; *) return 0 ;; esac
+  if command -v taskset >/dev/null; then
+    allowed="$(awk -v n="$cpu" '/^Cpus_allowed_list:/ {
+      len=split($2,r,",")
+      for(i=1;i<=len && n>0;i++) {
+        k=split(r[i],a,"-")
+        for(j=a[1];j<=a[k] && n>0;j++,n--) {printf "%s%d",sep,j;sep=","}
+      }
+    }' /proc/self/status)"
+    [ -z "$allowed" ] || taskset -pc "$allowed" "$BASHPID" >/dev/null || true
+  fi
+  available="$(cat /sys/fs/cgroup/memory.max 2>/dev/null || true)"
+  memory=$((memory * 1024))
+  if [[ "$available" =~ ^[0-9]+$ ]] && (( available > 0 && available / 1048576 < memory )); then
+    memory=$((available / 1048576))
+  fi
+  export GOMAXPROCS="$cpu" CARGO_BUILD_JOBS="$cpu" RAYON_NUM_THREADS="$cpu" UV_THREADPOOL_SIZE="$cpu" MAKEFLAGS="-j$cpu"
+  export NODE_OPTIONS="${NODE_OPTIONS:-} --max-old-space-size=$((memory * 3 / 4))"
+}
+
+resize_workload() {
+  case "$1 $2" in '2 4'|'4 8') ;; *) exit 2 ;; esac
+  local previous
+  previous="$(cat "$DIR/workload" 2>/dev/null || true)"
+  printf '%s %s\n' "$1" "$2" >"$DIR/workload.next"
+  mv -f "$DIR/workload.next" "$DIR/workload"
+  if ! restart t3 || ! wait_t3 120; then
+    printf '%s\n' "$previous" >"$DIR/workload"
+    restart t3 || true
+    return 1
+  fi
+}
+
+# Only for an existing direct attachment. Never shut down the SSH host.
+suspend() {
+  local pid
+  stop_supervisor
+  for spec in "gateway gateway.mjs" "watchdog watchdog.mjs" "t3 t3 serve"; do
+    if pid="$(running_pid "${spec%% *}" "${spec#* }")"; then stop_pid "$pid"; fi
+  done
+  touch "$DIR/suspended"
+}
+
 case "${1:-}" in
   start) start ;;
+  suspend) suspend ;;
+  resize-workload) resize_workload "$2" "$3" ;;
   run) run ;;
   stop-supervisor) stop_supervisor ;;
   restart-t3) restart_t3 ;;

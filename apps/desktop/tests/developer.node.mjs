@@ -46,3 +46,21 @@ test("keep existing authorizations, protect SSH files and generate a new machine
   assert.equal(statSync(join(root, ".ssh/a3dock_signing")).mode & 0o777, 0o600);
   assert.throws(() => apply(root, { publicKey: "ssh-ed25519 TEST\nbad" }));
 });
+
+test("reapplying a saved profile updates the environment while preserving the signing identity", t => {
+  const root = home(t);
+  let generated = 0;
+  const run = (program, args) => {
+    if (program === "ssh-keygen") {
+      generated++;
+      writeFileSync(args.at(-1), "fixture-" + generated);
+    }
+  };
+  for (const claudeKey of ["first", "second"]) apply(root, { claudeKey, signCommits: true }, run);
+  assert.equal(generated, 1);
+  assert.equal(readFileSync(join(root, ".ssh/a3dock_signing"), "utf8"), "fixture-1");
+  assert.equal(readFileSync(join(root, ".a3dock/developer.env"), "utf8"), "export ANTHROPIC_API_KEY='second'\n");
+  for (const name of [".bashrc", ".profile"]) {
+    assert.equal(readFileSync(join(root, name), "utf8").split("# a3dock").length, 2);
+  }
+});

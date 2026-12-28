@@ -60,37 +60,74 @@ impl MachineRuntime {
         ensure!(self.listening_ports().await?.contains(&port), "This port is no longer listening. Refresh the list.");
         self.user_action();
         let id = self.id();
-        let mut forward = None;
-        let edge = if let Some(ssh) = &self.shared.ssh {
-            // Includes Agent37 dev servers bound to loopback, unreachable via its public edge.
-            let tunnel = ssh.forward(&id, port).await?;
-            let mut edge = Edge::new(&format!("http://127.0.0.1:{}", tunnel.local_port()));
-            edge.portable = false;
-            forward = Some(tunnel);
-            edge
-        } else {
-            self.provider().prepare(&id).await?;
-            self.provider().edge(&id, port, &self.record().watchdog_secret)?
-        };
-        serve(edge, Some(self.clone()), async move {
-            let _tunnel = forward;
-            std::future::pending::<()>().await;
-        })
-        .await
+        self.provider().prepare(&id).await?;
+        let edge = self.provider().gateway(&id, port, &self.record().watchdog_secret)?;
+        serve(edge, Some(self.clone()), std::future::pending()).await
     }
 
-    pub async fn open_console(self: &Arc<Self>) -> Result<()> {
+    pub async fn open_console(self: &Arc<Self>, request: &TerminalRequest) -> Result<()> {
+        request.validate()?;
         self.ensure_awake("opening a terminal").await?;
         self.user_action();
-        let edge = terminal(self.provider(), &self.id(), &self.record().watchdog_secret).await?;
+        let edge = terminal(self.provider(), &self.id(), &self.record().watchdog_secret, request).await?;
         serve(edge, Some(self.clone()), std::future::pending()).await
     }
 }
 
-pub async fn terminal(cloud: &Provider, id: &str, secret: &str) -> Result<Edge> {
+/// Terminal arguments are guest input, never host shell fragments. No Debug,
+/// serialization to a profile, or inclusion of user commands in failure logs.
+#[derive(Default, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum TerminalRequest {
+    #[default]
+    Shell,
+    Attach { session: String },
+    Command { command: String },
+    Logs { service: String },
+    Diagnostics,
+}
+
+impl TerminalRequest {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Attach { session } => ensure!(
+                (1..=48).contains(&session.len())
+                    && session.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && session.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+                "Enter a short session name using letters, numbers, dashes or underscores."
+            ),
+            Self::Command { command } => ensure!(
+                !command.trim().is_empty() && command.len() <= 4096 && !command.contains('\0'),
+                "Enter a command of up to 4096 bytes."
+            ),
+            Self::Logs { service } => ensure!(
+                matches!(service.as_str(), "t3" | "watchdog" | "gateway" | "boot"), "Unknown log."
+            ),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn args(&self) -> Result<String> {
+        self.validate()?;
+        Ok(match self {
+            Self::Shell => "shell".into(),
+            Self::Attach { session } => format!("attach {session}"),
+            Self::Command { command } => format!("command {}", crate::cloud::shell_quote(command)),
+            Self::Logs { service } => format!("logs {service}"),
+            Self::Diagnostics => "diagnostics".into(),
+        })
+    }
+}
+
+pub async fn terminal(cloud: &Provider, id: &str, secret: &str, request: &TerminalRequest) -> Result<Edge> {
+    let args = request.args()?;
+    let session = crate::app::random_tag();
     cloud.prepare(id).await?;
-    cloud.exec_ok(id, &format!("bash -c {}", crate::agent37::shell_quote(START_TERMINAL))).await?;
-    cloud.edge(id, TERMINAL, secret)
+    let script = format!("bash -c {} -- {session} {args}", crate::cloud::shell_quote(START_TERMINAL));
+    let result = cloud.exec(id, &script).await?;
+    ensure!(result.success(), "Could not start the private terminal. Check the guest tools and connection.");
+    cloud.gateway(id, TERMINAL, secret)?.header("x-a3dock-terminal", &session)
 }
 
 struct Preview {

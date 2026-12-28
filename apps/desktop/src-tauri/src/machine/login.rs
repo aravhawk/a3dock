@@ -3,10 +3,10 @@
 //! `tools.sh login <what>` run as a job there (docs/vm-protocol.md); the job is stopped when it
 //! ends any other way than done, and its files removed either way: they hold the sign-in page.
 
-use super::relay::CallbackRelay;
 use super::MachineRuntime;
-use crate::agent37::{bash, Job};
-use anyhow::{anyhow, bail, Context, Result};
+use super::relay::CallbackRelay;
+use crate::cloud::{Job, bash};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,7 +87,7 @@ pub fn parse(line: &str) -> Option<Said> {
 }
 
 /// How long a sign-in may take to reach its page, then to be approved.
-pub(super) struct Timeouts {
+pub(crate) struct Timeouts {
     pub page: Duration,
     pub approve: Duration,
 }
@@ -142,89 +142,119 @@ impl MachineRuntime {
         timeouts: Timeouts,
     ) -> Result<()> {
         self.cancellable(prepare).await?;
-        let (a37, id) = (&self.shared.cloud, self.id());
-        let mut job = a37.start_job(&id, &format!("exec /root/.a3dock/tools.sh login {what}")).await?;
-        let followed = self.cancellable(self.follow_login(&mut job, name, &timeouts)).await;
-        // Not after a cold boot meanwhile: its pid may be any process's by then.
-        if followed.is_err()
-            && let Err(e) = a37.exec(&id, &bash(&format!("{} || exit 0; {}", job.on_its_boot(), stop_tree(job.pid())))).await
-        {
-            tracing::warn!("stopping the sign-in on {id}: {e:#}");
-        }
-        if let Err(e) = job.remove().await {
-            tracing::debug!("removing the sign-in's files on {id}: {e:#}");
-        }
-        // What the vendor's CLI printed (its sign-in address among it), and the browser hook:
-        // `tools.sh` removes them as it ends, not when stopped.
-        let leftovers = format!("rm -f $HOME/.a3dock/jobs/{what}.raw $HOME/.a3dock/jobs/{what}.url $HOME/.a3dock/jobs/{what}.browser $HOME/.a3dock/jobs/{what}.in");
-        if crate::agent37::shell_quote(what) == what
-            && let Err(e) = a37.exec(&id, &leftovers).await
-        {
-            tracing::debug!("removing the sign-in's output on {id}: {e:#}");
-        }
+        let (cloud, id) = (&self.shared.cloud, self.id());
+        let mut job = cloud.start_job(&id, &format!("exec /root/.a3dock/tools.sh login {what}")).await?;
+        let followed = self
+            .cancellable(follow_login(
+                &mut job,
+                name,
+                &timeouts,
+                |port| self.route(port),
+                self.shared.http.clone(),
+                |url, code| {
+                    self.set_login_code(code);
+                    self.open_login_page(url)
+                },
+            ))
+            .await;
+        finish_login(cloud, &id, what, &job, followed.is_err()).await;
         followed
     }
+}
 
-    /// Opens the job's page once it said what goes with it, and waits for the approval. A job
-    /// that needs no sign-in (still signed in) ends without a page.
-    async fn follow_login(&self, job: &mut Job, name: &str, timeouts: &Timeouts) -> Result<()> {
-        let failed = || format!("the {name} sign-in failed");
-        let mut url = None;
-        let mut callback = None;
-        let mut relay = None;
-        let mut code = None;
-        let page_by = tokio::time::Instant::now() + timeouts.page;
-        loop {
-            let complete = url.is_some() && (code.is_some() || (callback.is_some() && relay.is_some()));
-            if complete {
-                break;
-            }
-            // Its details come right after the page's address.
-            let wait = if url.is_some() { PAGE_DETAILS } else { page_by.saturating_duration_since(tokio::time::Instant::now()) };
-            let line = match tokio::time::timeout(wait, job.next_line()).await {
-                Ok(line) => line?,
-                Err(_) if url.is_some() => break,
-                Err(_) => bail!("the {name} sign-in did not start on the machine"),
-            };
-            let Some(line) = line else {
-                // Ended: done without a page (signed in already), or failed.
-                job.finish().await.with_context(failed)?;
-                if url.is_none() {
-                    return Ok(());
-                }
-                bail!("the {name} sign-in ended before it was approved");
-            };
-            match parse(&line) {
-                Some(Said::Url(u)) => url = url.or(Some(u)),
-                Some(Said::Code(c)) => code = Some(c),
-                Some(Said::Callback(p)) => callback = Some(p),
-                Some(Said::Relay(p)) => relay = Some(p),
-                Some(Said::Done) => {
-                    job.finish().await.with_context(failed)?;
-                    return Ok(());
-                }
-                None => {}
-            }
-        }
-        let url = url.ok_or_else(|| anyhow!("the {name} sign-in has no page"))?;
-        // The browser's redirect to localhost lands here, and goes on to the machine.
-        let _relay = match (callback, relay) {
-            (Some(port), Some(remote)) => Some(
-                CallbackRelay::start(self, port, remote)
-                    .await
-                    .with_context(|| format!("relaying the {name} sign-in's callback on port {port}"))?,
-            ),
-            (Some(port), None) => bail!("the {name} sign-in waits on port {port} on the machine, which this computer can't reach"),
-            _ => None,
-        };
-        self.set_login_code(code);
-        self.open_login_page(&url)?;
-        tokio::time::timeout(timeouts.approve, job.finish())
-            .await
-            .map_err(|_| anyhow!("the {name} sign-in was not finished in the browser"))?
-            .with_context(failed)
+pub(crate) async fn finish_login(cloud: &crate::cloud::Provider, id: &str, what: &str, job: &Job, failed: bool) {
+    // Not after a cold boot meanwhile: its pid may be any process's by then.
+    if failed
+        && let Err(e) =
+            cloud.exec(id, &bash(&format!("{} || exit 0; {}", job.on_its_boot(), stop_tree(job.pid())))).await
+    {
+        tracing::warn!("stopping the sign-in on {id}: {e:#}");
     }
+    if let Err(e) = job.remove().await {
+        tracing::debug!("removing the sign-in's files on {id}: {e:#}");
+    }
+    // What the vendor's CLI printed (its sign-in address among it), and the browser hook:
+    // `tools.sh` removes them as it ends, not when stopped.
+    let leftovers = format!(
+        "rm -f $HOME/.a3dock/jobs/{what}.raw $HOME/.a3dock/jobs/{what}.url $HOME/.a3dock/jobs/{what}.browser $HOME/.a3dock/jobs/{what}.in"
+    );
+    if crate::cloud::shell_quote(what) == what
+        && let Err(e) = cloud.exec(id, &leftovers).await
+    {
+        tracing::debug!("removing the sign-in's output on {id}: {e:#}");
+    }
+}
 
+/// Opens the job's page once it said what goes with it, and waits for the approval. A job
+/// that needs no sign-in (still signed in) ends without a page.
+pub(crate) async fn follow_login(
+    job: &mut Job,
+    name: &str,
+    timeouts: &Timeouts,
+    route: impl Fn(u16) -> Result<crate::cloud::Edge>,
+    http: reqwest::Client,
+    show: impl FnOnce(&str, Option<String>) -> Result<()>,
+) -> Result<()> {
+    let failed = || format!("the {name} sign-in failed");
+    let mut url = None;
+    let mut callback = None;
+    let mut relay = None;
+    let mut code = None;
+    let page_by = tokio::time::Instant::now() + timeouts.page;
+    loop {
+        let complete = url.is_some() && (code.is_some() || (callback.is_some() && relay.is_some()));
+        if complete {
+            break;
+        }
+        // Its details come right after the page's address.
+        let wait =
+            if url.is_some() { PAGE_DETAILS } else { page_by.saturating_duration_since(tokio::time::Instant::now()) };
+        let line = match tokio::time::timeout(wait, job.next_line()).await {
+            Ok(line) => line?,
+            Err(_) if url.is_some() => break,
+            Err(_) => bail!("the {name} sign-in did not start on the machine"),
+        };
+        let Some(line) = line else {
+            // Ended: done without a page (signed in already), or failed.
+            job.finish().await.with_context(failed)?;
+            if url.is_none() {
+                return Ok(());
+            }
+            bail!("the {name} sign-in ended before it was approved");
+        };
+        match parse(&line) {
+            Some(Said::Url(u)) => url = url.or(Some(u)),
+            Some(Said::Code(c)) => code = Some(c),
+            Some(Said::Callback(p)) => callback = Some(p),
+            Some(Said::Relay(p)) => relay = Some(p),
+            Some(Said::Done) => {
+                job.finish().await.with_context(failed)?;
+                return Ok(());
+            }
+            None => {}
+        }
+    }
+    let url = url.ok_or_else(|| anyhow!("the {name} sign-in has no page"))?;
+    // The browser's redirect to localhost lands here, and goes on to the machine.
+    let _relay = match (callback, relay) {
+        (Some(port), Some(remote)) => Some(
+            CallbackRelay::open(http, route(remote)?, port)
+                .await
+                .with_context(|| format!("relaying the {name} sign-in's callback on port {port}"))?,
+        ),
+        (Some(port), None) => {
+            bail!("the {name} sign-in waits on port {port} on the machine, which this computer can't reach")
+        }
+        _ => None,
+    };
+    show(&url, code)?;
+    tokio::time::timeout(timeouts.approve, job.finish())
+        .await
+        .map_err(|_| anyhow!("the {name} sign-in was not finished in the browser"))?
+        .with_context(failed)
+}
+
+impl MachineRuntime {
     /// Runs `f` until it ends or the running sign-in is cancelled.
     async fn cancellable<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
         let cancel = self.login.lock().unwrap().as_ref().map(|l| l.cancel.clone());
@@ -286,7 +316,10 @@ mod tests {
 
     #[test]
     fn reads_what_a_sign_in_job_says() {
-        assert_eq!(parse("A3DOCK_URL https://github.com/login/device"), Some(Said::Url("https://github.com/login/device".into())));
+        assert_eq!(
+            parse("A3DOCK_URL https://github.com/login/device"),
+            Some(Said::Url("https://github.com/login/device".into()))
+        );
         assert_eq!(parse("A3DOCK_CODE ABCD-1234\r"), Some(Said::Code("ABCD-1234".into())));
         assert_eq!(parse("A3DOCK_CALLBACK 1455"), Some(Said::Callback(1455)));
         assert_eq!(parse("A3DOCK_RELAY 3776"), Some(Said::Relay(3776)));

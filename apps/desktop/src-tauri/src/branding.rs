@@ -6,6 +6,6 @@ pub const LEGACY_ACCOUNT: &str = "agent37-api-key";
 pub const KEY_ENV: &str = "A3DOCK_AGENT37_KEY";
 pub const APP_TAG: &str = "a3dock";
 pub const OTHER_WORKSPACE: &str =
-    concat!("None of your ", env!("DESKTOP_NAME"), " machines are in this key's Agent37 workspace");
+    concat!("None of your ", env!("DESKTOP_NAME"), " machines are in this key's workspace");
 pub const PROFILE_FILE: &str = "profiles.json";
 pub const DEVELOPER_KEYS: &str = "developer";

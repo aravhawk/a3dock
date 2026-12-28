@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 
 impl MachineRuntime {
     /// Runs `f` while telling the watchdog the machine is in use, so it does not fall asleep meanwhile.
-    pub(super) async fn kept_awake<T>(&self, f: impl Future<Output = T>) -> T {
+    pub(crate) async fn kept_awake<T>(&self, f: impl Future<Output = T>) -> T {
         let mut beat = tokio::time::interval(HEARTBEAT_EVERY);
         tokio::pin!(f);
         loop {

@@ -46,7 +46,7 @@
   width: 100%;
   font-size: 12px;
 }
-.login-phase .btn-link {
+.login-phase [data-slot="inline-button"] {
   margin-left: auto;
 }
 .login-panel .link {

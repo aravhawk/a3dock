@@ -20,13 +20,10 @@ body {
   -webkit-user-select: none;
 }
 
-button,
-input {
-  font: inherit;
-  color: inherit;
-}
+button:disabled { cursor: default; }
+input { user-select: text; -webkit-user-select: text; }
 
-:focus-visible {
+:focus-visible:not([data-slot]) {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
@@ -45,6 +42,7 @@ ul {
 
 .icon,
 .spinner {
+  display: inline-block;
   flex: none;
 }
 
@@ -105,6 +103,7 @@ ul {
   white-space: nowrap;
 }
 .agent-name svg {
+  display: inline-block;
   width: 1em;
   height: 1em;
   margin-right: 0.25em;

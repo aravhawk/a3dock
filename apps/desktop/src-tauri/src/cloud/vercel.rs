@@ -11,7 +11,10 @@ pub struct Client {
 
 impl Client {
     pub fn new(profile: &Profile, key: &str, _: &KeyStore) -> Result<Self> {
-        Ok(Self { api: Api::new(ProviderId::Vercel, "https://api.vercel.com", key)?, project: profile.workspace.clone() })
+        Ok(Self {
+            api: Api::new(ProviderId::Vercel, "https://api.vercel.com", key)?,
+            project: profile.workspace.clone(),
+        })
     }
 
     async fn get(&self, id: &str, resume: bool) -> Result<Option<Value>> {
@@ -40,7 +43,10 @@ fn parse(v: &Value) -> Result<Instance> {
         "failed" | "aborted" => Status::Failed,
         other => Status::Other(other.into()),
     };
-    machine(field(v, "name")?, status, &v["tags"])
+    let mut vm = machine(field(v, "name")?, status, &v["tags"])?;
+    vm.resources.cpu = v["vcpus"].as_u64().unwrap_or_default() as u32;
+    vm.resources.memory = (v["memory"].as_u64().unwrap_or_default() / 1024) as u32;
+    Ok(vm)
 }
 
 fn command_result(wire: &[u8]) -> Result<ExecResult> {
@@ -64,6 +70,9 @@ fn command_result(wire: &[u8]) -> Result<ExecResult> {
 
 #[async_trait]
 impl CloudProvider for Client {
+    fn uses_tag_as_id(&self) -> bool {
+        true
+    }
     fn id(&self) -> ProviderId {
         ProviderId::Vercel
     }
@@ -114,6 +123,28 @@ impl CloudProvider for Client {
         Ok(())
     }
 
+    async fn resize(&self, id: &str, to: &Resize) -> Result<Resized> {
+        let (cpu, memory) = compute_shape(to)?;
+        // Only a persistent sandbox can survive a session restart. Update
+        // its next allocation before stopping the currently running one.
+        let current = self.get(id, false).await?.context("Vercel sandbox no longer exists.")?;
+        let vm = parse(&current["sandbox"])?;
+        ensure!(
+            vm.id == id && vm.status == Status::Running && current["sandbox"]["persistent"] == true,
+            "Resize requires a running persistent sandbox."
+        );
+        let session = segment(field(&current["session"], "id")?)?;
+        let patch = self
+            .api
+            .request(reqwest::Method::PATCH, &format!("/v2/sandboxes/{}", segment(id)?))
+            .query(&[("projectId", &self.project)])
+            .json(&json!({"resources":{"vcpus":cpu,"memory":memory*1024}}));
+        http::response(patch).await?;
+        http::response(self.api.post(&format!("/v2/sandboxes/sessions/{session}/stop"))).await?;
+        wait_stopped(self, id).await?;
+        Ok(Resized { ack: self.start(id).await?, still_updating: true })
+    }
+
     async fn snapshot(&self, id: &str, _: &str) -> Result<String> {
         let session = self.session(id).await?;
         let req = self
@@ -138,11 +169,10 @@ impl CloudProvider for Client {
 
     async fn exec(&self, id: &str, command: &str) -> Result<ExecResult> {
         let session = self.session(id).await?;
-        let req = self
-            .api
-            .post(&format!("/v2/sandboxes/sessions/{session}/cmd"))
-            .timeout(Duration::from_secs(620))
-            .json(&json!({"command":"bash","args":["-lc",command],"cwd":"/root","sudo":true,"wait":true,"logs":true}));
+        let req =
+            self.api.post(&format!("/v2/sandboxes/sessions/{session}/cmd")).timeout(Duration::from_secs(620)).json(
+                &json!({"command":"bash","args":["-lc",command],"cwd":"/root","sudo":true,"wait":true,"logs":true}),
+            );
         command_result(&http::bytes(req).await?)
     }
 

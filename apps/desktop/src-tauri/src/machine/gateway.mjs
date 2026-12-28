@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export function gateway(secret, template = false) {
+export function gateway(secret, template = false, directory = join(homedir(), ".a3dock")) {
   const key = Buffer.from(secret);
   if (key.length < 32) throw new Error("Missing gateway key");
 
@@ -15,7 +15,7 @@ export function gateway(secret, template = false) {
     const given = Buffer.from(req.headers["x-a3dock-key"] ?? "");
     if (given.length !== key.length || !timingSafeEqual(given, key)) return null;
     const port = Number(req.headers["x-a3dock-port"]);
-    if (template && port !== 3778) return null;
+    if (template && port !== 3778 && port !== 3776) return null;
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || [3775, 3777, 49983].includes(port)) return null;
     if (!req.url?.startsWith("/") || req.url.startsWith("//")) return null;
     const headers = { ...req.headers, host: "127.0.0.1:" + port };
@@ -29,7 +29,10 @@ export function gateway(secret, template = false) {
     if (req.headers["x-a3dock-authorization"]) headers.authorization = req.headers["x-a3dock-authorization"];
     if (req.headers["x-a3dock-cookie"]) headers.cookie = req.headers["x-a3dock-cookie"];
     if (port === 3778) {
-      return { method: req.method, socketPath: join(homedir(), ".a3dock/terminal.sock"), path: req.url, headers };
+      const session = req.headers["x-a3dock-terminal"];
+      if (typeof session !== "string" || !/^[a-z0-9]{16}$/.test(session)) return null;
+      const socketPath = join(directory, "terminal-" + session + ".sock");
+      return { method: req.method, socketPath, path: req.url, headers };
     }
     return { method: req.method, host: "127.0.0.1", port, path: req.url, headers };
   }

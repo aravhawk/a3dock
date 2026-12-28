@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# A3Dock tools, installed as /root/.a3dock/tools.sh on base env VMs and machines. The laptop app runs
-# these over Agent37's exec, which runs `sh` with no TTY, no stdin and a 900 s limit: anything
-# long or interactive runs as a job (see `job`). docs/vm-protocol.md is the contract.
+# Installed as /root/.a3dock/tools.sh on setup and project machines. Cloud exec
+# can lack a TTY or stdin. Long and interactive commands run as jobs.
 #
 #   tools.sh install gh|claude|codex|ssh-keygen...   idempotent; prints {"<tool>":"<version>",...}
 #   tools.sh status                                   one JSON line: what is installed and signed in
@@ -20,7 +19,7 @@ export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 DIR=/root/.a3dock
 if [ "${1:-}" != install ] && [ -r "$DIR/developer.env" ]; then . "$DIR/developer.env"; fi
 JOBS="$DIR/jobs"
-# Where a login's localhost callback is reachable from Agent37's edge while it runs.
+# Private relay for a login's localhost callback while it runs.
 RELAY_PORT=3776
 
 die() { echo "$*" >&2; exit 1; }
@@ -60,8 +59,7 @@ install_codex() {
     { tail -n 20 "$DIR/install-codex.log" >&2; die "Codex install failed"; }
 }
 
-# openssh-client, from Ubuntu: the image has none (sshd is Agent37's own). The package lists are
-# dropped after, so a snapshot of the base env doesn't carry 50 MB of them.
+# Keep apt lists out of saved images.
 install_ssh_keygen() {
   command -v ssh-keygen >/dev/null && return
   if command -v dnf >/dev/null; then

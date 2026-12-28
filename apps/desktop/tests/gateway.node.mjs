@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { gateway } from "../src-tauri/src/machine/gateway.mjs";
 
 const key = "fixture-secret-".repeat(4);
@@ -86,4 +89,45 @@ test("gateway passes an HTTP upgrade and duplex bytes", { timeout: 5000 }, async
   socket.write(Buffer.from([0, 1, 255]));
   const [data] = await once(socket, "data");
   assert.deepEqual([...data], [0, 1, 255]);
+});
+
+test("template gateway limits access to the login relay and the selected terminal socket", async t => {
+  // Darwin limits the full Unix socket path to 104 bytes. Use a relative
+  // socket path under this test's private temporary directory.
+  const dir = mkdtempSync(join(tmpdir(), "a3dock-gateway-"));
+  const previous = process.cwd();
+  process.chdir(dir);
+  const terminals = [];
+  t.after(() => {
+    for (const server of terminals) {
+      server.closeAllConnections();
+      server.close();
+    }
+    process.chdir(previous);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const port = await listen(t, gateway(key, true, "."));
+  const visit = (target, session = "") => fetch("http://127.0.0.1:" + port, {
+    headers: { "x-a3dock-key": key, "x-a3dock-port": String(target), "x-a3dock-terminal": session },
+  });
+  for (const session of ["", "wrong", "123456789012345/", "../1234567890123"]) {
+    assert.equal((await visit(3778, session)).status, 403);
+  }
+  for (const target of [3773, 3774, 3775, 3777, 4173, 8080]) {
+    assert.equal((await visit(target, "abc123def456ghi7")).status, 403);
+  }
+  const sessions = ["abc123def456ghi7", "0123456789abcdef"];
+  for (const session of sessions) {
+    const server = createServer((req, res) => {
+      assert.equal(req.headers["x-a3dock-key"], undefined);
+      assert.equal(req.headers["x-a3dock-terminal"], undefined);
+      res.end(session);
+    });
+    terminals.push(server);
+    server.listen("terminal-" + session + ".sock");
+    await once(server, "listening");
+  }
+  const responses = await Promise.all(sessions.map(async id => (await visit(3778, id)).text()));
+  assert.deepEqual(responses, sessions);
+  assert.equal((await visit(3778, "unopened00000000")).status, 502);
 });

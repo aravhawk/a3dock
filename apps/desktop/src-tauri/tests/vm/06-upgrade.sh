@@ -18,7 +18,7 @@ log "same version: $(since "$t")s, $out; before $before after $after"
 
 # New scripts: a comment more in boot.sh and watchdog.mjs.
 tmp="$(mktemp -d)"
-cp "$SCRIPTS"/{provision.sh,boot.sh,watchdog.mjs,tools.sh} "$tmp/"
+cp "$SCRIPTS"/{provision.sh,boot.sh,watchdog.mjs,tools.sh,gateway.mjs} "$tmp/"
 echo "# upgraded $(date +%s)" >>"$tmp/boot.sh"
 echo "// upgraded $(date +%s)" >>"$tmp/watchdog.mjs"
 before="$after"

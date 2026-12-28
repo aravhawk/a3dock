@@ -1,6 +1,7 @@
 /* A3Dock looks like a part of T3 Code: its color tokens, radii, type and controls. */
 
 @import "@fontsource-variable/inter";
+@import "tailwindcss" source(none);
 @import "./styles/theme.css";
 @import "./styles/base.css";
 @import "./styles/controls.css";
@@ -10,3 +11,5 @@
 @import "./styles/picker.css";
 @import "./styles/baseenv.css";
 @import "./styles/cloud.css";
+
+@source "./components/ui";

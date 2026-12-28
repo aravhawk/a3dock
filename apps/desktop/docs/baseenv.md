@@ -1,4 +1,6 @@
-# The base env manager (`src-tauri/src/baseenv/`)
+# Earlier base environment manager (`src-tauri/src/baseenv/`)
+
+This document records the earlier setup format used when resuming existing installations. New setups on every provider use [Templates and sign-in](providers.md#templates-and-sign-in), implemented in `templates.rs`. The live results below describe the original implementation.
 
 The base env is a setup VM with no T3 on it. The user signs in to GitHub, Claude Code and Codex on
 it (and changes whatever else they like over "Open terminal"), then saves it as the one template

@@ -2,10 +2,10 @@
 //! stops a specific model and its tasks. The MCP listener belongs to the whole fleet.
 use super::*;
 use crate::{
-    cloud::{Profile, Provider, ProviderId, ProviderRegistry, oauth},
+    cloud::{Profile, Provider, ProviderRegistry, oauth},
     t3desktop::T3Desktop,
 };
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use std::path::Path;
 
 fn root(handle: &AppHandle) -> anyhow::Result<std::path::PathBuf> {
@@ -32,7 +32,7 @@ fn start(handle: &AppHandle, profile: &Profile, cloud: Provider, identity: Strin
         }));
         tasks.push(tauri::async_runtime::spawn(refresh_base_env(handle.clone(), env)));
     }
-    if let Some(ssh) = app.ssh().cloned() {
+    if app.base_env().and_then(BaseEnv::instance_id).is_some() && let Some(ssh) = app.ssh().cloned() {
         tasks.push(tauri::async_runtime::spawn(async move {
             if let Err(e) = ssh.ensure_key().await {
                 tracing::warn!("registering the Agent37 SSH key: {e:#}");
@@ -82,15 +82,6 @@ fn select_current(handle: &AppHandle) {
     emit_state(handle);
 }
 
-fn identity(profile: &Profile, credential: &str) -> String {
-    let value = match profile.provider {
-        ProviderId::Ssh => profile.workspace.clone(),
-        ProviderId::Instabox => oauth::identity(credential),
-        _ => credential.to_owned(),
-    };
-    app::key_id(&value)
-}
-
 async fn restore(handle: &AppHandle, root: &Path) -> anyhow::Result<()> {
     let ui = handle.state::<Ui>();
     ui.fleet.load(root)?;
@@ -102,25 +93,12 @@ async fn restore(handle: &AppHandle, root: &Path) -> anyhow::Result<()> {
         }
         let result = async {
             let keys = KeyStore::for_profile(root, &profile)?;
-            let credential = if profile.provider == ProviderId::Ssh {
-                String::new()
-            } else {
-                let Some(key) = keys.key()? else {
-                    accounts.disconnect(&profile.id());
-                    return Ok::<(), anyhow::Error>(());
-                };
-                key
+            let Some((cloud, identity)) = ProviderRegistry::restore(&profile, &keys).await? else {
+                accounts.disconnect(&profile.id());
+                return Ok::<(), anyhow::Error>(());
             };
-            let cloud = ProviderRegistry::connect(&profile, &credential, &keys)?;
-            // A network outage must not cost the user their offline captures. Agent37's
-            // explicit credential rejection still returns to its setup screen.
-            if let Some(a37) = cloud.agent37()
-                && let crate::agent37::KeyCheck::Rejected(why) = a37.check_key().await
-            {
-                bail!("{why}");
-            }
             if let Some(t3) = &t3 {
-                start(handle, &profile, cloud, identity(&profile, &credential), t3.clone())?;
+                start(handle, &profile, cloud, identity, t3.clone())?;
             }
             Ok(())
         }
@@ -172,28 +150,14 @@ async fn connect(
         key.to_owned()
     };
     let provider = ProviderRegistry::connect(&profile, &credential, &keys)?;
-    if let Some(a37) = provider.agent37() {
-        app::check_new_key(a37, &tracked, confirm).await?;
-    } else {
-        provider.validate().await?;
-        if !tracked.is_empty() {
-            let mut matched = false;
-            for machine in tracked.iter().take(10) {
-                if provider.instance(machine).await?.is_some() {
-                    matched = true;
-                    break;
-                }
-            }
-            ensure!(matched, "This credential cannot see the existing machines. Add it under a new account name.");
-        }
-    }
+    app::check_provider(&provider, &tracked, confirm).await?;
     may_change()?;
-    let previous = keys.load()?;
-    if profile.provider != ProviderId::Ssh {
+    let previous = if profile.provider.capabilities().api_key_auth { keys.load()? } else { None };
+    if profile.provider.capabilities().api_key_auth {
         keys.save(&credential)?;
     }
     if let Err(e) = ui.fleet.commit(&root, profiles) {
-        if profile.provider != ProviderId::Ssh {
+        if profile.provider.capabilities().api_key_auth {
             match previous {
                 Some(ref key) => keys.save(key)?,
                 None => keys.delete()?,
@@ -202,7 +166,8 @@ async fn connect(
         return Err(e);
     }
     stop(&ui, &id);
-    if let Some(a37) = provider.agent37()
+    if directory.join(app::BASE_ENV_FILE).try_exists()?
+        && let Some(a37) = provider.agent37()
         && let Some(template) = app::set_aside_other_workspaces_base_env(&directory, a37).await?
     {
         notify(
@@ -212,7 +177,7 @@ async fn connect(
         );
     }
     if let Some(t3) = T3Desktop::locate() {
-        start(handle, &profile, provider, identity(&profile, &credential), t3)?;
+        start(handle, &profile, provider, profile.credential_id(&credential), t3)?;
     }
     select_current(handle);
     Ok(())
@@ -224,14 +189,14 @@ pub(super) async fn set_api_key(
     ui: State<'_, Ui>,
     key: String,
     confirm: Option<bool>,
-    profile: Option<Profile>,
+    profile: Profile,
     oauth_client: Option<String>,
 ) -> Res {
+    let _credential = ui.credential_lock.lock().await;
     let _guard = ui.init_lock.lock().await;
     ui.setup.lock().unwrap().busy = true;
     emit_state(&handle);
-    let result =
-        connect(&handle, profile.unwrap_or_else(Profile::legacy), key, oauth_client, confirm.unwrap_or(false)).await;
+    let result = connect(&handle, profile, key, oauth_client, confirm.unwrap_or(false)).await;
     ui.setup.lock().unwrap().busy = false;
     emit_state(&handle);
     result.map_err(err)
@@ -249,17 +214,16 @@ pub(super) async fn select_account(handle: AppHandle, ui: State<'_, Ui>, id: Str
 }
 
 #[tauri::command]
-pub(super) async fn clear_api_key(handle: AppHandle, ui: State<'_, Ui>) -> Res {
+pub(super) async fn clear_api_key(handle: AppHandle, ui: State<'_, Ui>, connection: String) -> Res {
+    let _credential = ui.credential_lock.lock().await;
     let _guard = ui.init_lock.lock().await;
     let root = root(&handle).map_err(err)?;
     let mut profiles = ui.fleet.profiles();
     let profile = profiles.selected().cloned().context("No account selected.").map_err(err)?;
-    if let Ok(app) = ui.app() {
-        app.check_key_change().map_err(err)?;
-    }
+    ui.connected(&connection)?.check_key_change().map_err(err)?;
     let keys = KeyStore::for_profile(&root, &profile).map_err(err)?;
     crate::developer::clear(&profile.dir(&root).map_err(err)?).map_err(err)?;
-    if profile.provider != ProviderId::Ssh {
+    if profile.provider.capabilities().api_key_auth {
         keys.delete().map_err(err)?;
     }
     stop(&ui, &profile.id());

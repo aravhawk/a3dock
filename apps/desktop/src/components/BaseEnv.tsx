@@ -1,3 +1,4 @@
+import { Button, InlineButton } from "./ui/button";
 import { useState } from "react";
 import type { BaseEnvStep, BaseEnvStepId, BaseEnvView as BaseEnv } from "../types";
 import { hourly } from "../machine";
@@ -27,14 +28,14 @@ export function SetupBaseEnvCard({ onSetUp, onDismiss }: { onSetUp: () => void; 
     <section className="card promo" aria-label="Set up your base env">
       <div className="promo-head">
         <h2>Set up your base env</h2>
-        <button className="btn btn-icon btn-xs btn-ghost" onClick={onDismiss} aria-label="Dismiss">
+        <Button variant="ghost-muted" size="icon-xs" onClick={onDismiss} aria-label="Dismiss">
           <Icon name="close" size={14} />
-        </button>
+        </Button>
       </div>
       <p className="hint">Sign in to GitHub, Claude and Codex once; every new machine starts signed in.</p>
-      <button className="btn btn-sm btn-primary self-start" onClick={onSetUp}>
+      <Button size="compact" className="self-start" onClick={onSetUp}>
         Set up
-      </button>
+      </Button>
     </section>
   );
 }
@@ -142,10 +143,10 @@ export function BaseEnvView({ baseEnv, pending, onStep, onCancelLogin, onTermina
 
         {state === "failed" || state === "creating" ? null : (
           <div className="terminal-row">
-            <button className="btn btn-sm btn-outline" disabled={!baseEnv.id || saving || discarding} onClick={onTerminal}>
+            <Button variant="outline" size="compact" disabled={!baseEnv.id || saving || discarding} onClick={onTerminal}>
               <Icon name="terminal" size={14} />
               Open terminal
-            </button>
+            </Button>
             <span className="hint">For anything else: tools, dotfiles.</span>
           </div>
         )}
@@ -179,8 +180,8 @@ export function BaseEnvView({ baseEnv, pending, onStep, onCancelLogin, onTermina
           </Confirm>
         ) : (
           <div className="foot-row">
-            <button
-              className="btn btn-lg btn-danger-outline"
+            <Button
+              variant="destructive-outline"
               disabled={saving || discarding}
               onClick={() => setConfirm("discard")}
             >
@@ -191,10 +192,10 @@ export function BaseEnvView({ baseEnv, pending, onStep, onCancelLogin, onTermina
               ) : (
                 "Discard"
               )}
-            </button>
+            </Button>
             {state === "failed" ? null : (
-              <button
-                className="btn btn-lg btn-primary grow"
+              <Button
+                className="grow"
                 disabled={!ready || saving || discarding || running !== null}
                 aria-busy={saving}
                 onClick={() => (open.length ? setConfirm("save") : onSave())}
@@ -206,7 +207,7 @@ export function BaseEnvView({ baseEnv, pending, onStep, onCancelLogin, onTermina
                 ) : (
                   "Save as template"
                 )}
-              </button>
+              </Button>
             )}
           </div>
         )}
@@ -221,7 +222,7 @@ const PHASES = {
   finishing: "Finishing…",
 } as const;
 
-function Step({
+export function Step({
   step: s,
   login,
   running,
@@ -253,7 +254,7 @@ function Step({
         </span>
       </span>
       {status === "done" || login ? null : (
-        <button className="btn btn-sm btn-outline" disabled={disabled || status === "checking" || needsGithub} onClick={onRun}>
+        <Button variant="outline" size="compact" disabled={disabled || status === "checking" || needsGithub} onClick={onRun}>
           {running ? (
             <>
               <Spinner /> Working…
@@ -261,7 +262,7 @@ function Step({
           ) : (
             action
           )}
-        </button>
+        </Button>
       )}
       {login ? (
         <div className="login-panel" role="status">
@@ -269,9 +270,9 @@ function Step({
             <Spinner />
             <span>{login.code && login.phase === "browser" ? "Enter this code in your browser" : PHASES[login.phase]}</span>
             {login.phase === "finishing" ? null : (
-              <button className="btn btn-link" onClick={onCancel}>
+              <InlineButton onClick={onCancel}>
                 Cancel
-              </button>
+              </InlineButton>
             )}
           </div>
           {login.code ? <DeviceCode code={login.code} /> : null}

@@ -54,7 +54,8 @@ export function apply(home, config, invoke = run) {
   }
   if (signCommits) {
     const key = join(ssh, "a3dock_signing");
-    invoke("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "A3Dock signing", "-f", key]);
+    // Re-sync must not replace the machine's existing signing identity.
+    if (!existsSync(key)) invoke("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "A3Dock signing", "-f", key]);
     chmodSync(key, 0o600);
     git("gpg.format", "ssh");
     git("user.signingkey", key);

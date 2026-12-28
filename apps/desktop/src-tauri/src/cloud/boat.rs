@@ -40,8 +40,11 @@ fn parse(v: &Value) -> Result<Instance> {
         other => Status::Other(other.into()),
     };
     let mut i = machine(field(v, "id")?, status, &v["labels"])?;
+    i.resources.cpu = v["vcpu"].as_u64().unwrap_or_default() as u32;
+    i.resources.memory = v["memoryGB"].as_u64().unwrap_or_default() as u32;
     i.name = v["name"].as_str().map(str::to_owned);
-    i.slept_at = v["stoppedAt"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp());
+    i.slept_at =
+        v["stoppedAt"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp());
     Ok(i)
 }
 
@@ -103,9 +106,30 @@ impl CloudProvider for Client {
         Ok(())
     }
 
+    async fn wallet(&self) -> Result<Option<Wallet>> {
+        let limits = http::json(self.api.get("/limits")).await?;
+        Ok(limits["wallet"]["balanceDollars"].as_f64().map(|balance| Wallet { balance, auto_top_up: None }))
+    }
+
+    async fn resize(&self, id: &str, to: &Resize) -> Result<Resized> {
+        let (cpu, _) = compute_shape(to)?;
+        let path = format!("/sandboxes/{}/resume", segment(id)?);
+        self.sleep(id).await?;
+        wait_stopped(self, id).await?;
+        let body = json!({"type": if cpu == 2 { "small" } else { "default" }, "noEnv":true});
+        if let Err(error) = self.launch(&path, body, None).await {
+            if error.is::<http::Refusal>() {
+                self.start(id).await.context("Boat declined the resize and could not restart the previous size.")?;
+            }
+            return Err(error);
+        }
+        Ok(Resized { ack: ack(id, Status::Starting), still_updating: true })
+    }
+
     async fn snapshot(&self, id: &str, name: &str) -> Result<String> {
         let mut saved =
-            http::json(self.api.post("/saved-snapshots").json(&json!({"sandboxId":id,"name":name,"exact":true}))).await?;
+            http::json(self.api.post("/saved-snapshots").json(&json!({"sandboxId":id,"name":name,"exact":true})))
+                .await?;
         ensure!(
             saved["snapshot"]["name"] == name && saved["snapshot"]["sourceSandboxId"] == id,
             "Unexpected Boat snapshot."

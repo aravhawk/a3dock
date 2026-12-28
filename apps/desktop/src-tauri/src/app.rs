@@ -1,9 +1,9 @@
 //! The app's model: machines, settings, setup checks, costs and the reaper. UI-agnostic; the tray
 //! and the dev CLI both drive it.
 
-use crate::agent37::{self, pricing, Client, KeyCheck};
+use crate::agent37::Client;
+use crate::cloud::{Instance, Status, shape::usd};
 use crate::baseenv::{self, BaseEnv, EnvState, Forwarder, JsonFile, Persist, TemplateRecord};
-use crate::keychain::KeyStore;
 use crate::cloud::{LaunchOptions, Profile, Provider, ProviderId};
 use crate::machine::resize::DiskView;
 use crate::machine::{provision, signin, Event, MachineRuntime, Power, Shared, WatchdogPhase};
@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 const FIRST_PORT: u16 = 47731;
 /// Machines ever created here: deleted ones keep their port.
 const PORTS: u16 = 1000;
-/// How often a delete Agent37 hasn't confirmed is tried again.
+/// Delay between attempts to confirm a deletion.
 const REAP_RETRY: Duration = Duration::from_secs(60);
 /// Pending this long since this launch first tried it: the user is told, and it is tried on.
 const REAP_WARN: Duration = Duration::from_secs(15 * 60);
@@ -52,33 +52,9 @@ pub enum Setup {
     #[default]
     Starting,
     Ready,
-    /// No working Agent37 API key yet.
+    /// No working provider connection yet.
     ApiKey,
     InstallT3,
-}
-
-/// The stored key, unless Agent37 refuses it (an unreachable Agent37 doesn't count: the key was
-/// good when saved), then T3 Code's desktop app.
-pub async fn check_setup(keys: &KeyStore) -> (Setup, Option<Client>, Option<T3Desktop>) {
-    let key = match keys.key() {
-        Ok(Some(key)) => key,
-        Ok(None) => return (Setup::ApiKey, None, None),
-        Err(e) => {
-            tracing::warn!("{e:#}");
-            return (Setup::ApiKey, None, None);
-        }
-    };
-    let Ok(a37) = Client::new(&key) else { return (Setup::ApiKey, None, None) };
-    match a37.check_key().await {
-        KeyCheck::Rejected(why) => {
-            tracing::warn!("the saved Agent37 key was refused: {why}");
-            return (Setup::ApiKey, None, None);
-        }
-        KeyCheck::Unreachable(why) => tracing::warn!("checking the Agent37 key: {why}"),
-        KeyCheck::Valid(_) => {}
-    }
-    let Some(t3) = T3Desktop::locate() else { return (Setup::InstallT3, Some(a37), None) };
-    (Setup::Ready, Some(a37), Some(t3))
 }
 
 /// How `set_api_key` refuses a key none of the tracked machines is in: the UI offers to use
@@ -87,7 +63,7 @@ pub use crate::branding::OTHER_WORKSPACE;
 /// At most this many tracked instances are looked up with a new key.
 const KEY_CHECKS: usize = 10;
 
-/// Identifies an Agent37 key in the state file without holding it: the truncated SHA-256.
+/// A credential fingerprint. Keep the original domain string for existing enrollments.
 pub fn key_id(key: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("a3dock agent37 key\0{}", key.trim()));
@@ -100,38 +76,13 @@ pub fn tracked_instances(state: &State) -> Vec<String> {
     machines.chain(state.doomed.iter().filter_map(|d| d.instance.clone())).collect()
 }
 
-/// Checks a pasted key with Agent37, then keeps it: the client for it. With machines tracked
-/// (`tracked`: instance ids), the key must reach one of them, unless `confirm`: a key for
-/// another workspace would show every machine deleted and leave its VMs billing unseen.
-/// `may_change` runs last before the key is kept: whatever refuses a key change now.
-pub async fn set_api_key(
-    keys: &KeyStore,
-    key: &str,
-    tracked: &[String],
-    confirm: bool,
-    may_change: impl FnOnce() -> Result<()>,
-) -> Result<Client> {
-    let key = key.trim();
-    if key.is_empty() {
-        bail!("paste your Agent37 API key");
-    }
-    let a37 = Client::new(key)?;
-    check_new_key(&a37, tracked, confirm).await?;
-    may_change()?;
-    keys.save(key)?;
-    Ok(a37)
-}
-
-/// `set_api_key`'s checks of a key: Agent37 takes it, and it reaches a tracked instance.
-pub async fn check_new_key(a37: &Client, tracked: &[String], confirm: bool) -> Result<()> {
-    match a37.check_key().await {
-        KeyCheck::Valid(_) => {}
-        KeyCheck::Rejected(why) | KeyCheck::Unreachable(why) => bail!("{why}"),
-    }
+/// Validate first and then verify the credential reaches this account's machines.
+pub async fn check_provider(provider: &Provider, tracked: &[String], confirm: bool) -> Result<()> {
+    provider.validate().await?;
     if !confirm && !tracked.is_empty() {
         let mut reached = false;
         for id in tracked.iter().take(KEY_CHECKS) {
-            if a37.instance(id).await.context("checking the key's workspace")?.is_some() {
+            if provider.instance(id).await.context("checking the key's workspace")?.is_some() {
                 reached = true;
                 break;
             }
@@ -167,9 +118,12 @@ pub struct MachineView {
     pub budget_warning: Option<String>,
     pub month_cost: Option<f64>,
     pub data_disk_gib: Option<u32>,
+    pub detach_only: bool,
+    pub workload: bool,
     pub id: String,
     pub name: String,
     pub size: String,
+    pub size_selected: bool,
     pub state: MachineState,
     pub detail: String,
     /// Why the last wake failed, in plain words, until one succeeds or T3 answers anyway; not while it wakes again.
@@ -264,7 +218,7 @@ struct Creating {
     port: u16,
     /// Its create's tag (`metadata.machine`, the idempotency key).
     tag: String,
-    /// Its instance, once Agent37 answered.
+    /// Instance ID from the allocation receipt, when available.
     instance: Option<String>,
 }
 
@@ -276,10 +230,8 @@ impl Creating {
     }
 }
 
-/// An instance with this app's tag that it doesn't track: not a machine, not being made or
-/// deleted, not the base env. A create whose answer was lost and whose key Agent37 didn't honour,
-/// a create that finished after the reaper gave up looking, or another computer's A3Dock on the
-/// same workspace. It bills its disk until someone deletes it; A3Dock never does on its own.
+/// An untracked launch may belong to another installation on the same account.
+/// Show the user possible ongoing charges and leave the resource untouched.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Untracked {
@@ -295,8 +247,7 @@ struct Reaping {
     since: Instant,
     /// The user was told it stays pending.
     told: bool,
-    /// Its delete ran (for a tag: it was looked for once): only then does Agent37 not having it
-    /// confirm it gone.
+    /// Require a delete attempt or a tag lookup before accepting an absent row.
     deleted: bool,
 }
 
@@ -320,12 +271,13 @@ pub struct App {
     spend: Arc<Mutex<HashMap<String, Spend>>>,
     observed: Mutex<HashMap<String, Instant>>,
     retired_ports: Mutex<Vec<u16>>,
-    /// What the reaper deletes until Agent37 confirms it gone. Saved, so a quit picks up next launch.
+    /// Pending deletions persist across desktop restarts.
     doomed: Mutex<Vec<Doomed>>,
     /// The setup VM and the user's template, kept in `baseenv.json`: the one record of the
     /// template machines are made from.
     base_env: Option<BaseEnv>,
     pub(crate) credential_id: String,
+    pub(crate) connection: String,
     ports: Arc<Mutex<HashSet<u16>>>,
     /// Wakes the reaper for something just given up.
     reaper: Notify,
@@ -404,7 +356,10 @@ impl App {
         let current_key = credential_id.clone();
         let vouched = state.key_id.as_ref().is_none_or(|k| *k == current_key) || (state.machines.is_empty() && doomed.is_empty());
         let key_id = if vouched { Some(current_key) } else { state.key_id.clone() };
-        let (ssh, base_env) = if let Some(a37) = cloud.agent37() {
+        // Only old state can use the pre-catalog SSH setup flow. New accounts
+        // use the common guest gateway and never register a host login key.
+        let legacy_setup = base_env.is_some() || data_dir.join(BASE_ENV_FILE).try_exists()?;
+        let (ssh, base_env) = if let Some(a37) = cloud.agent37().filter(|_| legacy_setup) {
             let ssh = Ssh::new(a37.clone(), &data_dir)?.with_account(&profile.account);
             let BaseEnvSetup { forwarder, mut options } =
                 base_env.unwrap_or_else(|| BaseEnvSetup { forwarder: Arc::new(ssh.clone()), options: baseenv::Options::default() });
@@ -442,6 +397,7 @@ impl App {
         let app = Arc::new(Self {
             profile,
             templates: crate::templates::Templates::load(&data_dir)?,
+            connection: crate::proxy::auth::random_token(),
             shared,
             store,
             saving: Mutex::new(()),
@@ -474,8 +430,7 @@ impl App {
         Ok(app)
     }
 
-    /// The key reaches this app's instances (it listed or made one): from now on Agent37 not
-    /// having one means it is gone.
+    /// Trust absence only after this credential has reached a known machine.
     fn vouch_for_key(&self) {
         if self.shared.key_vouched.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -485,9 +440,8 @@ impl App {
         self.shared.persist();
     }
 
-    /// Stops every loop and proxy of this app: the key it runs with was forgotten. Machines keep
-    /// existing on Agent37; a new App takes them up again. So does the base env, whose sign-in
-    /// ends here (`check_key_change` refuses while one runs).
+    /// Shut down local loops and proxies when disconnecting. Remote machines and
+    /// templates stay in the account and can be reopened when it reconnects.
     pub fn shutdown(&self) {
         self.templates.disconnect();
         if let Some(env) = &self.base_env {
@@ -547,7 +501,7 @@ impl App {
                 Some(instance) => {
                     m.observe(Some(instance));
                 }
-                // Gone, if Agent37 says so of it: a list leaving it out is not enough.
+                // A missing list entry still needs an independent lookup.
                 None => match provider.instance(&m.id()).await {
                     Ok(instance) => {
                         m.observe(instance.as_ref());
@@ -564,11 +518,11 @@ impl App {
         self.untracked.lock().unwrap().clone()
     }
 
-    /// Finds what carries this app's tag on Agent37 but is none of its own: not a machine, not
+    /// Finds what carries this app's tag but is none of its own: not a machine, not
     /// being made (by its instance or its create's tag), not on the reaper's list, not the base
     /// env. Logged and kept for `untracked`; the user is told once of each. Never deleted here:
     /// it may be another computer's.
-    fn note_untracked(&self, listed: &[agent37::Instance]) {
+    fn note_untracked(&self, listed: &[Instance]) {
         // Read in the order an instance moves between them (see `save`), each after the list:
         // one that moved meanwhile is in a later one.
         let (creating_ids, creating_tags): (HashSet<String>, HashSet<String>) = {
@@ -594,7 +548,7 @@ impl App {
                     && !doomed_tags.contains(tag)
                     && base_env.as_ref() != Some(&i.id)
                     && i.meta("role") != Some("baseenv")
-                    && !matches!(i.status, agent37::Status::Deleting | agent37::Status::Deleted)
+                    && !matches!(i.status, Status::Deleting | Status::Deleted)
             })
             .map(|i| Untracked {
                 id: i.id.clone(),
@@ -649,9 +603,8 @@ impl App {
         }
     }
 
-    /// Deletes what was given up until Agent37 confirms each gone: an instance left behind bills
-    /// its disk without limit, and Agent37 can be unreachable for a while. Done only once Agent37
-    /// has no such instance after a delete ran, never on a delete's answer alone.
+    /// Retry cleanup across outages. Require a fresh observation after deleting
+    /// so an accepted request cannot silently leave a billable resource.
     async fn reap(self: Arc<Self>) {
         let mut reaping: HashMap<String, Reaping> = HashMap::new();
         loop {
@@ -679,7 +632,7 @@ impl App {
             // workspace's answer: deleted again on every pass, never taken for gone.
             let gone = async {
                 match provider.instance(id).await {
-                    Ok(_) if provider.id() == ProviderId::Ssh => true,
+                    Ok(_) if provider.detach_only(id) => true,
                     Ok(None) => self.shared.key_vouched(),
                     Ok(Some(vm)) if vm.status == crate::cloud::Status::Deleted => true,
                     Ok(Some(_)) => {
@@ -737,9 +690,7 @@ impl App {
         self.shared.persist();
     }
 
-    /// Deletes `id` unless Agent37 confirms it `gone`, which counts only after a delete ran.
-    /// Unconfirmed (as when Agent37's answer failed), it is deleted again. Tells the user once of
-    /// one pending past `REAP_WARN`. Returns whether it is confirmed gone.
+    /// Retry until deletion is confirmed and warn once after REAP_WARN.
     async fn reap_one(
         &self,
         reaping: &mut HashMap<String, Reaping>,
@@ -881,9 +832,6 @@ impl App {
     fn reserve(&self, name: &str, tag: &str) -> Result<u16> {
         let mut creating = self.creating.lock().unwrap();
         let records: Vec<_> = self.machines().iter().map(|m| m.record()).collect();
-        if self.provider().id() == ProviderId::Ssh && (!records.is_empty() || !creating.is_empty()) {
-            bail!("A custom SSH account manages one existing host. Add another SSH profile for a second host.");
-        }
         let names = records.iter().map(|m| &m.name).chain(creating.iter().map(|c| &c.name));
         if names.into_iter().any(|n| n.eq_ignore_ascii_case(name)) {
             bail!("a machine called {name} already exists");
@@ -930,7 +878,11 @@ impl App {
         template: bool,
         projects: Vec<String>,
     ) -> Result<Arc<MachineRuntime>> {
-        self.launch(name, size, template, projects, LaunchOptions::default()).await
+        // MCP and earlier clients ask for the default by flag. The current
+        // picker passes an explicit image and uses the flag for legacy setups.
+        let mut options = LaunchOptions::default();
+        if template { options.template = self.templates.view().active; }
+        self.launch(name, size, template, projects, options).await
     }
 
     pub async fn launch(
@@ -941,12 +893,6 @@ impl App {
         projects: Vec<String>,
         mut options: LaunchOptions,
     ) -> Result<Arc<MachineRuntime>> {
-        if template && self.provider().capabilities().template_builder && options.template.is_empty() {
-            options.template = self.templates.view().active;
-            if options.template.is_empty() {
-                bail!("Save a template first, or use the default image.");
-            }
-        }
         options.validate(self.provider().id())?;
         if let Some(reason) = self.shared.budget_warning(None) {
             bail!("{reason}. Adjust the cap or wait for the next UTC month.");
@@ -955,12 +901,13 @@ impl App {
             bail!("machine names are 1-32 lowercase letters, digits or dashes, starting with a letter or digit");
         }
         provision::size(size)?;
-        let template = match template && self.provider().capabilities().base_env {
-            true => Some(self.template().ok_or_else(|| anyhow!("there is no base env template yet; set one up, or start from plain Ubuntu"))?),
+        let template = match template && options.template.is_empty() {
+            true => Some(self.template().ok_or_else(|| anyhow!("There is no base env template yet. Save a template or launch the default image."))?),
             false => None,
         };
         let reference = template.as_ref().map_or(options.template.as_str(), |t| t.snapshot_id.as_str());
         let developer = self.developer_settings(reference)?;
+        let recipe = self.templates.view().resolve(&mut options)?;
         let tag = format!("{}-{}", APP_TAG, random_tag());
         let port = self.reserve(name, &tag)?;
         self.shared.changed();
@@ -979,7 +926,7 @@ impl App {
                 app_tag: &self.shared.app_tag,
                 machine_tag: &tag,
             };
-            let record = provision::create(
+            let mut record = provision::create(
                 &self.shared.cloud,
                 &new,
                 &options,
@@ -987,6 +934,11 @@ impl App {
                 |step| self.set_creating_step(name, step),
             )
             .await?;
+            if let Some(recipe) = recipe {
+                self.set_creating_step(name, "Installing synced template tools");
+                recipe.install(self.provider(), &record.id).await?;
+                record.from_template = true;
+            }
             let machine = self.runtime(record);
             if let Some(settings) = developer {
                 self.set_creating_step(name, "Applying developer settings");
@@ -1029,7 +981,7 @@ impl App {
             for id in projects {
                 if let Err(e) = app.add_project(&m, &id).await {
                     tracing::warn!("adding project {id} to {}: {e:#}", m.id());
-                    app.shared.notify(format!("A project didn't reach {}", m.record().name), agent37::plain(&e));
+                    app.shared.notify(format!("A project didn't reach {}", m.record().name), crate::cloud::plain(&e));
                 }
             }
         });
@@ -1088,11 +1040,10 @@ impl App {
             machine.record()
         };
         let id = record.id.as_str();
-        // The reaper deletes it on Agent37, saved with the state below, until Agent37 confirms
-        // it gone. Its usage stays counted: Agent37 keeps a deleted instance's rows.
+        // Keep retrying across restarts. Preserve the machine's usage for this month.
         self.provider().invalidate(id);
         self.shared.settings.write().unwrap().machine_limits.remove(id);
-        if self.provider().id() == ProviderId::Ssh {
+        if self.provider().detach_only(id) {
             self.provider().delete_instance(id).await?;
         } else {
             self.doomed.lock().unwrap().push(Doomed { instance: Some(record.id.clone()), tag: None });
@@ -1133,9 +1084,12 @@ impl App {
                 budget_warning: None,
                 month_cost: None,
                 data_disk_gib: None,
+                detach_only: false,
+                workload: false,
                 id: String::new(),
                 name: c.name.clone(),
                 size: String::new(),
+                size_selected: false,
                 state: MachineState::Creating,
                 detail: c.step.clone(),
                 wake_error: None,
@@ -1204,8 +1158,7 @@ impl App {
         self.spend.lock().unwrap().entry(id.to_owned()).or_insert(blank);
     }
 
-    /// Looks up this month's and today's usage (Agent37 bills by UTC day, settling within 2 h). A
-    /// failed lookup keeps the last known figures, never a fake zero.
+    /// A failed usage lookup keeps the most recent figures for the UTC day and month.
     pub async fn refresh_costs(&self) {
         let now = chrono::Utc::now();
         let today = now.date_naive();
@@ -1298,9 +1251,9 @@ impl App {
                 machine,
                 at: now.timestamp(),
                 day,
-                today: d.map_or(0.0, |r| pricing::usd(r.total_micros)),
+                today: d.map_or(0.0, |r| usd(r.total_micros)),
                 awake_secs_today: d.map_or(0, |r| r.awake_minutes.max(0) as u64 * 60),
-                month: m.map_or(0.0, |r| pricing::usd(r.total_micros)),
+                month: m.map_or(0.0, |r| usd(r.total_micros)),
             };
             spend.insert(id, row);
         }
@@ -1356,11 +1309,16 @@ impl App {
 
     /// A shell on a machine (by id or name) or the base env (by id), in the system terminal.
     pub async fn open_terminal(&self, id: &str) -> Result<()> {
-        if let Some(ssh) = self.ssh() {
+        self.open_console(id, &Default::default()).await
+    }
+
+    pub async fn open_console(&self, id: &str, request: &crate::proxy::preview::TerminalRequest) -> Result<()> {
+        if self.base_env.as_ref().and_then(BaseEnv::instance_id).as_deref() == Some(id) {
+            // Compatibility for a setup already in progress in baseenv.json.
             let (instance, title) = self.terminal_target(id)?;
-            return ssh.open_terminal(&instance, &title);
+            return self.ssh().context("Missing setup transport.")?.open_terminal(&instance, &title);
         }
-        self.machine(id)?.open_console().await
+        self.machine(id)?.open_console(request).await
     }
 
     /// The instance `open_terminal` reaches for `id`, and its window's title.
@@ -1417,7 +1375,7 @@ fn local_time(t: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
-/// Starts of `now`'s UTC day and month, unix seconds: Agent37's usage periods.
+/// UTC day and month boundaries in Unix seconds.
 pub(crate) fn periods(now: chrono::DateTime<chrono::Utc>) -> (i64, i64) {
     use chrono::{Datelike, TimeZone, Utc};
     let start = |day| {
@@ -1515,11 +1473,7 @@ fn view(m: &MachineRuntime) -> MachineView {
         (Power::Running, _) if m.watchdog_unanswered() => (Idle, "Watchdog not answering".to_owned()),
         (Power::Running, Some(w)) if w.agents_unknown => (
             Working,
-            if m.provider().capabilities().auto_sleep {
-                "T3 not answering · stays up 30m max"
-            } else {
-                "T3 not answering · running"
-            }
+            "T3 not answering · stays up 30m max"
             .to_owned(),
         ),
         (Power::Running, Some(w)) if w.cpu_busy => (Working, "Working · busy CPU".to_owned()),
@@ -1534,7 +1488,6 @@ fn view(m: &MachineRuntime) -> MachineView {
             let due = w.next_due_at.and_then(chrono::DateTime::from_timestamp_millis);
             (Idle, due.map_or("Idle · scheduled work due".to_owned(), |t| format!("Idle · scheduled work {}", local_time(t))))
         }
-        (Power::Running, Some(_)) if !m.provider().capabilities().auto_sleep => (Idle, "Running · no auto-sleep".to_owned()),
         (Power::Running, Some(w)) if w.phase == WatchdogPhase::Active => {
             let target = w.idle_target_secs.unwrap_or(w.sleep_after_secs);
             let left = target.saturating_sub(w.idle_secs);
@@ -1567,6 +1520,8 @@ fn view(m: &MachineRuntime) -> MachineView {
         sleep_warning: m.sleep_warning(),
         budget_warning: m.budget_warning().map(str::to_owned),
         month_cost: m.month_cost(),
+        detach_only: m.provider().detach_only(&r.id),
+        workload: m.workload(),
         data_disk_gib: if m.provider().capabilities().online_disk_growth {
             m.instance().map(|vm| vm.resources.disk).filter(|n| *n > 0)
         } else {
@@ -1575,6 +1530,7 @@ fn view(m: &MachineRuntime) -> MachineView {
         id: r.id.clone(),
         name: r.name.clone(),
         size: r.size.clone(),
+        size_selected: r.size_selected,
         state,
         detail,
         // Waking again, the last failure is no news; gone, it is beside the point.

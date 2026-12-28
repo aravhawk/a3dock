@@ -1,10 +1,12 @@
+import { Button } from "./ui/button";
 import { useState } from "react";
-import { call, errorText } from "../api";
+import { useAccountCall, errorText } from "../api";
 import type { MachineView } from "../types";
 import { Icon } from "./Icons";
 import { Spinner } from "./common";
 
 export function PortPreviews({ machine: m }: { machine: MachineView }) {
+  const call = useAccountCall();
   const [ports, setPorts] = useState<number[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -25,16 +27,16 @@ export function PortPreviews({ machine: m }: { machine: MachineView }) {
     <div className="line is-stacked">
       <div className="summary-line">
         <span>Port previews</span>
-        <button className="btn btn-sm btn-outline" disabled={!awake || busy} onClick={() => void run()}>
+        <Button variant="outline" size="compact" disabled={!awake || busy} onClick={() => void run()}>
           {busy && <Spinner />}{ports ? "Refresh" : "Find ports"}
-        </button>
+        </Button>
       </div>
       {!awake ? <span className="hint">Wake this machine to find dev servers.</span> : error
         ? <p className="hint is-error" role="alert">{error}</p> : ports && !ports.length
           ? <span className="hint">No dev ports found. Start a server and refresh.</span> : ports && (
             <div className="port-list">
-              {ports.map((port) => <button className="btn btn-sm btn-outline mono" key={port}
-                disabled={busy} onClick={() => void run(port)}>{port}<Icon name="open" size={14} /></button>)}
+              {ports.map((port) => <Button variant="outline" size="compact" className="mono" key={port}
+                disabled={busy} onClick={() => void run(port)}>{port}<Icon name="open" size={14} /></Button>)}
             </div>
           )}
     </div>

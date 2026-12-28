@@ -1,10 +1,9 @@
 //! A browser sign-in's localhost callback, relayed to the machine. The vendor's page sends the
 //! browser to `http://localhost:<port>/...` on this computer once the user approves; the CLI
 //! waiting for that runs on the machine, where `tools.sh` makes its server reachable from
-//! Agent37's edge on the relay port for as long as the sign-in runs. So the credential is made
+//! the authenticated callback route for as long as the sign-in runs. So the credential is made
 //! on the machine and stays there, and no SSH key needs to reach the VM first.
 
-use super::MachineRuntime;
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::Request;
@@ -16,7 +15,7 @@ use tokio::task::JoinHandle;
 const MAX_BODY: usize = 1024 * 1024;
 
 /// Serves the callback port here while it lives; dropping it closes the port.
-pub(super) struct CallbackRelay {
+pub(crate) struct CallbackRelay {
     task: JoinHandle<()>,
 }
 
@@ -27,14 +26,17 @@ impl Drop for CallbackRelay {
 }
 
 impl CallbackRelay {
-    /// Listens on loopback `port`, as the page's redirect names it, and sends each request on to
-    /// the machine's `remote_port` through the edge.
-    pub(super) async fn start(m: &MachineRuntime, port: u16, remote_port: u16) -> Result<Self> {
+    #[cfg(test)]
+    pub(super) async fn start(m: &super::MachineRuntime, port: u16, remote_port: u16) -> Result<Self> {
+        Self::open(m.shared.http.clone(), m.route(remote_port)?, port).await
+    }
+
+    /// Binds the callback only for this sign-in's lifetime.
+    pub(crate) async fn open(http: reqwest::Client, edge: crate::cloud::Edge, port: u16) -> Result<Self> {
+        anyhow::ensure!(port >= 1024, "The callback must use an unprivileged port.");
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .with_context(|| format!("port {port} on this computer is taken; quit what uses it and sign in again"))?;
-        let http = m.shared.http.clone();
-        let edge = m.route(remote_port)?;
         let app = axum::Router::new()
             .fallback(move |req: Request| {
                 let (http, edge) = (http.clone(), edge.clone());

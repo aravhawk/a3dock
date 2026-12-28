@@ -1,4 +1,3 @@
-import { capabilities } from "./cloud";
 import type { AgentRef, MachineLogin, MachineState, MachineView, Size, SizeId } from "./types";
 
 export const STATE_LABELS: Record<MachineState, string> = {
@@ -125,18 +124,16 @@ export const resizeTo = (size: SizeId): Action => ({
 export function menuActions(m: MachineView, sizes: Size[]): MenuItem[] {
   if (!m.id || m.state === "missing") return [];
   const out: MenuItem[] = [];
-  const caps = capabilities(m);
-  if (caps.autoSleep && m.state === "asleep") out.push(ACTIONS.wake);
-  if (caps.autoSleep && (m.state === "working" || m.state === "idle")) out.push(ACTIONS.sleep);
+  if (m.state === "asleep") out.push(ACTIONS.wake);
+  if (m.state === "working" || m.state === "idle") out.push(ACTIONS.sleep);
   out.push(ACTIONS.terminal, PICK_PROJECT);
   if (m.paired) out.push(ACTIONS.repair);
-  if (caps.resize) sizes.filter((s) => s.id !== m.size).forEach((s) => out.push(resizeTo(s.id)));
+  sizes.filter((s) => !m.sizeSelected || s.id !== m.size).forEach((s) => out.push(resizeTo(s.id)));
   return out;
 }
 
 /** Wake or sleep, whichever applies now; null mid-transition. */
 export function powerAction(m: MachineView): Action | null {
-  if (!capabilities(m).autoSleep) return null;
   if (m.state === "asleep") return ACTIONS.wake;
   if (m.state === "working" || m.state === "idle") return ACTIONS.sleep;
   return null;
@@ -144,10 +141,10 @@ export function powerAction(m: MachineView): Action | null {
 
 /** When a resize takes effect, per contract. */
 export function resizeHint(m: MachineView): string {
-  if (m.state === "asleep") return "Applies on next wake";
+  if (m.state === "asleep") return "Wakes the machine and applies when idle";
   if (m.state === "working" || m.waiting) return "Applies once agents finish, never mid-turn";
-  if (m.state === "idle") return "Restarts onto the new size now";
-  return "Compute is billed only while awake";
+  if (m.state === "idle") return "Applies while idle and may restart T3";
+  return "Applies when the machine is idle";
 }
 
 /** "2h 14m", "2h", "38m", "0m" */
@@ -178,6 +175,11 @@ export const shortDate = (unixMs: number) =>
   new Date(unixMs).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 
 export const money = (n: number) => `$${n.toFixed(2)}`;
+export function hourlyLabel(size: Size, estimate: number | null) {
+  if (size.hourly != null) return hourly(size.hourly);
+  return estimate != null ? "≈" + hourly(estimate) : null;
+}
+
 export const hourly = (n: number) => `$${n < 0.1 ? n.toFixed(3) : n.toFixed(2)}/h`;
 /** "6.2", "10" */
 export const gb = (n: number) => String(Math.round(n * 10) / 10);
@@ -199,6 +201,3 @@ export function cleanName(raw: string): string {
     .replace(/[^a-z0-9-]/g, "")
     .slice(0, 32);
 }
-
-export const DASHBOARD_URL = "https://www.agent37.com/dashboard";
-export const BILLING_URL = "https://www.agent37.com/dashboard/cloud/billing";

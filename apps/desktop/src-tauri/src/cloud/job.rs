@@ -1,11 +1,8 @@
-//! Long-running commands followed as they write, in place of a streaming exec, which Agent37
-//! doesn't have. A job runs detached with its stdout in `$HOME/.a3dock/jobs/<id>.log`, its stderr
-//! in `<id>.err`, and its exit code written to `<id>.exit` as it ends; `Job` polls those files
-//! with sync exec from the offsets it has read up to.
+//! A detached guest job. Follow output by offset on every transport, including
+//! those without streaming exec. Persist its ID and PID to resume on restart.
 
 use super::exec::{shell_quote, ExecResult};
-use super::Client;
-use crate::cloud::Provider;
+use super::Provider;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use std::collections::VecDeque;
@@ -52,13 +49,6 @@ pub struct Job {
     /// When the next poll is due; none before the first. A deadline rather than a sleep, so a
     /// caller that keeps timing out short still gets polls through.
     next_poll: Option<tokio::time::Instant>,
-}
-
-impl Client {
-    /// Starts bash `script` as a job on the instance, in `$HOME`, with no stdin.
-    pub async fn start_job(&self, instance: &str, script: &str) -> Result<Job> {
-        Provider::from(self.clone()).start_job(instance, script).await
-    }
 }
 
 impl Provider {
@@ -132,7 +122,7 @@ fn parse_poll(r: &ExecResult) -> Result<Polled> {
 impl Job {
     /// Follows a job `start_job` started earlier, from the start of its output, e.g. after the
     /// app restarted with its id and pid saved.
-    pub fn resume(client: &Client, instance: &str, id: &str, pid: u32) -> Self {
+    pub fn resume(client: &(impl Clone + Into<Provider>), instance: &str, id: &str, pid: u32) -> Self {
         Self::follow(client.clone().into(), instance, id, pid)
     }
 
@@ -372,7 +362,7 @@ mod tests {
         // The job ran in another boot.
         std::fs::write(&boot, "00000000-another-boot\n").unwrap();
         assert!(!parse_poll(&sh(&poll_command("j2", pid, 0, 0))).unwrap().alive);
-        let fake = super::super::fake::FakeAgent37::start().await;
+        let fake = crate::agent37::fake::FakeAgent37::start().await;
         let job = Job::resume(&fake.client(), "x", "j2", pid);
         let kill = sh(&format!("{} || exit 0; kill {pid}", job.on_its_boot()));
         assert_eq!(kill.exit_code, Some(0));

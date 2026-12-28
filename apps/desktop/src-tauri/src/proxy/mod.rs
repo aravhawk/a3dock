@@ -116,7 +116,7 @@ fn iso_in(secs: i64) -> String {
 }
 
 async fn descriptor(State(m): M) -> Response {
-    // Not while drained: its bytes would keep the VM up as Agent37 is about to sleep it.
+    // Not while drained: its bytes would keep the VM up while suspension is pending.
     if m.power() == Power::Running && !m.is_quiet() {
         let _ = tokio::time::timeout(DESCRIPTOR_REFRESH, m.fetch_descriptor()).await;
     }
@@ -431,5 +431,5 @@ async fn wake(m: &MachineRuntime, allowed: bool, why: &str) -> Result<(), Respon
     }
     m.wake_for_request(why)
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, crate::agent37::plain(&e)).into_response())
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, crate::cloud::plain(&e)).into_response())
 }
