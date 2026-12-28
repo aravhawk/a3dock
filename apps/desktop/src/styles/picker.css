@@ -154,7 +154,7 @@
 .pick-note.is-error {
   color: var(--destructive-foreground);
 }
-.pick-note .btn-link {
+.pick-note [data-slot="inline-button"] {
   padding: 0;
 }
 
@@ -177,21 +177,18 @@
 .size:hover {
   border-color: var(--input);
 }
-.size.is-on {
+.size:has([data-checked]) {
   border-color: var(--primary);
-  box-shadow: 0 0 0 1px var(--primary);
 }
-.size:has(input:focus-visible) {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
-}
-.size input {
-  position: absolute;
-  opacity: 0;
-  pointer-events: none;
+.size:has([data-disabled]) {
+  cursor: default;
+  opacity: 0.64;
 }
 .size-name {
-  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
 }
 .size-spec,
 .size-price {

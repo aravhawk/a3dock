@@ -3,23 +3,33 @@
 mod agent;
 mod blaxel;
 mod boat;
+mod checkpoint;
 mod daytona;
 mod e2b;
+pub(crate) mod error;
+pub(crate) mod exec;
 mod http;
 mod instabox;
+mod job;
 mod modal;
 pub mod oauth;
 mod profile;
 mod registry;
+pub mod shape;
 mod sprites;
 mod ssh;
+pub(crate) mod types;
+pub(crate) mod upload;
 mod vercel;
 
-pub use crate::agent37::{Ack, ExecResult, Instance, Resize, Resized, Resources, Status, UsageRow};
+pub use error::plain;
+pub use exec::{ExecResult, bash, shell_quote};
+pub use job::Job;
 pub use profile::{Profile, Profiles};
-pub use registry::{ProviderCapabilities, ProviderId, ProviderInfo, ProviderRegistry};
+pub use registry::{ProviderCapabilities, ProviderId, ProviderInfo, ProviderRegistry, Sizing};
+pub use types::{Ack, Instance, PublicPort, Resize, Resized, Resources, Status, StatusReason, UsageRow};
 
-use crate::agent37::{self, shell_quote};
+use crate::agent37;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use chrono::NaiveDate;
@@ -33,6 +43,10 @@ use std::{
 };
 
 pub const GATEWAY: u16 = 3777;
+
+pub(crate) fn guest_sources() -> impl Iterator<Item = &'static str> {
+    agent::GUEST.iter().chain(instabox::GUEST).map(|(_, source)| *source)
+}
 
 pub fn resource_dir(dir: std::path::PathBuf) {
     let _ = modal::RESOURCES.set(dir);
@@ -65,6 +79,8 @@ impl FromIterator<UsageRow> for Usage {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchOptions {
     pub template: String,
+    /// Optional destination-local image for a portable recipe. Never copied between accounts.
+    pub base: String,
     pub secrets: Vec<String>,
     pub gpu: String,
 }
@@ -77,6 +93,14 @@ impl LaunchOptions {
             "This provider cannot launch from a custom template ID."
         );
         ensure!(self.template.len() <= 256 && !self.template.chars().any(char::is_control), "Invalid template.");
+        ensure!(
+            self.base.is_empty()
+                || (self.template.starts_with("portable:")
+                    && !self.base.starts_with("portable:")
+                    && self.base.len() <= 256
+                    && !self.base.chars().any(char::is_control)),
+            "A base image must be local to the account running the portable template."
+        );
         ensure!(
             self.gpu.is_empty() || (caps.gpu && ["T4", "L4", "A10G", "A100", "H100"].contains(&self.gpu.as_str())),
             "Unsupported GPU."
@@ -96,8 +120,10 @@ pub struct Launch<'a> {
     pub app: &'a str,
     pub tag: &'a str,
     pub size: &'a str,
-    pub options: &'a LaunchOptions,
-    pub vm: &'a agent37::NewInstance,
+    /// Project display name. A setup machine only uses its reserved tag.
+    pub name: Option<&'a str>,
+    pub options: LaunchOptions,
+    pub resources: Resources,
 }
 
 impl Launch<'_> {
@@ -143,6 +169,13 @@ impl Edge {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Wallet {
+    pub balance: f64,
+    pub auto_top_up: Option<bool>,
+}
+
 #[async_trait]
 pub trait CloudProvider: Send + Sync {
     fn id(&self) -> ProviderId;
@@ -154,6 +187,9 @@ pub trait CloudProvider: Send + Sync {
     async fn validate(&self) -> Result<()> {
         self.instances().await.map(drop)
     }
+    async fn restore_access(&self) -> Result<()> {
+        Ok(())
+    }
     async fn instances(&self) -> Result<Vec<Instance>>;
     /// Only a definitive missing resource may return None. Access errors are never deletion.
     async fn instance(&self, id: &str) -> Result<Option<Instance>>;
@@ -161,19 +197,76 @@ pub trait CloudProvider: Send + Sync {
     async fn delete_instance(&self, id: &str) -> Result<()>;
     async fn exec(&self, id: &str, command: &str) -> Result<ExecResult>;
     async fn route(&self, id: &str) -> Result<Edge>;
-    async fn start(&self, _id: &str) -> Result<Ack> {
-        bail!("{} cannot resume a stopped session.", self.id().info().name)
+    // Every registered adapter must implement the lifecycle and a durable
+    // launch source. A missing bridge is a compile error, never a hidden action.
+    async fn start(&self, id: &str) -> Result<Ack>;
+    async fn sleep(&self, id: &str) -> Result<()>;
+    async fn snapshot(&self, id: &str, name: &str) -> Result<String>;
+    /// Some providers meter storage separately from the launch reference.
+    async fn save_image(&self, id: &str, name: &str) -> Result<(String, Option<String>)> {
+        Ok((self.snapshot(id, name).await?, None))
     }
-    async fn sleep(&self, _id: &str) -> Result<()> {
-        bail!("{} does not support sleep.", self.id().info().name)
+    /// Name-addressed forks may initially inherit the source's metadata.
+    fn uses_tag_as_id(&self) -> bool {
+        false
     }
-    /// Save an isolated setup machine as a reusable launch reference, only once
-    /// the provider has confirmed the image. No project machine is passed here.
-    async fn snapshot(&self, _id: &str, _name: &str) -> Result<String> {
-        bail!("{} does not offer a sandbox image builder.", self.id().info().name)
+    fn retain_snapshot_source(&self) -> bool {
+        false
     }
-    async fn resize(&self, _id: &str, _to: &Resize) -> Result<Resized> {
-        bail!("{} does not support resizing.", self.id().info().name)
+    fn detach_only(&self, _id: &str) -> bool {
+        false
+    }
+    /// Small provider-specific integrations installed next to the common
+    /// guest services. Only the selected adapter's files reach the machine.
+    fn guest_files(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+    fn boot_hook(&self) -> bool {
+        false
+    }
+    /// Some account plans and images pin their hardware configuration.
+    /// Use the guest limits for those specific machines.
+    fn uses_workload(&self, vm: &Instance) -> bool {
+        self.info().sizing == Sizing::Workload || self.detach_only(&vm.id)
+    }
+    fn direct_edge(&self, _id: &str, _port: u16) -> Result<Option<Edge>> {
+        Ok(None)
+    }
+    fn upload_chunk(&self) -> usize {
+        24 * 1024
+    }
+    fn retry_sleep(&self) -> bool {
+        true
+    }
+    fn standby_ready(&self) -> bool {
+        false
+    }
+    fn hourly(&self, _size: &shape::Size) -> Option<f64> {
+        None
+    }
+    fn monthly_per_gb(&self) -> Option<f64> {
+        None
+    }
+    async fn wallet(&self) -> Result<Option<Wallet>> {
+        Ok(None)
+    }
+    async fn keepalive_url(&self, _id: &str) -> Result<String> {
+        Ok(String::new())
+    }
+
+    async fn exec_read(&self, id: &str, command: &str) -> Result<ExecResult> {
+        self.exec(id, command).await
+    }
+    async fn exec_named(&self, id: &str, command: &str, _name: &str) -> Result<ExecResult> {
+        // Non-idempotent providers get exactly one dispatch.
+        self.exec(id, command).await
+    }
+    async fn exec_background(&self, id: &str, script: &str) -> Result<u32> {
+        let cmd = format!("setsid bash -c {} </dev/null >/dev/null 2>&1 & echo $!", shell_quote(script));
+        exec::ok(self.exec(id, &cmd).await?)?.trim().parse().map_err(|_| anyhow!("No job PID returned."))
+    }
+    async fn resize(&self, id: &str, to: &Resize) -> Result<Resized> {
+        resize_workload(self, id, to).await
     }
     async fn usage(&self, _from: NaiveDate, _to: NaiveDate, _ids: &[String]) -> Result<Usage> {
         bail!("{} does not expose machine costs.", self.id().info().name)
@@ -187,6 +280,40 @@ pub trait CloudProvider: Send + Sync {
     fn clock_offset(&self) -> chrono::TimeDelta {
         chrono::TimeDelta::zero()
     }
+}
+
+/// Wait for the provider to finish a stop before submitting a shape change or
+/// starting another session. Missing, failed and deleting machines are terminal.
+async fn wait_stopped(client: &dyn CloudProvider, id: &str) -> Result<()> {
+    for _ in 0..120 {
+        let vm = client.instance(id).await?.context("The machine was removed during resize.")?;
+        ensure!(vm.id == id, "The provider returned a different machine.");
+        match vm.status {
+            Status::Stopped | Status::Sleeping => return Ok(()),
+            Status::Failed | Status::Deleted | Status::Deleting => {
+                bail!("The machine cannot be resized in this state.")
+            }
+            _ => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+    bail!("Still waiting for the provider to confirm the machine stopped.")
+}
+
+fn compute_shape(to: &Resize) -> Result<(u32, u32)> {
+    ensure!(to.disk.is_none(), "The host manages filesystem capacity.");
+    let (cpu, memory) = (to.cpu.context("Missing CPU count.")?, to.memory.context("Missing memory size.")?);
+    ensure!(matches!((cpu, memory), (2, 4) | (4, 8)), "Unknown work profile.");
+    Ok((cpu, memory))
+}
+
+/// Providers with fixed hardware run T3 and its tools under a guest work
+/// profile. This changes build concurrency, CPU affinity and Node's heap
+/// budget, never the host allocation or invoice.
+pub(crate) async fn resize_workload<C: CloudProvider + ?Sized>(client: &C, id: &str, to: &Resize) -> Result<Resized> {
+    let (cpu, memory) = compute_shape(to)?;
+    let command = format!("/root/.a3dock/boot.sh resize-workload {cpu} {memory}");
+    exec::ok(client.exec(id, &command).await?)?;
+    Ok(Resized { ack: ack(id, Status::Running), still_updating: false })
 }
 
 /// Dynamic dispatch happens on control-plane calls. Proxy requests reuse authenticated routes.
@@ -220,12 +347,14 @@ impl Provider {
     /// Some forks inherit labels from their parent and get new labels only after
     /// allocation. Only accept the exact random name we durably reserved.
     pub fn matches_launch(&self, vm: &Instance, app: &str, tag: &str) -> bool {
-        if matches!(self.id(), ProviderId::Blaxel | ProviderId::Sprites | ProviderId::Vercel) {
+        if self.uses_tag_as_id() {
             let Some(suffix) = tag.strip_prefix(crate::branding::APP_TAG).and_then(|s| s.strip_prefix('-')) else {
                 return false;
             };
             let nonce = suffix.strip_prefix("base-").unwrap_or(suffix);
-            return vm.id == tag && nonce.len() == 16 && nonce.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+            return vm.id == tag
+                && nonce.len() == 16
+                && nonce.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
         }
         vm.belongs_to(app) && vm.meta("machine") == Some(tag)
     }
@@ -239,7 +368,7 @@ impl Provider {
     }
 
     pub async fn prepare(&self, id: &str) -> Result<()> {
-        if self.agent37().is_some() || self.routes.read().unwrap().contains_key(id) {
+        if self.boot_hook() || self.routes.read().unwrap().contains_key(id) {
             return Ok(());
         }
         let _guard = self.obtaining.lock().await;
@@ -251,16 +380,17 @@ impl Provider {
     }
 
     pub fn edge(&self, id: &str, port: u16, secret: &str) -> Result<Edge> {
-        if let Some(agent) = self.agent37() {
-            return agent::edge(agent, id, port);
+        if let Some(edge) = self.direct_edge(id, port)? {
+            return Ok(edge);
         }
-        let edge = self.routes.read().unwrap().get(id).cloned().context("The machine route is reconnecting.")?;
-        edge.header("x-a3dock-key", secret)?.header("x-a3dock-port", &port.to_string())
+        self.gateway(id, port, secret)
     }
 
-    pub async fn wait_ready(&self, created: &Instance) -> Result<()> {
-        if self.agent37().is_some() || created.status == Status::Running {
-            return Ok(());
+    /// Return the observed machine. An allocation receipt may contain only
+    /// the ID, before the provider reports the final plan and resources.
+    pub async fn wait_ready(&self, created: &Instance) -> Result<Instance> {
+        if self.boot_hook() || created.status == Status::Running {
+            return Ok(created.clone());
         }
         tokio::time::timeout(Duration::from_secs(300), async {
             let started = tokio::time::Instant::now();
@@ -274,11 +404,12 @@ impl Provider {
                     }
                     None => bail!("Machine disappeared during startup."),
                 };
+                ensure!(vm.id == created.id, "The provider returned a different machine during startup.");
                 match vm.status {
-                    Status::Running => return Ok(()),
+                    Status::Running => return Ok(vm),
                     // Standby can be the initial deployed state. The first explicit
                     // exec restores it, while a list or status poll must never do so.
-                    Status::Sleeping if self.id() == ProviderId::Blaxel => return Ok(()),
+                    Status::Sleeping if self.standby_ready() => return Ok(vm),
                     Status::Failed | Status::Deleted | Status::Deleting | Status::Stopped | Status::Sleeping => {
                         bail!("Machine entered {} during startup. Check the image and provider quota.", vm.status)
                     }
@@ -318,7 +449,6 @@ impl Provider {
     /// A transport success can hide an ignored suspend. Only an independent observation
     /// of a durable paused/stopped state counts. Never retry into a transition or force-stop.
     pub async fn verified_sleep(&self, id: &str) -> Result<Instance> {
-        ensure!(self.capabilities().auto_sleep, "This provider cannot pause a machine.");
         let mut last_error = self.sleep(id).await.err();
         let mut retries = 0;
         let mut running = 0;
@@ -342,11 +472,11 @@ impl Provider {
                     return Ok(vm);
                 }
                 Status::Running => {
-                    if self.id() == ProviderId::Agent37 && last_error.is_some() {
+                    if !self.retry_sleep() && last_error.is_some() {
                         break;
                     }
                     running += 1;
-                    if running >= 3 && retries < 2 && self.id() != ProviderId::Agent37 {
+                    if running >= 3 && retries < 2 && self.retry_sleep() {
                         retries += 1;
                         running = 0;
                         last_error = self.sleep(id).await.err();
@@ -360,34 +490,25 @@ impl Provider {
     }
 
     pub async fn exec_ok(&self, id: &str, command: &str) -> Result<String> {
-        agent37::exec::ok(self.exec(id, command).await?)
-    }
-
-    pub(crate) async fn exec_read(&self, id: &str, command: &str) -> Result<ExecResult> {
-        match self.agent37() {
-            Some(a) => a.exec_read(id, command).await,
-            None => self.exec(id, command).await,
-        }
-    }
-
-    pub(crate) async fn exec_named(&self, id: &str, command: &str, name: &str) -> Result<ExecResult> {
-        match self.agent37() {
-            Some(a) => a.exec_named(id, command, name).await,
-            // No deduplication guarantee: issue the mutation exactly once.
-            None => self.exec(id, command).await,
-        }
+        exec::ok(self.exec(id, command).await?)
     }
 
     pub async fn exec_named_ok(&self, id: &str, command: &str, name: &str) -> Result<String> {
-        agent37::exec::ok(self.exec_named(id, command, name).await?)
+        exec::ok(self.exec_named(id, command, name).await?)
     }
 
-    pub async fn exec_background(&self, id: &str, script: &str) -> Result<u32> {
-        if let Some(a) = self.agent37() {
-            return a.exec_background(id, script).await;
-        }
-        let cmd = format!("setsid bash -c {} </dev/null >/dev/null 2>&1 & echo $!", shell_quote(script));
-        self.exec_ok(id, &cmd).await?.trim().parse().map_err(|_| anyhow!("No job PID returned."))
+    pub fn auth_header(&self) -> &'static str {
+        if self.boot_hook() { "authorization" } else { "x-a3dock-authorization" }
+    }
+
+    /// The guest gateway also serves private terminals on direct-edge machines.
+    pub fn gateway(&self, id: &str, port: u16, key: &str) -> Result<Edge> {
+        let mut edge = match self.direct_edge(id, GATEWAY)? {
+            Some(edge) => edge,
+            None => self.routes.read().unwrap().get(id).cloned().context("The machine route is reconnecting.")?,
+        };
+        edge.portable = true;
+        edge.header("x-a3dock-key", key)?.header("x-a3dock-port", &port.to_string())
     }
 }
 

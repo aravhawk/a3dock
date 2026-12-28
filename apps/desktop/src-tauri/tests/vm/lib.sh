@@ -111,7 +111,10 @@ provision() {
   f="$STATE/prov-$id.sh"
   {
     echo 'set -e; d=$(mktemp -d); trap '"'"'rm -rf "$d" "$0"'"'"' EXIT'
-    for s in provision.sh boot.sh watchdog.mjs tools.sh; do
+    for s in host-boot.sh host-env.sh host-wake.mjs; do
+      echo "echo $(base64 -w0 <"$VM_DIR/../../src/cloud/agent/$s") | base64 -d > \"\$d/$s\""
+    done
+    for s in provision.sh boot.sh watchdog.mjs tools.sh gateway.mjs; do
       echo "echo $(base64 -w0 <"$SCRIPTS/$s") | base64 -d > \"\$d/$s\""
     done
     echo "A3DOCK_SECRET='$(secret_for "$id")' A3DOCK_KEEPALIVE_URL='$keepalive' bash \"\$d/provision.sh\" '$version' ${SLEEP_AFTER:-180} $mint '$name' '$id' ${IDLE_TIMEOUT:-300}"

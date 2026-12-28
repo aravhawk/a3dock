@@ -18,8 +18,7 @@ pub fn app_data_dir() -> Result<PathBuf> {
 /// Where the key is stored. `dir` is the app data dir, used where there is no keychain.
 #[derive(Clone, Debug)]
 pub struct KeyStore {
-    #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     account: String,
 }
 
@@ -63,7 +62,9 @@ impl KeyStore {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+// Exercise actual enrollment and revocation under the test directory without
+// touching the signed-in user's OS keychain.
+#[cfg(all(not(test), any(target_os = "macos", windows)))]
 mod imp {
     use super::{KeyStore, SERVICE};
     use anyhow::Result;
@@ -92,7 +93,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 mod imp {
     use super::KeyStore;
     use anyhow::{Context, Result};
@@ -119,7 +120,7 @@ mod imp {
     }
 }
 
-#[cfg(all(test, not(any(target_os = "macos", windows))))]
+#[cfg(all(test, unix))]
 mod tests {
     use super::KeyStore;
     use std::os::unix::fs::PermissionsExt;

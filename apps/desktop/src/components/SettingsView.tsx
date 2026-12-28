@@ -1,8 +1,10 @@
+import { Button } from "./ui/button";
+import { Switch } from "./ui/switch";
 import { accountId, accountName, currentProvider } from "../cloud";
 import { call, errorText } from "../api";
 import { useState } from "react";
 import type { McpClient, Settings, UiState } from "../types";
-import { BILLING_URL, gb, money, shortDate } from "../machine";
+import { gb, money, shortDate } from "../machine";
 import { AgentName, AgentNames } from "./AgentLogos";
 import { Confirm, ExternalLink, Spinner } from "./common";
 import { Icon } from "./Icons";
@@ -93,51 +95,39 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
 
         <div className="card group">
           <button className="line nav-line" onClick={() => onShow("spending")}>
-            <span className="line-main">{provider.capabilities.autoSleep ? "Sleep and spending" : "Spending"}</span>
+            <span className="line-main">Sleep and spending</span>
             <span className="muted">{s.monthlyLimit ? money(s.monthlyLimit) + "/mo" : null}</span><Icon name="chevron" size={14} />
           </button>
-          {provider.capabilities.templateBuilder && <button className="line nav-line" onClick={() => onShow("templates")}>
+          <button className="line nav-line" onClick={() => onShow("templates")}>
             <span className="line-main">Templates</span>
             <span className="muted">{state.catalog.draft ? "Finish setup" : state.catalog.images.length || "Set up"}</span><Icon name="chevron" size={14} />
-          </button>}
+          </button>
           <button className="line nav-line" onClick={() => onShow("developer")}>
             <span className="line-main">Sync credentials and keys</span><Icon name="chevron" size={14} />
           </button>
         </div>
 
-        {provider.capabilities.wallet && <section className="section">
+        <section className="section">
           <h2 className="section-title">{provider.name} account</h2>
           <div className="card group">
-            {account ? (
-              <>
-                {account.workspace ? (
-                  <div className="line">
-                    <span className="line-main">Workspace</span>
-                    <span className="muted truncate">{account.workspace}</span>
-                  </div>
-                ) : null}
-                <div className="line">
-                  <span className="line-main">Wallet balance</span>
-                  <span className="value">{money(account.balance)}</span>
-                </div>
-                <div className="line">
-                  <span className="line-main">Auto top-up</span>
-                  <span className="muted">{account.autoTopUp ? "On" : "Off"}</span>
-                </div>
-              </>
-            ) : (
-              <div className="line">
-                <span className="muted">Account not loaded yet</span>
-              </div>
-            )}
             <div className="line">
-              <ExternalLink href={BILLING_URL}>Billing dashboard</ExternalLink>
+              <span className="line-main">Monthly budget left</span>
+              <span className="value">{s.monthlyLimit == null ? "No cap" : state.costs.current
+                ? money(Math.max(0, s.monthlyLimit - state.costs.month)) : "Pending"}</span>
+            </div>
+            {account && <>
+              <div className="line"><span className="line-main">Wallet balance</span><span className="value">{money(account.balance)}</span></div>
+              {account.autoTopUp != null && <div className="line"><span className="line-main">Auto top-up</span><span className="muted">{account.autoTopUp ? "On" : "Off"}</span></div>}
+            </>}
+            <div className="line">
+              <span className="hint">{provider.idleCost}</span>
+              {provider.keyUrl && <ExternalLink href={provider.billingUrl ?? provider.keyUrl}>Dashboard</ExternalLink>}
             </div>
           </div>
-        </section>}
+        </section>
 
-        {provider.capabilities.baseEnv && <section className="section">
-          <h2 className="section-title">Base env template</h2>
+        {(template || state.baseEnv) && <section className="section">
+          <h2 className="section-title">Earlier template</h2>
           <div className="card group">
             {template ? (
               <div className="line is-stacked">
@@ -154,19 +144,14 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
                   <span className="line-title">None yet</span>
                   <span className="hint">Sign in once for all new machines.</span>
                 </span>
-                {state.baseEnv ? null : (
-                  <button className="btn btn-sm btn-outline" onClick={() => onBaseEnv(false)}>
-                    Set up
-                  </button>
-                )}
               </div>
             )}
             {state.baseEnv ? (
               <div className="line">
                 <span className="line-main muted">A base env is running</span>
-                <button className="btn btn-sm btn-outline" onClick={() => onBaseEnv(state.baseEnv!.fromTemplate)}>
+                <Button variant="outline" size="compact" onClick={() => onBaseEnv(state.baseEnv!.fromTemplate)}>
                   Open
-                </button>
+                </Button>
               </div>
             ) : null}
             {template && confirm === "template" ? (
@@ -183,12 +168,12 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
             ) : template ? (
               <div className="line">
                 {state.baseEnv ? null : (
-                  <button className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => onBaseEnv(true)}>
+                  <Button variant="outline" size="compact" disabled={busy !== null} onClick={() => onBaseEnv(true)}>
                     Edit
-                  </button>
+                  </Button>
                 )}
-                <button
-                  className="btn btn-sm btn-danger-outline"
+                <Button
+                  variant="destructive-outline" size="compact"
                   disabled={busy !== null}
                   onClick={() => setConfirm("template")}
                 >
@@ -199,7 +184,7 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
                   ) : (
                     "Delete"
                   )}
-                </button>
+                </Button>
               </div>
             ) : null}
           </div>
@@ -210,13 +195,10 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
           <div className="card group">
             <label className="line is-toggle">
               <span className="line-main">Start at login</span>
-              <input
-                type="checkbox"
-                role="switch"
-                className="switch"
+              <Switch size="sm"
                 checked={s.startAtLogin}
                 disabled={saving !== null}
-                onChange={(e) => change({ startAtLogin: e.target.checked })}
+                onCheckedChange={(checked) => change({ startAtLogin: checked })}
               />
             </label>
             <div className="line is-stacked">
@@ -245,9 +227,9 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
                       </span>
                     </span>
                   ) : (
-                    <button
+                    <Button
                       key={c.id}
-                      className="btn btn-sm btn-outline"
+                      variant="outline" size="compact"
                       disabled={added === null || adding !== null}
                       aria-busy={adding === c.id}
                       onClick={() => add(c.id)}
@@ -261,7 +243,7 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
                           Add to <AgentName name={c.name} />
                         </span>
                       )}
-                    </button>
+                    </Button>
                   );
                 })}
               </div>
@@ -275,7 +257,7 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
           </Confirm>
         ) : (
           <div className="settings-end">
-            <button className="btn btn-sm btn-danger-outline" disabled={busy !== null} onClick={() => setConfirm("signOut")}>
+            <Button variant="destructive-outline" size="compact" disabled={busy !== null} onClick={() => setConfirm("signOut")}>
               {busy === "signOut" ? (
                 <>
                   <Spinner /> Signing out…
@@ -283,10 +265,10 @@ export function SettingsView({ state, onShow, onSave, onAddMcp, onBaseEnv, onDel
               ) : (
                 "Disconnect account"
               )}
-            </button>
-            <button className="btn btn-sm btn-outline" onClick={onQuit}>
+            </Button>
+            <Button variant="outline" size="compact" onClick={onQuit}>
               Quit {state.appName}
-            </button>
+            </Button>
           </div>
         )}
       </div>

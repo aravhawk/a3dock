@@ -43,7 +43,9 @@ const disk = (usedGb: number, sizeGb: number, warning: NonNullable<MachineView["
 });
 
 const machine = (m: Seed): MachineView => ({
-  provider: "agent37",
+  provider: providers[0].id,
+  detachOnly: false,
+  workload: false,
   budgetWarning: null, sleepWarning: null, monthCost: null, dataDiskGib: null,
   wakeError: null,
   countdown: null,
@@ -58,6 +60,7 @@ const machine = (m: Seed): MachineView => ({
   disk: disk(4.1, 10),
   github: true,
   fromTemplate: false,
+  sizeSelected: true,
   ...m,
 });
 
@@ -138,7 +141,7 @@ const manyExtra = (): MachineView[] => [
     size: "small",
     state: "asleep",
     detail: "Asleep",
-    wakeError: "Your Agent37 wallet is empty. Add funds, then try again.",
+    wakeError: "Your provider balance is empty. Add funds, then try again.",
     paired: true,
     projects: [onMachine("website", "github.com/you/website")],
   }),
@@ -172,7 +175,7 @@ const manyExtra = (): MachineView[] => [
     projects: [onMachine("acme", "github.com/you/acme")],
     disk: disk(8.6, 10, "growing"),
   }),
-  machine({ id: "inst_aa06", name: "old-spike", size: "small", state: "missing", detail: "Deleted on Agent37", paired: true, disk: null }),
+  machine({ id: "inst_aa06", name: "old-spike", size: "small", state: "missing", detail: "Deleted by provider", paired: true, disk: null }),
   machine({ id: "", name: "new-api", size: "small", state: "creating", detail: "Installing T3 Code…", paired: false, disk: null, github: null }),
 ];
 
@@ -237,7 +240,7 @@ const baseEnvSeed = (kind: string): BaseEnvView => {
 
 const TEMPLATE = { savedAt: Date.now() - 5 * 86_400_000, sizeGb: 7.4, monthly: 0.59, diskGb: 10 };
 
-const ACCOUNT = { workspace: "Acme", balance: 18.35, autoTopUp: false };
+const ACCOUNT = { balance: 18.35, autoTopUp: null };
 
 const costMeter = (id: ProviderId, rate?: number | null): UiState["costs"]["source"] => {
   const caps = providerFor(id).capabilities;
@@ -266,10 +269,10 @@ export function seed(params: URLSearchParams): UiState {
   const preview = params.has("warning");
   for (const [index, m] of machines.entries()) {
     m.provider = provider.id;
+    m.workload = provider.sizing === "workload";
     m.monthCost = provider.capabilities.billingAndCost ? [2.14, 0.43, 4.27][index] ?? null : null;
     m.dataDiskGib = provider.capabilities.onlineDiskGrowth ? 20 : null;
-    if (!provider.capabilities.autoSleep) { m.state = "idle"; m.countdown = null; m.detail = "Running"; }
-    if (!provider.capabilities.diskResize) m.disk = null;
+    if (m.disk && (!provider.capabilities.diskResize || provider.capabilities.onlineDiskGrowth)) m.disk.maxGb = m.disk.sizeGb;
     if (preview && !index) {
       m.state = "idle";
       m.detail = "Waiting for sleep confirmation";
@@ -280,13 +283,16 @@ export function seed(params: URLSearchParams): UiState {
   for (const other of params.get("accounts")?.split(",") ?? []) {
     if (providers.some((p) => p.id === other) && other !== provider.id) profiles.push(defaultProfile(other as ProviderId, []));
   }
-  const saved = provider.capabilities.templateBuilder && params.has("template");
+  const saved = params.has("template");
   return {
     setup,
+    connection: configured ? "mock-" + accountId(profile) : null,
     providers, activeProvider: null, appName: APP_NAME, oauthClientId: null, activeProfile: configured ? profile : null,
     accounts: profiles.map((profile,i) => ({ profile, machines: i ? 0 : machines.length, awake: i ? 0 : machines.filter((m) => m.state === "working" || m.state === "idle").length, warnings: !i && preview ? 1 : 0, ready: true })),
     catalog: { active: saved ? "sample" : "", draft: null,
-      images: saved ? [{ name: "Web development", reference: "sample", source: null, savedAt: Date.now() / 1000 }] : [] },
+      images: saved ? [{ name: "Web development", reference: "sample", source: null, savedAt: Date.now() / 1000,
+        portable: false, recipe: { tools: true, packages: ["jq"] } }] : [] },
+    checklist: { steps: [], login: null },
     templateBusy: false,
     setupBusy: params.get("busy") === "1",
     account: provider.capabilities.wallet && configured ? { ...ACCOUNT } : null,
@@ -294,11 +300,11 @@ export function seed(params: URLSearchParams): UiState {
     costs: { today: 0.21, month: 6.84, current: true, source: costMeter(provider.id) },
     settings: { startAtLogin: true, idleMinutes: 3, sleepOnLimit: true, monthlyLimit: null, hourlyRate: null, machineLimits: {} },
     sizes: [
-      { id: "small", spec: "2 vCPU · 4 GB", hourly: HOURLY.small },
-      { id: "large", spec: "4 vCPU · 8 GB", hourly: HOURLY.large },
+      { id: "small", spec: "2 vCPU · 4 GB", hourly: provider.billingUrl ? HOURLY.small : null },
+      { id: "large", spec: "4 vCPU · 8 GB", hourly: provider.billingUrl ? HOURLY.large : null },
     ],
-    diskMonthlyPerGb: 0.08,
-    template: provider.capabilities.baseEnv && params.get("template") === "1" ? { ...TEMPLATE } : null,
+    diskMonthlyPerGb: provider.billingUrl ? 0.08 : null,
+    template: params.has("legacyTemplate") ? { ...TEMPLATE } : null,
     baseEnv: baseEnv ? baseEnvSeed(baseEnv) : null,
     mcp: params.get("mcp") === "mixed" ? { claudeCode: true, codex: null } : { claudeCode: false, codex: false },
   };
@@ -311,8 +317,8 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
   const listeners = new Set<(s: UiState) => void>();
 
   const emit = () => {
-    state = structuredClone(state);
-    listeners.forEach((l) => l(state));
+    const snapshot = structuredClone(state);
+    listeners.forEach((l) => l(snapshot));
   };
   const patch = (id: string, p: Partial<MachineView>) => {
     state.machines = state.machines.map((m) => (m.id === id ? { ...m, ...p } : m));
@@ -356,23 +362,47 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
 
   const synced = new Set<string>();
   const workspaces = new Map<string, UiState>();
-  const switchTo = (profile: Profile) => {
-    if (state.activeProfile) workspaces.set(accountId(state.activeProfile), structuredClone(state));
-    const workspace = workspaces.get(accountId(profile));
-    const next = workspace ?? {
-      ...seed(params), machines: [], account: providerFor(profile.provider).capabilities.wallet ? { ...ACCOUNT } : null,
-      costs: { today: 0, month: 0, current: true, source: costMeter(profile.provider) }, catalog: { active: "", draft: null, images: [] }, template: null, baseEnv: null,
-    };
-    state = { ...next, setup: state.setup, activeProfile: profile, accounts: state.accounts };
+  const workspaceFor = (profile: Profile) => {
+    const id = accountId(profile);
+    if (state.activeProfile && accountId(state.activeProfile) === id) return state;
+    let workspace = workspaces.get(id);
+    if (!workspace) {
+      workspace = seed(new URLSearchParams({ provider: profile.provider, machines: "0" }));
+      workspace.activeProfile = profile;
+      workspace.connection = "mock-" + id;
+      workspace.costs = { today: 0, month: 0, current: true, source: costMeter(profile.provider) };
+      workspaces.set(id, workspace);
+    }
+    return workspace;
   };
+  const switchTo = (profile: Profile) => {
+    const { accounts, setup } = state;
+    if (state.activeProfile) workspaces.set(accountId(state.activeProfile), state);
+    state = workspaceFor(profile);
+    state.setup = setup;
+    state.accounts = accounts;
+  };
+  const choices = (includeMachines = false) => state.accounts.flatMap(({ profile }) => {
+    const account = accountId(profile);
+    const workspace = workspaceFor(profile);
+    const connection = "mock-" + account;
+    const images = [...workspace.catalog.images, { name: "Default image", reference: "" }];
+    return [
+      ...images.map(({ name, reference }) =>
+        ({ name, target: { account, connection, reference }, enabled: synced.has(account + "/" + reference) })),
+      ...workspace.machines.filter((m) => includeMachines && m.id && m.state !== "missing").map((m) => ({
+        name: "Machine · " + m.name, target: { account, connection, reference: "", machine: m.id }, enabled: false,
+      })),
+    ];
+  });
 
   const handlers: { [C in CommandName]: (a: CommandArgs<C>) => Promise<unknown> } = {
     get_state: async () => structuredClone(state),
 
     async set_api_key({ key, profile, confirm }) {
       await wait(350);
-      if (profile.provider === "agent37" && !key.startsWith("sk_live_")) throw "Agent37 doesn't accept this key. Copy it again from the dashboard.";
-      if (profile.provider === "agent37" && key.startsWith("sk_live_other") && !confirm) {
+      if (providerFor(profile.provider).capabilities.apiKeyAuth && !key.trim()) throw "Enter a credential.";
+      if (key.startsWith("sk_live_other") && !confirm) {
         throw OTHER_WORKSPACE + ". Keep your current key or confirm to continue.";
       }
       if (!state.accounts.some((a) => accountId(a.profile) === accountId(profile))) {
@@ -394,43 +424,77 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
       const old = state.activeProfile;
       state.accounts = state.accounts.filter((a) => !old || accountId(a.profile) !== accountId(old));
       if (state.accounts.length) switchTo(state.accounts[0].profile);
-      else { state.setup = "apiKey"; state.account = null; state.activeProfile = null; }
+      else { state.setup = "apiKey"; state.account = null; state.activeProfile = null; state.connection = null; }
       emit();
     },
 
     async template_action({ request }) {
       const catalog = state.catalog;
       switch (request.action) {
+        case "saveRecipe": {
+          const inherited = catalog.images.find((i) => i.reference === request.source)?.recipe;
+          catalog.active = "portable:" + Date.now();
+          catalog.images.push({ reference: catalog.active, name: request.name, source: null, savedAt: Date.now() / 1000,
+            portable: true, recipe: { tools: request.tools || !!inherited?.tools,
+              packages: [...new Set([...(inherited?.packages ?? []), ...(request.packages ?? [])])].sort() } });
+          break;
+        }
         case "start":
-          catalog.draft = { id: "setup", tag: "draft", name: request.name, prepared: true, tools: request.tools,
+          state.checklist = { steps: steps(false), login: null };
+          catalog.draft = { packages: request.packages ?? [], id: "setup", tag: "draft", name: request.name, prepared: true, tools: request.tools,
             lastOpen: Date.now() / 1000, paused: false, cleanup: false, warning: false };
           break;
+        case "refresh": break;
+        case "cancelLogin": state.checklist.login = null; break;
+        case "signIn":
+          if (!catalog.draft) throw "No draft";
+          catalog.draft.paused = false;
+          state.checklist.steps = state.checklist.steps.map((s) => s.id === request.step ? { ...s, done: true, detail: STEP_DONE[s.id] } : s);
+          break;
+        case "resume":
         case "open": if (catalog.draft) catalog.draft.paused = false; break;
         case "pause": if (catalog.draft) catalog.draft.paused = true; break;
         case "save":
           if (!catalog.draft) throw "No draft";
           catalog.active = "image-" + Date.now();
-          catalog.images.push({ reference: catalog.active, name: catalog.draft.name, source: null, savedAt: Date.now() / 1000 });
+          catalog.images.push({ reference: catalog.active, name: catalog.draft.name, source: null, savedAt: Date.now() / 1000,
+            portable: false, recipe: { tools: catalog.draft.tools, packages: catalog.draft.packages } });
           catalog.draft = null;
           break;
         case "discard": catalog.draft = null; break;
+        case "forget":
+          catalog.images = catalog.images.filter((i) => i.reference !== request.reference);
+          if (catalog.active === request.reference) catalog.active = "";
+          break;
         case "select": catalog.active = request.reference; break;
       }
       emit();
     },
-    async developer_targets() {
-      return state.accounts.flatMap(({ profile }) => {
-        const account = accountId(profile);
-        const active = state.activeProfile && accountId(state.activeProfile) === account;
-        const images = active ? state.catalog.images : workspaces.get(account)?.catalog.images ?? [];
-        return [...images, { name: "Default image", reference: "" }].map(({ name, reference }) =>
-          ({ name, target: { account, reference }, enabled: synced.has(account + "/" + reference) }));
-      });
+    async developer_targets(options) { return choices(options?.includeMachines); },
+    async sync_template({ source, targets, credentials }) {
+      const workspace = (id: string) => {
+        const row = state.accounts.find((a) => accountId(a.profile) === id);
+        if (!row) throw "Choose a connected provider.";
+        return workspaceFor(row.profile);
+      };
+      const image = workspace(source.account).catalog.images.find((i) => i.reference === source.reference);
+      if (!image?.recipe || (credentials && !synced.has(source.account + "/" + source.reference))) throw "Choose a saved profile.";
+      for (const target of targets) {
+        const dest = workspace(target.account).catalog;
+        const reference = image.portable ? image.reference : "portable:" + source.account + "/" + source.reference;
+        dest.images = dest.images.filter((i) => i.reference !== reference);
+        dest.images.push({ ...structuredClone(image), portable: true, reference, source: null });
+        if (credentials) synced.add(target.account + "/" + reference);
+      }
+      emit();
+      return targets.length;
     },
-    async sync_developer({ targets, settings }) {
+    async sync_developer({ targets, settings, source }) {
+      if (source && !synced.has(source.account + "/" + source.reference)) throw "Choose a saved profile.";
       for (const t of targets) {
+        if (t.machine) continue;
         const id = t.account + "/" + t.reference;
-        if (settings) synced.add(id); else synced.delete(id);
+        if (settings || source) synced.add(id); else synced.delete(id);
       }
       return targets.length;
     },
@@ -439,9 +503,10 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
     async open_preview() {},
     async grow_disk({ id, gib }) { patch(id, { dataDiskGib: gib }); },
 
-    async create_machine({ name, size, template, projects }) {
+    async create_machine({ name, size, template, projects, options }) {
+      template ||= !!options?.template;
       if (state.machines.some((m) => m.name === name)) throw `a machine called "${name}" already exists`;
-      const row = machine({ provider: state.activeProfile?.provider ?? "agent37", id: "", name, size, state: "creating", detail: "Creating the machine…", paired: false, disk: null, github: null });
+      const row = machine({ provider: state.activeProfile?.provider ?? providers[0].id, id: "", name, size, state: "creating", detail: "Creating the machine…", paired: false, disk: null, github: null });
       state.machines = [...state.machines, row];
       emit();
       const progress = ["Creating the machine…", "Installing T3 Code…", "Starting T3 Code…", "Asking T3 Code to add it…"];
@@ -527,7 +592,7 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
         await wait(2200);
         patch(id, { size, state: "idle", ...idle() });
       } else {
-        patch(id, { size });
+        patch(id, { size, sizeSelected: true });
       }
     },
 
@@ -728,8 +793,9 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
   }
 
   return {
-    async call(cmd, args) {
+    async call(cmd, args, connection) {
       await wait(120);
+      if (connection && connection !== state.connection) throw "The connection changed. Choose the machine or template again.";
       return (handlers[cmd] as (a: typeof args) => Promise<never>)(args);
     },
     async subscribe(cb) {

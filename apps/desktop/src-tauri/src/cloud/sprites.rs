@@ -32,7 +32,10 @@ fn parse(v: &Value) -> Result<Instance> {
             labels[key] = json!(value);
         }
     }
-    machine(field(v, "name")?, status, &labels)
+    let mut vm = machine(field(v, "name")?, status, &labels)?;
+    vm.resources.cpu = v["config"]["max_cpus"].as_u64().unwrap_or_default() as u32;
+    vm.resources.memory = v["config"]["max_ram_gb"].as_f64().unwrap_or_default() as u32;
+    Ok(vm)
 }
 
 fn events(wire: &[u8]) -> Result<Option<Value>> {
@@ -58,6 +61,9 @@ fn cost(bucket: &Value) -> Result<f64> {
 
 #[async_trait]
 impl CloudProvider for Client {
+    fn uses_tag_as_id(&self) -> bool {
+        true
+    }
     fn id(&self) -> ProviderId {
         ProviderId::Sprites
     }
@@ -100,7 +106,8 @@ impl CloudProvider for Client {
             let path = format!("/sprites/{}", segment(m.tag)?);
             let update = self.api.request(reqwest::Method::PUT, &path).json(&json!({
                 "labels":[format!("app={}",m.app), format!("machine={}",m.tag)],"url_settings":{"auth":"sprite"},
-                "config":{"auto_idle":"suspend","idle_timeout_ms":30000},
+                "config":{"auto_idle":"suspend","idle_timeout_ms":30000,
+                    "max_cpus":m.resources.cpu,"max_ram_gb":m.resources.memory},
                 "services":{"http":{"endpoint":{"port":GATEWAY,"protocol":"http"}}}
             }));
             let vm = parse(&http::json(update).await?)?;
@@ -112,7 +119,8 @@ impl CloudProvider for Client {
         }
         let v = http::json(self.api.post("/sprites").json(&json!({
             "name":m.tag, "labels":[format!("app={}",m.app), format!("machine={}",m.tag)], "start":true,
-            "config":{"auto_idle":"suspend","idle_timeout_ms":30000},
+            "config":{"auto_idle":"suspend","idle_timeout_ms":30000,
+                    "max_cpus":m.resources.cpu,"max_ram_gb":m.resources.memory},
             "url_settings":{"auth":"sprite"}, "services":{"http":{"endpoint":{"port":GATEWAY,"protocol":"http"}}}
         })))
         .await?;
@@ -130,6 +138,28 @@ impl CloudProvider for Client {
 
     async fn sleep(&self, id: &str) -> Result<()> {
         self.transition(id, "suspend").await
+    }
+
+    async fn resize(&self, id: &str, to: &Resize) -> Result<Resized> {
+        let (cpu, memory) = compute_shape(to)?;
+        let path = format!("/sprites/{}", segment(id)?);
+        let update =
+            self.api.request(reqwest::Method::PUT, &path).json(&json!({"config":{"max_cpus":cpu,"max_ram_gb":memory}}));
+        let vm = parse(&http::json(update).await?)?;
+        ensure!(
+            vm.id == id && vm.resources.cpu == cpu && vm.resources.memory == memory,
+            "Sprites did not confirm the new resources."
+        );
+        // A cold start applies the new host allocation. Wait for the stop
+        // result before restarting and keep the filesystem intact.
+        let stop = self.api.post(&format!("{path}/stop")).json(&json!({"cold":true}));
+        events(&http::bytes(stop).await?)?;
+        wait_stopped(self, id).await?;
+        Ok(Resized { ack: self.start(id).await?, still_updating: true })
+    }
+
+    fn retain_snapshot_source(&self) -> bool {
+        true
     }
 
     async fn snapshot(&self, id: &str, name: &str) -> Result<String> {

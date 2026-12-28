@@ -1,3 +1,4 @@
+import { Button } from "./ui/button";
 import { useSyncExternalStore } from "react";
 import { version } from "../../src-tauri/tauri.conf.json";
 import { updates, type UpdateState } from "../updates";
@@ -39,19 +40,19 @@ export function UpdateCard({ state }: { state: UpdateState }) {
             {phase === "restart" && <p role="alert" className="hint">
               Update installed. Relaunch or quit and reopen the app to finish.
             </p>}
-            <button className="btn btn-primary" disabled={busy} aria-busy={busy} onClick={() => updates.install()}>
+            <Button size="compact" disabled={busy} aria-busy={busy} onClick={() => updates.install()}>
               {phase === "downloading" ? (state.percent == null ? "Downloading…" : `Downloading ${state.percent}%`) :
                 phase === "installing" ? "Installing…" : phase === "relaunching" ? "Relaunching…" :
                 phase === "restart" ? "Relaunch" : "Install & Relaunch"}
-            </button>
+            </Button>
           </>
         ) : (
           <>
             <div className="foot-row">
               <span className="line-main">Version {version}</span>
-              <button className="btn btn-sm btn-outline" disabled={phase === "checking"} onClick={() => updates.check()}>
+              <Button variant="outline" size="compact" disabled={phase === "checking"} onClick={() => updates.check()}>
                 {phase === "checking" ? "Checking…" : "Check for updates"}
-              </button>
+              </Button>
             </div>
             {phase === "current" && <span role="status" className="hint">You’re up to date.</span>}
             {phase === "unavailable" && <span role="status" className="hint">

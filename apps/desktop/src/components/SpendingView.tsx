@@ -1,5 +1,8 @@
+import { Button } from "./ui/button";
+import { Input } from "./ui/input";
+import { Switch } from "./ui/switch";
 import { useState, type FormEvent } from "react";
-import { call, errorText } from "../api";
+import { useAccountCall, errorText } from "../api";
 import { costSource, currentProvider } from "../cloud";
 import { money } from "../machine";
 import type { Settings, UiState } from "../types";
@@ -12,7 +15,7 @@ function Amount({ label, amount, onChange, rate }: {
   return (
     <label className="line">
       <span className="line-main">{label}</span>
-      <span className="amount">$<input className="input" type="number" inputMode="decimal" placeholder={rate ? "Rate" : "No cap"}
+      <span className="amount">$<Input nativeInput size="compact" type="number" inputMode="decimal" placeholder={rate ? "Rate" : "No cap"}
         min={rate ? 0.000001 : 0.01} max={1000000} step={rate ? "any" : "0.01"} defaultValue={amount ?? ""}
         onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)} /></span>
     </label>
@@ -20,6 +23,7 @@ function Amount({ label, amount, onChange, rate }: {
 }
 
 export function SpendingView({ state, onBack }: { state: UiState; onBack: () => void }) {
+  const call = useAccountCall();
   const p = currentProvider(state);
   const caps = p.capabilities;
   const [settings, set] = useState(state.settings);
@@ -47,26 +51,26 @@ export function SpendingView({ state, onBack }: { state: UiState; onBack: () => 
   const machines = state.machines.filter((m) => m.id && m.state !== "missing");
   return (
     <form className="view" onSubmit={submit}>
-      <SubHeader title={caps.autoSleep ? "Sleep and spending" : "Spending"} onBack={onBack} />
+      <SubHeader title="Sleep and spending" onBack={onBack} />
       <div className="view-body">
-        {caps.autoSleep && <section className="section">
+        <section className="section">
           <h2 className="section-title">Auto sleep</h2>
           <div className="card group">
             <label className="line">
               <span className="line-main">When idle for</span>
-              <input type="number" className="input idle-minutes" required min={1} max={1440} defaultValue={settings.idleMinutes}
+              <Input nativeInput size="compact" type="number" className="idle-minutes" required min={1} max={1440} defaultValue={settings.idleMinutes}
                 onChange={(e) => change({ idleMinutes: Number(e.target.value) })} />
               min
             </label>
             <label className="line is-toggle">
               <span className="line-text"><span className="line-title">Sleep during rate limits</span>
                 <span className="hint">After 30 seconds if no other agent is working.</span></span>
-              <input type="checkbox" role="switch" className="switch" checked={settings.sleepOnLimit}
-                onChange={(e) => change({ sleepOnLimit: e.target.checked })} />
+              <Switch size="sm" checked={settings.sleepOnLimit}
+                onCheckedChange={(checked) => change({ sleepOnLimit: checked })} />
             </label>
           </div>
           <p className="hint">{p.idleCost}</p>
-        </section>}
+        </section>
         <section className="section">
           <h2 className="section-title">{p.name} · Monthly spending</h2>
           <div className="card group">
@@ -84,13 +88,12 @@ export function SpendingView({ state, onBack }: { state: UiState; onBack: () => 
         <p className="hint">
           {caps.nativeSpendLimit && "Sprites also enforces each machine limit at list price and can stop ongoing work. "}
           {state.appName} blocks new starts at the account limit and blocks wakes at either limit.
-          {" "}{caps.autoSleep ? "It pauses idle machines while this app is running. Active work and storage can still incur charges." :
-            "This provider cannot pause. Running resources can keep billing."}
+          {" "}It pauses idle machines while this app is running. Active work and storage can still incur charges.
         </p>
       </div>
       <div className="view-foot">
         {error && <p className="hint is-error" role="alert">{error}</p>}
-        <button className="btn btn-lg btn-primary" disabled={busy} type="submit">{busy ? <><Spinner /> Saving…</> : "Save settings"}</button>
+        <Button disabled={busy} type="submit">{busy ? <><Spinner /> Saving…</> : "Save settings"}</Button>
       </div>
     </form>
   );

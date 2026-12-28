@@ -137,7 +137,7 @@ button.row-name {
   gap: 10px;
   padding: 0 10px 24px;
 }
-.empty .btn-lg {
+.empty [data-slot="button"] {
   margin-top: 6px;
 }
 

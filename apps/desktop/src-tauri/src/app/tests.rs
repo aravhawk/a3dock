@@ -153,6 +153,7 @@ fn record(id: &str, port: u16) -> crate::store::Machine {
         next_due_at: None,
         connect: false,
         from_template: false,
+        size_selected: true,
         github: None,
     }
 }
@@ -225,11 +226,11 @@ async fn a_key_for_another_workspace_is_refused_unless_confirmed() {
     let workspace_b = FakeAgent37::start().await;
     let a_machine = vm(&workspace_a, json!({"app": "a3dock"}));
     let tracked = vec!["deleted000".to_owned(), a_machine.clone()];
-    let e = check_new_key(&workspace_b.client(), &tracked, false).await.unwrap_err();
+    let e = check_provider(&workspace_b.client().into(), &tracked, false).await.unwrap_err();
     assert!(e.to_string().starts_with(OTHER_WORKSPACE), "{e}");
-    check_new_key(&workspace_b.client(), &tracked, true).await.unwrap();
-    check_new_key(&workspace_a.client(), &tracked, false).await.unwrap();
-    check_new_key(&workspace_b.client(), &[], false).await.unwrap();
+    check_provider(&workspace_b.client().into(), &tracked, true).await.unwrap();
+    check_provider(&workspace_a.client().into(), &tracked, false).await.unwrap();
+    check_provider(&workspace_b.client().into(), &[], false).await.unwrap();
     assert_ne!(key_id("sk_live_a"), key_id("sk_live_b"));
     assert!(!key_id("sk_live_a").contains("sk_live"));
 }

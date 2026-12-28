@@ -43,6 +43,8 @@ test("onboarding and Add provider offer the same ten providers without accepting
     const html = render(<ProviderPicker state={state} onBack={onBack} />);
     expect(html.match(/type="radio"/g)).toHaveLength(10);
     expect(html).not.toContain('type="password"');
+    expect(html.match(/aria-checked="false"/g)).toHaveLength(10);
+    expect(html).not.toMatch(/\s(?:checked|data-checked)(?:\s|=|>)/);
     for (const id of ["agent37", "boat", "instabox", "daytona", "e2b", "sprites", "blaxel", "modal", "vercel", "ssh"]) {
       expect(html).toContain('value="' + id + '"');
     }
@@ -104,19 +106,91 @@ for (const p of providers) describe(p.name, () => {
     expect(costSource(state)).toBe(!caps.billingAndCost ? null : ["sprites", "instabox"].includes(p.id) ? "estimated" : "billed");
     const html = render(<SettingsView state={state} onShow={noop} onSave={done} onAddMcp={done}
       onBaseEnv={noop} onDeleteTemplate={done} onSignOut={done} onQuit={noop} onBack={noop} />);
-    expect(html.includes("Agent37 account")).toBe(!!caps.wallet);
+    for (const other of providers) {
+      expect(html.includes(other.name + " account")).toBe(other.id === p.id);
+    }
+    expect(html).toContain(p.name + " account");
+    expect(html).toContain("Monthly budget left");
+    expect(html.includes("Wallet balance")).toBe(!!caps.wallet);
+    expect(powerAction(machine)?.cmd).toBe("wake_machine");
+    expect(menu.some((a) => "cmd" in a && a.cmd === "open_terminal")).toBeTrue();
+    expect(menu.some((a) => "cmd" in a && a.cmd === "resize_machine")).toBeTrue();
+    expect(spending).toContain("Sleep during rate limits");
     expect(html.includes(">Templates<")).toBe(!!caps.templateBuilder);
     expect(html).toContain("Sync credentials and keys");
   });
   test("launch only offers the provider's supported environment controls", () => {
     const html = render(<NewMachine state={state} onBack={noop} onCreate={noop} />);
-    expect(html.includes("Start from my base env")).toBe(p.id === "agent37");
+    expect(html).not.toContain("Start from my base env");
+    expect(html).toContain("Provider default");
+    expect(html).toContain("Web development");
+    expect(html).toContain("Use another image");
+    expect(html.match(/name="size"/g)).toHaveLength(2);
+    expect(html.includes("$0.015/h")).toBe(p.id === "agent37");
+    if (!caps.billingAndCost) {
+      const estimate = { ...state, settings: { ...state.settings, hourlyRate: 0.21 } };
+      expect(render(<NewMachine state={estimate} onBack={noop} onCreate={noop} />)).toContain("≈$0.21/h");
+    }
+    expect(html).toContain('data-slot="input-control"');
+    expect(html).toContain('data-slot="badge"');
+    expect(html).toContain('data-slot="button"');
     expect(html.includes("Org Secrets")).toBe(p.id === "instabox");
     expect(html.includes("visible in your workspace")).toBe(p.id === "instabox");
     expect(html.includes("CPU only")).toBe(p.id === "modal");
     expect(html.includes("Web development")).toBe(!!caps.templateBuilder);
-    expect(html.includes("Attach host")).toBe(p.id === "ssh");
+    expect(html).not.toContain("Attach host");
+    expect(html).toContain("Create machine");
   });
+  test("all terminal modes, sign-in steps and synced templates are available", async () => {
+    const details = render(<MachineDetails state={state} machine={state.machines[0]} pending={null} deleteError={null}
+      pickProject={false} onBack={noop} onAction={noop} onLogin={noop} onCancelLogin={noop}
+      onAddProject={noop} onDismissDeleteError={noop} onError={noop} />);
+    for (const label of ["Open terminal", "Attach", "Command", "Logs", "Diagnostics", "Auto sleep", "Size and delete"]) {
+      expect(details).toContain(label);
+    }
+    expect(details).toContain('role="tablist"');
+    const { call } = mockBackend(new URLSearchParams({ provider: p.id }));
+    await call("template_action", { request: { action: "start", name: "Workspace", source: "", tools: true, packages: ["jq"] } });
+    const draft = await call("get_state", undefined);
+    const view = render(<TemplatesView state={draft} onBack={noop} onSync={noop} />);
+    for (const step of ["github", "ssh", "claude", "codex"] as const) {
+      const label = draft.checklist.steps.find((s) => s.id === step)?.label;
+      expect(label).toBeTruthy();
+      expect(view).toContain(label!);
+      await call("template_action", { request: { action: "signIn", step } });
+    }
+    expect((await call("get_state", undefined)).checklist.steps.filter((s) => s.done)).toHaveLength(4);
+    await call("template_action", { request: { action: "pause" } });
+    expect((await call("get_state", undefined)).catalog.draft?.paused).toBeTrue();
+    await call("template_action", { request: { action: "resume" } });
+    await call("template_action", { request: { action: "save" } });
+    const saved = await call("get_state", undefined);
+    expect(saved.catalog.images[0].recipe).toEqual({ tools: true, packages: ["jq"] });
+    const templates = render(<TemplatesView state={saved} onBack={noop} onSync={noop} />);
+    expect(templates).toContain("Sync template across accounts");
+    expect(templates).toContain("Portable template");
+    await call("template_action", { request: { action: "saveRecipe", name: "Build", source: saved.catalog.active,
+      tools: false, packages: ["git"] } });
+    const portable = await call("get_state", undefined);
+    expect(portable.catalog.draft).toBeNull();
+    expect(portable.catalog.images[1].recipe).toEqual({ tools: true, packages: ["git", "jq"] });
+    expect(portable.catalog.images[1].portable).toBeTrue();
+    expect(render(<NewMachine state={portable} onCreate={noop} onBack={noop} />)).toContain("Local base image");
+  });
+});
+
+test("compatible endpoints without native snapshots can save and sync portable templates", () => {
+  const state = preview("provider=e2b&accounts=ssh&template=1");
+  const provider = providers.find((p) => p.id === "e2b")!;
+  state.activeProvider = { ...provider, name: "Minitap Machines",
+    capabilities: { ...provider.capabilities, templateBuilder: false } };
+  const settings = render(<SettingsView state={state} onShow={noop} onSave={done} onAddMcp={done}
+    onBaseEnv={noop} onDeleteTemplate={done} onSignOut={done} onQuit={noop} onBack={noop} />);
+  expect(settings).toContain(">Templates<");
+  const panel = render(<TemplatesView state={state} onBack={noop} onSync={noop} />);
+  expect(panel).toContain("Save portable template");
+  expect(panel).toContain("Sync template across accounts");
+  expect(panel).not.toContain("Creates a billable setup machine");
 });
 
 test("changing the active account keeps drafts, images and destination settings separate", async () => {
@@ -138,5 +212,50 @@ test("changing the active account keeps drafts, images and destination settings 
   expect((await call("developer_targets", undefined)).filter((t) => t.enabled).map((t) => t.target)).toEqual(selected);
   await call("select_account", { id: "instabox/default" });
   expect((await call("get_state", undefined)).catalog.images.map((i) => i.name)).toEqual(["Web development", "Rust tools"]);
-  expect(render(<DeveloperView onBack={noop} />)).not.toContain('checked=""');
+  const initial = render(<DeveloperView onBack={noop} />);
+  // Base UI emits data-unchecked="" for unchecked choices. Check the
+  // actual native and ARIA states, including the hidden form controls.
+  expect(initial.match(/aria-checked="false"/g)).toHaveLength(6);
+  expect(initial).not.toMatch(/\s(?:checked|data-checked)(?:\s|=|>)/);
+  expect(initial).not.toContain('aria-checked="true"');
+});
+
+for (const origin of providers) test(`${origin.name} can sync one selected profile and recipe to the other nine accounts without switching defaults`, async () => {
+  const ids = [origin.id, ...providers.map((p) => p.id).filter((id) => id !== origin.id)];
+  const { call } = mockBackend(new URLSearchParams({ provider: ids[0], accounts: ids.slice(1).join(","), template: "1" }));
+  const choices = await call("developer_targets", { includeMachines: true });
+  const source = choices.find((c) => c.target.reference === "sample")!.target;
+  expect(choices.some((c) => c.target.machine)).toBeTrue();
+  const targets = choices.filter((c) => !c.target.machine && c.target.account !== source.account).map((c) => c.target);
+  expect(targets).toHaveLength(9);
+  const settings = { claudeKey: "", codexKey: "", githubToken: "", gitName: "J", gitEmail: "j@example.invalid", publicKey: "", signCommits: true };
+  expect(await call("sync_developer", { targets: [source], settings })).toBe(1);
+  for (let i = 0; i < 2; i++) {
+    expect(await call("sync_template", { source, targets, credentials: true })).toBe(9);
+  }
+  const enrolled = await call("developer_targets", undefined);
+  expect(enrolled.filter((c) => c.enabled)).toHaveLength(10);
+  expect(await call("sync_developer", { source, targets, settings: null })).toBe(9);
+  for (const t of targets) {
+    await call("select_account", { id: t.account });
+    const { catalog } = await call("get_state", undefined);
+    expect(catalog.active).toBe("");
+    expect(catalog.images).toHaveLength(1);
+    expect(catalog.images[0].portable).toBeTrue();
+    expect(catalog.images[0].source).toBeNull();
+    expect(catalog.images[0].reference).not.toBe(source.reference);
+    expect(catalog.images[0].recipe).toEqual({ tools: true, packages: ["jq"] });
+  }
+});
+
+test("delayed machine commands cannot use the account selected after rendering", async () => {
+  const backend = mockBackend(new URLSearchParams("provider=boat&accounts=modal&machines=1"));
+  const before = await backend.call("get_state", undefined);
+  await backend.call("select_account", { id: "modal/default" });
+  const after = await backend.call("get_state", undefined);
+  expect(before.connection).toBeTruthy();
+  expect(before.connection).not.toBe(after.connection);
+  await expect(backend.call("create_machine", { name: "stale", size: "small", template: false }, before.connection!))
+    .rejects.toContain("connection changed");
+  expect((await backend.call("get_state", undefined)).machines).toEqual(after.machines);
 });

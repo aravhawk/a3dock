@@ -41,6 +41,12 @@ case "$1" in
     flock -w 2 9 || { echo 'Close the template terminal tab, then save again.' >&2; exit 1; }
     stop_gateway
     rm -f template.json template.mjs template.sh terminal.sock terminal.attached
+    rm -rf -- "$dir/jobs"
+    rm -f -- /root/.bash_history /root/.zsh_history /root/.sh_history /root/.node_repl_history /root/.python_history
+    [ ! -e /root/.t3 ] && [ ! -e "$dir/config.json" ] || {
+      echo 'A setup machine must not contain a paired T3 installation.' >&2
+      exit 1
+    }
     ;;
   *) exit 2 ;;
 esac

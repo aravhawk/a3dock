@@ -1,3 +1,5 @@
+import { Button, InlineButton } from "./ui/button";
+import { Badge } from "./ui/badge";
 import type { Provider } from "../cloud";
 import { money } from "../machine";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -80,7 +82,7 @@ export function MachineRow({
             ) : (
               <span className="row-name">{m.name}</span>
             )}
-            <span className="badge provider-badge">{m.provider === "ssh" ? "SSH" : provider.name}</span>
+            <Badge size="sm" variant="outline" className="provider-badge">{provider.name}</Badge>
             {m.monthCost != null && <span className="row-cost" title="This month">
               {provider.capabilities.estimatedCost || !provider.capabilities.billingAndCost ? "≈" : ""}{money(m.monthCost)}
             </span>}
@@ -95,12 +97,12 @@ export function MachineRow({
               <Spinner /> {pending}
             </span>
           ) : primary ? (
-            <button
-              className={`btn btn-sm ${armed ? "btn-danger" : primary.solid ? "btn-primary" : "btn-outline"}`}
+            <Button
+              size="compact" variant={armed ? "destructive" : primary.solid ? "default" : "outline"}
               onClick={runPrimary}
             >
               {armed ? "Confirm" : primary.label}
-            </button>
+            </Button>
           ) : null}
           {m.id && !pending ? <RowMenu machine={m} actions={extra} onAction={menuAction} /> : null}
         </div>
@@ -118,9 +120,9 @@ export function MachineRow({
         <div className="note is-danger is-block" role="alert">
           <span className="note-text">Couldn't wake: {m.wakeError}</span>
           <div className="note-actions">
-            <button className="btn btn-xs btn-outline" disabled={!!pending} onClick={() => onAction(ACTIONS.retry)}>
+            <Button variant="outline" size="xs" disabled={!!pending} onClick={() => onAction(ACTIONS.retry)}>
               {ACTIONS.retry.label}
-            </button>
+            </Button>
           </div>
         </div>
       ) : null}
@@ -132,9 +134,9 @@ export function MachineRow({
               <AgentName name={m.login.name} /> sign-in · {loginStep(m.login)}
             </span>
             {canCancelLogin(m.login) ? (
-              <button className="btn btn-link" onClick={onCancelLogin}>
+              <InlineButton onClick={onCancelLogin}>
                 Cancel
-              </button>
+              </InlineButton>
             ) : null}
           </div>
           {m.login.code ? <DeviceCode code={m.login.code} /> : null}
@@ -151,18 +153,18 @@ export function MachineRow({
             )}
           </span>
           {toSignIn.map((agent) => (
-            <button key={agent.instanceId} className="btn btn-link" disabled={!!pending} onClick={() => onLogin(signInTo(agent))}>
+            <InlineButton key={agent.instanceId} disabled={!!pending} onClick={() => onLogin(signInTo(agent))}>
               {toSignIn.length > 1 ? <AgentName name={agent.name} /> : "Sign in"}
-            </button>
+            </InlineButton>
           ))}
         </div>
       ) : null}
       {needsProject(m) && onOpen ? (
         <div className="note">
           <span className="note-text">No projects yet</span>
-          <button className="btn btn-link" onClick={() => onOpen(true)}>
+          <InlineButton onClick={() => onOpen(true)}>
             Add one
-          </button>
+          </InlineButton>
         </div>
       ) : null}
       {m.projects
@@ -238,16 +240,16 @@ function RowMenu({ machine, actions, onAction }: { machine: MachineView; actions
 
   return (
     <>
-      <button
+      <Button
         ref={button}
-        className={`btn btn-icon btn-sm btn-ghost${open ? " is-open" : ""}`}
+        size="icon-sm" variant="ghost-muted" data-pressed={open || undefined}
         aria-label={`More for ${machine.name}`}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
       >
         <Icon name="more" />
-      </button>
+      </Button>
       {open ? (
         <div
           ref={menu}
@@ -270,7 +272,7 @@ function RowMenu({ machine, actions, onAction }: { machine: MachineView; actions
             className={`menu-item danger${confirm ? " is-armed" : ""}`}
             onClick={() => (confirm ? choose(ACTIONS.del) : setConfirm(true))}
           >
-            {machine.provider === "ssh" ? (confirm ? "Confirm detach" : "Detach host…") : confirm ? "Click again to delete forever" : "Delete machine…"}
+            {machine.detachOnly ? (confirm ? "Confirm detach" : "Detach host…") : confirm ? "Click again to delete forever" : "Delete machine…"}
           </button>
         </div>
       ) : null}

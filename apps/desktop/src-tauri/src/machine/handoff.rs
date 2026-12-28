@@ -1,7 +1,7 @@
 //! Check out the selected project's current commit in a fresh T3 clone. Usually
 //! the clone already has it. Send unpushed commits in an incremental Git bundle
 //! directly to the user's machine without pushing a branch to a shared origin.
-use crate::{agent37::shell_quote, process::command, proxy::auth::random_token};
+use crate::{cloud::shell_quote, process::command, proxy::auth::random_token};
 use anyhow::{Context, Result, ensure};
 use std::process::Stdio;
 use tokio::io::AsyncReadExt;

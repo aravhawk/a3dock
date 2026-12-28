@@ -5,15 +5,17 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Profile {
     pub provider: ProviderId,
     #[serde(default = "default_account")]
     pub account: String,
     /// An E2B-compatible control plane. Never reuse a stored key for a changed origin.
+    #[serde(default)]
     pub endpoint: String,
     /// Vercel project id, Blaxel workspace, or the user's trusted SSH host alias.
+    #[serde(default)]
     pub workspace: String,
 }
 
@@ -23,17 +25,26 @@ fn default_account() -> String {
 
 impl Profile {
     pub fn legacy() -> Self {
-        Self { account: default_account(), ..Self::default() }
+        Self {
+            provider: ProviderId::Agent37,
+            account: default_account(),
+            endpoint: String::new(),
+            workspace: String::new(),
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
-        let slug =
-            |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c));
+        let slug = |s: &str| {
+            !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        };
         ensure!(
             slug(&self.account) && self.account == self.account.to_ascii_lowercase(),
             "Use lowercase letters, numbers, _ or - for the account name."
         );
-        ensure!(self.endpoint.is_empty() || self.provider == ProviderId::E2b, "This provider has a fixed API endpoint.");
+        ensure!(
+            self.endpoint.is_empty() || self.provider == ProviderId::E2b,
+            "This provider has a fixed API endpoint."
+        );
         if !self.endpoint.is_empty() {
             super::http::origin(&self.endpoint)?;
         }
@@ -50,6 +61,17 @@ impl Profile {
             _ => ensure!(self.workspace.is_empty(), "Unexpected workspace."),
         }
         Ok(())
+    }
+
+    /// A refresh of the same OAuth login preserves template enrollment. For
+    /// host aliases no provider key ever enters the app.
+    pub fn credential_id(&self, credential: &str) -> String {
+        let identity = match self.provider {
+            ProviderId::Ssh => self.workspace.clone(),
+            ProviderId::Instabox => super::oauth::identity(credential),
+            _ => credential.to_owned(),
+        };
+        crate::app::key_id(&identity)
     }
 
     pub fn id(&self) -> String {

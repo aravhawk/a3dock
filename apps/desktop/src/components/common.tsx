@@ -1,3 +1,4 @@
+import { Button } from "./ui/button";
 import { createContext, useContext, useEffect, useReducer, useState, type ReactNode } from "react";
 import { call, errorText } from "../api";
 import { STATE_LABELS, timeLeft } from "../machine";
@@ -106,12 +107,12 @@ export function Confirm({
     <div className="confirm" role="alertdialog" aria-label={action}>
       <p>{children}</p>
       <div className="confirm-actions">
-        <button type="button" className="btn btn-sm btn-outline" onClick={onCancel} autoFocus>
+        <Button type="button" variant="outline" size="compact" onClick={onCancel} autoFocus>
           {cancel}
-        </button>
-        <button type="button" className={`btn btn-sm ${danger ? "btn-danger" : "btn-primary"}`} onClick={onAction}>
+        </Button>
+        <Button type="button" size="compact" variant={danger ? "destructive" : "default"} onClick={onAction}>
           {action}
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -133,12 +134,12 @@ export function DeleteErrorNote({
     <div className="note is-danger is-block" role="alert">
       <span className="note-text">{error}</span>
       <div className="note-actions">
-        <button className="btn btn-xs btn-danger-outline" disabled={busy} onClick={onDeleteAnyway}>
+        <Button variant="destructive-outline" size="xs" disabled={busy} onClick={onDeleteAnyway}>
           Delete anyway
-        </button>
-        <button className="btn btn-xs btn-ghost" onClick={onKeep}>
+        </Button>
+        <Button variant="ghost-muted" size="xs" onClick={onKeep}>
           Keep
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -180,10 +181,10 @@ export function DeviceCode({ code }: { code: string }) {
   return (
     <div className="code">
       <code className="code-value selectable">{code}</code>
-      <button type="button" className="btn btn-sm btn-outline" onClick={copy}>
+      <Button type="button" variant="outline" size="compact" onClick={copy}>
         <Icon name={copied ? "check" : "copy"} size={13} />
         {copied ? "Copied" : "Copy"}
-      </button>
+      </Button>
     </div>
   );
 }

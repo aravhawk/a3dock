@@ -140,7 +140,7 @@
 .more summary .muted {
   font-size: 12px;
 }
-.more[open] summary .icon {
+.more[open] summary .icon:last-child {
   transform: rotate(180deg);
 }
 

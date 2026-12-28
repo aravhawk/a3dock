@@ -103,6 +103,14 @@ impl Fleet {
         state.apps.get(id).cloned().context("Connect this provider account in Settings first.")
     }
 
+    /// Reject delayed actions from a previous selection or a replaced credential,
+    /// even when both providers use the same machine ID.
+    pub fn connected(&self, connection: &str) -> Result<Arc<App>> {
+        let app = self.app(None)?;
+        ensure!(app.connection == connection, "The connection changed. Choose the machine or template again.");
+        Ok(app)
+    }
+
     pub fn insert(&self, profile: &Profile, app: Arc<App>) {
         self.running.lock().unwrap().apps.insert(profile.id(), app);
     }

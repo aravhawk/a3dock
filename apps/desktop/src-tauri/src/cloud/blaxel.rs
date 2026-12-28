@@ -71,8 +71,15 @@ impl Client {
 
 #[async_trait]
 impl CloudProvider for Client {
+    fn uses_tag_as_id(&self) -> bool {
+        true
+    }
     fn id(&self) -> ProviderId {
         ProviderId::Blaxel
+    }
+
+    fn standby_ready(&self) -> bool {
+        true
     }
 
     async fn instances(&self) -> Result<Vec<Instance>> {

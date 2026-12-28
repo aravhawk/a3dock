@@ -55,7 +55,7 @@ impl Agent37Error {
         self.code.is_none() && matches!(self.status, 502..=504)
     }
 
-    fn plain(&self) -> String {
+    pub(crate) fn plain(&self) -> String {
         let thing = || {
             if self.op.contains("/templates") {
                 "base environment"
@@ -159,30 +159,15 @@ pub fn is_network(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some())
 }
 
-/// An error as the user reads it: the context around it as is, then Agent37's refusal or the
-/// network failure in plain words, without the transport's own layers.
+/// Native setup has already identified the service. Shared operations use cloud::plain.
 pub fn plain(e: &anyhow::Error) -> String {
-    let mut parts = Vec::new();
-    for cause in e.chain() {
-        if let Some(r) = cause.downcast_ref::<Agent37Error>() {
-            parts.push(r.plain());
-            break;
+    crate::cloud::error::format_error(e, |network| {
+        if network.is_timeout() {
+            "Agent37 took too long to answer. Check your internet connection and try again."
+        } else {
+            "Can't reach Agent37. Check your internet connection."
         }
-        if let Some(r) = cause.downcast_ref::<reqwest::Error>() {
-            parts.push(network_plain(r).to_owned());
-            break;
-        }
-        parts.push(cause.to_string());
-    }
-    parts.join(": ")
-}
-
-fn network_plain(e: &reqwest::Error) -> &'static str {
-    if e.is_timeout() {
-        "Agent37 took too long to answer. Check your internet connection and try again."
-    } else {
-        "Can't reach Agent37. Check your internet connection."
-    }
+    })
 }
 
 #[cfg(test)]

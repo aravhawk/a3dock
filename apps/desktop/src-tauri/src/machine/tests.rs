@@ -263,6 +263,7 @@ pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str,
         next_due_at: None,
         connect: false,
         from_template: false,
+        size_selected: true,
         github: None,
     };
     let machine = Arc::new(MachineRuntime::new(shared, record, dir.join("machine")));
@@ -595,6 +596,20 @@ async fn resizing_wakes_a_sleeping_machine_first() {
     assert!(h.machine.resizing().is_none());
 }
 
+#[tokio::test]
+async fn old_placeholder_sizes_do_not_trigger_a_resize_after_upgrade() {
+    let h = harness("resize-upgrade", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    h.machine.update_record(|m| {
+        m.size_selected = false;
+        m.size = "large".into();
+    });
+    h.machine.maintain(&serde_json::from_value(status("active", false)).unwrap()).await;
+    assert!(!h.called("resize"));
+    h.machine.resize("large").await.unwrap();
+    assert!(h.machine.record().size_selected);
+    assert_eq!(h.fake.instance(&h.machine.id()).unwrap().resources.cpu, 4);
+}
+
 /// A working machine, or one where an agent waits on the user, is resized once it next goes
 /// idle, never mid-turn.
 #[tokio::test]
@@ -608,6 +623,9 @@ async fn a_resize_waits_for_an_idle_machine() {
     waiting["waitingThreads"] = 1.into();
     h.machine.maintain(&serde_json::from_value(waiting).unwrap()).await;
     assert!(!h.called("resize"), "an approval waits there");
+    h.machine.maintain(&serde_json::from_value(status("active", false)).unwrap()).await;
+    assert!(!h.called("resize"), "the fresh status under the wake lock still reports work");
+    h.set_status(status("active", false));
     h.machine.maintain(&serde_json::from_value(status("active", false)).unwrap()).await;
     assert!(h.called("resize"));
     assert_eq!(h.fake.instance(&h.machine.id()).unwrap().resources.cpu, 4);
@@ -638,6 +656,18 @@ async fn a_refused_resize_is_told_once_and_backs_off() {
     h.machine.resize("large").await.unwrap();
     assert_eq!(resizes(&h), 2);
     assert!(h.notifications().is_empty());
+}
+
+#[tokio::test]
+async fn every_guest_gets_a_desktop_wake_even_if_a_host_alarm_never_fires() {
+    let h = harness("desktop-alarm", Status::Sleeping, "1.0", &provision::revision(), "1.0").await;
+    let due = h.machine.slept_at().unwrap() + chrono::Duration::hours(1);
+    h.machine.update_record(|r| r.next_due_at = Some(due.timestamp_millis()));
+    assert!(!h.machine.wake_due(due - DUE_LEAD - chrono::Duration::seconds(1)));
+    assert!(h.machine.wake_due(due - DUE_LEAD));
+    *h.machine.wake_cron_scheduled.lock().unwrap() = true;
+    assert!(!h.machine.wake_due(due - DUE_LEAD));
+    assert!(h.machine.wake_due(due));
 }
 
 /// A status of a machine nobody has used for `secs`.
@@ -673,6 +703,9 @@ async fn the_disk_grows_while_idle_and_warns_once() {
     assert!(!h.called("resize"), "not right after an action through A3Dock");
     *h.machine.last_user_action.lock().unwrap() = None;
 
+    h.machine.maintain(&st(with_disk(idle_for(150), 9, 10))).await;
+    assert!(!h.called("resize"), "the fresh status reports a recent action");
+    h.set_status(with_disk(idle_for(150), 9, 10));
     h.machine.maintain(&st(with_disk(idle_for(150), 9, 10))).await;
     assert_eq!(h.fake.instance(&id).unwrap().resources.disk, 15);
     assert_eq!(h.machine.power(), Power::Running);

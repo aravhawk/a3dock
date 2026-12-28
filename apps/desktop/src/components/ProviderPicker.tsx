@@ -1,3 +1,7 @@
+import { NativeSelect } from "./ui/native-select";
+import { Radio, RadioGroup } from "./ui/radio-group";
+import { Button, InlineButton } from "./ui/button";
+import { Input } from "./ui/input";
 import { useState, type FormEvent } from "react";
 import { call, errorText } from "../api";
 import {
@@ -12,34 +16,35 @@ import { Header, SubHeader } from "./SubHeader";
 export function ProviderSummary({ provider: p }: { provider: Provider }) {
   const caps = p.capabilities;
   const auth = caps.oauthAuth ? "OAuth or API key" : caps.apiKeyAuth ? "API key" : "SSH config";
-  const images = caps.snapshotsOrBaseEnv ? "Templates" : "Existing host";
   const billing = caps.billingAndCost ? "Usage tracking" : "Manual rate";
   return (
     <div className="provider-summary" aria-live="polite">
       <div className="summary-line"><strong>{p.name}</strong><span>{auth}</span></div>
       <p>{p.wake} · {p.session}</p>
-      <p>{images} · {caps.diskResize ? "Disk resize" : "Fixed disk"} · {billing}</p>
+      <p>Templates · {caps.diskResize ? "Disk resize" : "Managed storage"} · {billing}</p>
       <p>{p.idleCost}</p>
     </div>
   );
 }
 
 export function ProviderMatrix({ list, selected, onSelect }: {
-  list: Provider[]; selected: ProviderId; onSelect: (id: ProviderId) => void;
+  list: Provider[]; selected?: ProviderId; onSelect: (id: ProviderId) => void;
 }) {
   return (
     <fieldset className="provider-matrix" aria-label="Choose a provider">
       <div className="matrix-row matrix-labels" aria-hidden="true">
         <span>Provider</span><span>Sleep</span><span>Session</span>
       </div>
-      {list.map((p) => (
-        <label key={p.id} className={`matrix-row${p.id === selected ? " chosen" : ""}`} title={p.wake + " · " + p.idleCost}>
-          <span><input type="radio" name="provider" value={p.id} checked={p.id === selected} onChange={() => onSelect(p.id)} />
-            {p.id === "ssh" ? "SSH / Hetzner" : p.name}</span>
-          <span>{p.sleep}</span>
-          <span>{p.sessionShort}</span>
-        </label>
-      ))}
+      <RadioGroup name="provider" className="provider-options" value={selected ?? null}
+        onValueChange={(id) => onSelect(id as ProviderId)}>
+        {list.map((p) => (
+          <label key={p.id} className={`matrix-row${p.id === selected ? " chosen" : ""}`} title={p.wake + " · " + p.idleCost}>
+            <span><Radio value={p.id} />{p.id === "ssh" ? "SSH / Hetzner" : p.name}</span>
+            <span>{p.sleep}</span>
+            <span>{p.sessionShort}</span>
+          </label>
+        ))}
+      </RadioGroup>
     </fieldset>
   );
 }
@@ -48,12 +53,12 @@ export function ProviderPicker({ state, onBack, reconnect }: {
   state: UiState; onBack?: () => void; reconnect?: Profile;
 }) {
   const recovery = !onBack && state.setup === "apiKey" ? state.activeProfile : null;
-  const [id, setId] = useState<ProviderId>(reconnect?.provider ?? state.activeProfile?.provider ?? "agent37");
+  const [id, setId] = useState<ProviderId | undefined>(reconnect?.provider ?? recovery?.provider);
   const [entering, setEntering] = useState(!!(reconnect || recovery));
-  const existing = reconnect ?? (id === recovery?.provider ? recovery : undefined);
+  const existing = reconnect ?? (recovery && id === recovery.provider ? recovery : undefined);
   const [error, setError] = useState<string | null>(null);
-  const p = state.providers.find((provider) => provider.id === id)!;
-  if (entering) return (
+  const p = state.providers.find((provider) => provider.id === id);
+  if (entering && p) return (
     <Credentials key={existing ? accountId(existing) : id} state={state} provider={p} reconnect={existing}
       onBack={reconnect && onBack ? onBack : () => setEntering(false)} onConnected={onBack} />
   );
@@ -69,8 +74,8 @@ export function ProviderPicker({ state, onBack, reconnect }: {
         </div>
         <div className="view-foot provider-foot">
           {error && <p role="alert" className="hint is-error">{error}</p>}
-          <ProviderSummary provider={p} />
-          <button className="btn btn-primary btn-lg" onClick={() => setEntering(true)}>{existing ? "Reconnect" : "Connect"} {p.name}</button>
+          {p ? <ProviderSummary provider={p} /> : <p className="hint">Choose a provider to see wake times, storage costs and sign-in options. You can add more accounts later.</p>}
+          <Button disabled={!p} onClick={() => setEntering(true)}>{existing ? "Reconnect" : "Connect"}{p && " " + p.name}</Button>
         </div>
       </div>
     </>
@@ -122,43 +127,43 @@ function Credentials({ state, provider: p, reconnect, onBack, onConnected }: {
       <div className="view-body connection">
         <label className="field">
           <span className="section-title">Account name</span>
-          <input className="input" autoComplete="off" value={profile.account} disabled={waiting || !!reconnect}
+          <Input nativeInput size="compact" autoComplete="off" value={profile.account} disabled={waiting || !!reconnect}
             onChange={(e) => change({ account: e.target.value })} maxLength={64} />
         </label>
         {workspace && <label className="field">
           <span className="section-title">{workspace}</span>
-          <input className="input mono" autoComplete="off" value={profile.workspace} disabled={waiting || !!reconnect}
+          <Input nativeInput size="compact" font="mono" autoComplete="off" value={profile.workspace} disabled={waiting || !!reconnect}
             onChange={(e) => change({ workspace: e.target.value.trim() })} />
         </label>}
         {p.id === "e2b" && <label className="field">
           <span className="section-title">API endpoint</span>
-          <input type="url" className="input mono" value={profile.endpoint} disabled={waiting || !!reconnect}
+          <Input nativeInput size="compact" type="url" font="mono" value={profile.endpoint} disabled={waiting || !!reconnect}
             placeholder="https://api.e2b.app" onChange={(e) => { change({ endpoint: e.target.value.trim() }); setKey(""); }} />
-          {!reconnect && <span className="hint">Leave blank for E2B or use <button type="button" className="btn btn-link"
-            disabled={waiting} onClick={() => { change({ endpoint: "https://api.machines.minitap.ai" }); setKey(""); }}>Minitap Machines</button>.</span>}
+          {!reconnect && <span className="hint">Leave blank for E2B or use <InlineButton type="button"
+            disabled={waiting} onClick={() => { change({ endpoint: "https://api.machines.minitap.ai" }); setKey(""); }}>Minitap Machines</InlineButton>.</span>}
         </label>}
         {p.capabilities.oauthAuth && <label className="field">
           <span className="section-title">Sign-in method</span>
-          <select className="input" value={oauth ? "oauth" : "key"} disabled={waiting}
+          <NativeSelect value={oauth ? "oauth" : "key"} disabled={waiting}
             onChange={(e) => { setKey(""); setError(null); setOauth(e.target.value === "oauth"); }}>
             <option value="key">API key</option><option value="oauth">Sign in with InstaBox</option>
-          </select>
+          </NativeSelect>
         </label>}
         {oauth && !state.oauthClientId && <label className="field">
           <span className="section-title">OAuth client ID</span>
-          <input className="input mono" placeholder="ibapp_…" value={client} disabled={waiting} onChange={(e) => setClient(e.target.value)} />
+          <Input nativeInput size="compact" font="mono" placeholder="ibapp_…" value={client} disabled={waiting} onChange={(e) => setClient(e.target.value)} />
           <span className="hint">Use your registered desktop client ID. You can also connect with a workspace key.</span>
         </label>}
         {p.id === "modal" && <label className="field">
           <span className="section-title">Token ID</span>
-          <input className="input mono" autoComplete="off" value={tokenId} disabled={waiting} onChange={(e) => setTokenId(e.target.value)} />
+          <Input nativeInput size="compact" font="mono" autoComplete="off" value={tokenId} disabled={waiting} onChange={(e) => setTokenId(e.target.value)} />
         </label>}
         {!oauth && !ssh && <div className="field">
           <div className="summary-line">
             <label className="section-title" htmlFor="provider-key">{p.id === "modal" ? "Token secret" : "API key"}</label>
             {(!compatible || minitap) && <ExternalLink href={minitap ? "https://www.minitap.ai/docs/machines/account/api-keys" : p.keyUrl}>Get a key</ExternalLink>}
           </div>
-          <input id="provider-key" className="input mono" type="password" autoFocus autoComplete="off" spellCheck={false}
+          <Input nativeInput size="compact" id="provider-key" font="mono" type="password" autoFocus autoComplete="off" spellCheck={false}
             value={key} disabled={waiting} placeholder="Paste your key" aria-invalid={!!error}
             onChange={(e) => { setKey(e.target.value); setError(null); }} />
         </div>}
@@ -170,19 +175,19 @@ function Credentials({ state, provider: p, reconnect, onBack, onConnected }: {
         <div className="card provider-facts">
           <span>{p.transport}</span>
           {minitap && <span>Paused storage is billed. VMs expire after 30 days paused.</span>}
-          <span>{compatible ? "Named templates only" : p.capabilities.templateBuilder || p.capabilities.baseEnv ? "Custom templates" : "Existing host"} · {p.capabilities.diskResize ? "Disk resize" : "Fixed disk"}</span>
+          <span>{compatible ? "Portable templates and named images" : "Custom templates"} · {p.capabilities.diskResize ? "Disk resize" : "Managed storage"}</span>
           <span>{p.capabilities.billingAndCost ? "Usage tracking" : "Optional hourly estimate"}</span>
         </div>
       </div>
       <div className="view-foot">
         {error && <p className="hint is-error" role="alert">{error}</p>}
-        {error?.startsWith(OTHER_WORKSPACE) && <button type="button" className="btn btn-link" disabled={waiting} onClick={() => void send(true)}>
+        {error?.startsWith(OTHER_WORKSPACE) && <InlineButton type="button" disabled={waiting} onClick={() => void send(true)}>
           Use this key anyway
-        </button>}
-        <button type="submit" className="btn btn-primary btn-lg" disabled={incomplete || waiting}>
+        </InlineButton>}
+        <Button type="submit" disabled={incomplete || waiting}>
           {waiting ? <><Spinner /> {oauth ? "Waiting for approval…" : "Checking connection…"}</> :
             oauth ? "Sign in with InstaBox" : ssh ? "Check SSH connection" : "Verify and connect"}
-        </button>
+        </Button>
       </div>
     </form>
   );

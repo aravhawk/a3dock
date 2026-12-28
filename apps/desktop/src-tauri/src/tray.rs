@@ -4,7 +4,6 @@
 #[path = "tray_accounts.rs"]
 mod accounts;
 use accounts::init;
-use crate::agent37::pricing;
 use crate::cloud::{LaunchOptions, ProviderInfo, ProviderRegistry, Profile};
 use crate::fleet::{AccountView, Fleet};
 use crate::app::{self, App, Costs, MachineView, Setup};
@@ -43,12 +42,14 @@ struct Ui {
     mcp_server: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     tasks: Mutex<std::collections::HashMap<String, Vec<tauri::async_runtime::JoinHandle<()>>>>,
     setup: Mutex<SetupState>,
-    account: Mutex<Option<Account>>,
+    account: Mutex<Option<(String, crate::cloud::Wallet)>>,
     mcp: Mutex<McpStatus>,
     /// No tray to open the panel from, so it is an ordinary window: see `follow_tray_host`.
     windowed: AtomicBool,
     /// One `init` at a time: the startup check and "Check again" must not both build an App.
     init_lock: tokio::sync::Mutex<()>,
+    /// Switching the visible account is safe while applying a profile. Replacing a credential is not.
+    credential_lock: tokio::sync::Mutex<()>,
     /// The state the panel was last sent.
     sent: Mutex<Option<UiState>>,
 }
@@ -81,37 +82,29 @@ struct SetupState {
     busy: bool,
 }
 
-/// The Agent37 wallet.
-#[derive(Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-struct Account {
-    /// Agent37's billing answer names no workspace.
-    workspace: Option<String>,
-    balance: f64,
-    auto_top_up: bool,
-}
-
 #[derive(Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct UiState {
     providers: &'static [ProviderInfo],
     active_profile: Option<Profile>,
+    connection: Option<String>,
     active_provider: Option<&'static ProviderInfo>,
     accounts: Vec<AccountView>,
     oauth_client_id: Option<&'static str>,
     app_name: &'static str,
     setup: Setup,
     setup_busy: bool,
-    account: Option<Account>,
+    account: Option<crate::cloud::Wallet>,
     machines: Vec<MachineView>,
     costs: Costs,
     settings: Settings,
     sizes: Vec<SizeInfo>,
-    disk_monthly_per_gb: f64,
+    disk_monthly_per_gb: Option<f64>,
     template: Option<TemplateView>,
     base_env: Option<BaseEnvView>,
     catalog: crate::templates::Catalog,
     template_busy: bool,
+    checklist: crate::templates::Checklist,
     mcp: McpStatus,
 }
 
@@ -120,35 +113,44 @@ impl Ui {
         self.fleet.app(None).map_err(err)
     }
 
-    fn base_env(&self) -> Result<BaseEnv, String> {
-        self.app()?.base_env().cloned().ok_or_else(|| "This provider uses provider templates.".into())
+    fn connected(&self, connection: &str) -> Res<Arc<App>> {
+        self.fleet.connected(connection).map_err(err)
+    }
+
+    fn base_env(&self, connection: &str) -> Result<BaseEnv, String> {
+        self.connected(connection)?.base_env().cloned().ok_or_else(|| "No earlier setup to resume. Open Templates to start a new one.".into())
     }
 
     fn state(&self) -> UiState {
         let setup = self.setup.lock().unwrap().clone();
-        let app = self.app().ok();
+        let active_profile = self.fleet.active();
+        let app = active_profile.as_ref().and_then(|p| self.fleet.app(Some(&p.id())).ok());
         let (base_env, template) = app.as_ref().and_then(|a| a.base_env()).map(|env| env.view()).unwrap_or_default();
         UiState {
             active_provider: app.as_ref().map(|app| app.provider().info()),
             providers: ProviderRegistry::all(),
-            active_profile: self.fleet.active(),
+            active_profile,
+            connection: app.as_ref().map(|app| app.connection.clone()),
             accounts: self.fleet.accounts(),
             app_name: crate::branding::NAME,
             oauth_client_id: option_env!("INSTABOX_OAUTH_CLIENT_ID"),
             setup: setup.setup,
             setup_busy: setup.busy,
-            account: self.account.lock().unwrap().clone(),
+            account: app.as_ref().and_then(|a| {
+                self.account.lock().unwrap().as_ref().filter(|(id, _)| *id == a.connection).map(|(_, w)| w.clone())
+            }),
             machines: app.as_ref().map(|a| a.views()).unwrap_or_default(),
             costs: app.as_ref().map(|a| a.costs()).unwrap_or_default(),
             settings: Settings {
                 start_at_login: self.fleet.start_at_login(),
                 ..app.as_ref().map(|a| a.settings()).unwrap_or_default()
             },
-            sizes: provision::sizes(),
-            disk_monthly_per_gb: pricing::DISK_USD_PER_GB_MONTH,
+            sizes: provision::sizes_for(app.as_ref().map(|a| a.provider())),
+            disk_monthly_per_gb: app.as_ref().and_then(|a| a.provider().monthly_per_gb()),
             template,
             base_env,
             catalog: app.as_ref().map(|a| a.templates.view()).unwrap_or_default(),
+            checklist: app.as_ref().map(|a| a.templates.checklist()).unwrap_or_default(),
             template_busy: app.as_ref().is_some_and(|a| a.templates.busy()),
             mcp: self.mcp.lock().unwrap().clone(),
         }
@@ -192,17 +194,13 @@ fn update_tray(handle: &AppHandle, state: &UiState) {
 }
 
 async fn refresh_account(handle: &AppHandle, app: &Arc<App>) {
-    let Some(client) = app.provider().agent37() else {
-        return;
-    };
     let ui = handle.state::<Ui>();
-    match client.billing().await {
-        Ok(b) if ui.app().is_ok_and(|current| Arc::ptr_eq(&current, app)) => {
-            let auto_top_up = b.auto_top_up.is_some_and(|t| t.enabled);
-            *ui.account.lock().unwrap() = Some(Account { workspace: None, balance: b.balance_usd, auto_top_up });
+    match app.provider().wallet().await {
+        Ok(wallet) if ui.app().is_ok_and(|current| Arc::ptr_eq(&current, app)) => {
+            *ui.account.lock().unwrap() = wallet.map(|w| (app.connection.clone(), w));
         }
         Ok(_) => {}
-        Err(e) => tracing::warn!("reading the Agent37 wallet: {e:#}"),
+        Err(e) => tracing::warn!("reading the provider balance: {e:#}"),
     }
 }
 
@@ -429,7 +427,7 @@ type Res<T = ()> = Result<T, String>;
 
 fn err(e: anyhow::Error) -> String {
     tracing::info!("command failed: {e:#}");
-    crate::agent37::plain(&e)
+    crate::cloud::plain(&e)
 }
 
 #[tauri::command]
@@ -441,98 +439,100 @@ fn get_state(ui: State<'_, Ui>) -> UiState {
 #[tauri::command]
 async fn create_machine(
     ui: State<'_, Ui>,
+    connection: String,
     name: String,
     size: String,
     template: Option<bool>,
     projects: Option<Vec<String>>,
     options: Option<LaunchOptions>,
 ) -> Res {
-    let app = ui.app()?;
+    let app = ui.connected(&connection)?;
     let template = template.unwrap_or(app.has_template());
-    app.launch(&name, &size, template, projects.unwrap_or_default(), options.unwrap_or_default())
-        .await
-        .map(drop)
-        .map_err(err)
+    let projects = projects.unwrap_or_default();
+    match options {
+        Some(options) => app.launch(&name, &size, template, projects, options).await,
+        None => app.create_machine(&name, &size, template, projects).await,
+    }.map(drop).map_err(err)
 }
 
 /// This computer's T3 projects that can go to a machine.
 #[tauri::command]
-async fn local_projects(ui: State<'_, Ui>) -> Res<Vec<crate::projects::Project>> {
-    ui.app()?.local_projects().await.map_err(err)
+async fn local_projects(ui: State<'_, Ui>, connection: String) -> Res<Vec<crate::projects::Project>> {
+    ui.connected(&connection)?.local_projects().await.map_err(err)
 }
 
 #[tauri::command]
-async fn add_project(ui: State<'_, Ui>, id: String, project_id: String) -> Res {
-    let app = ui.app()?;
+async fn add_project(ui: State<'_, Ui>, connection: String, id: String, project_id: String) -> Res {
+    let app = ui.connected(&connection)?;
     let machine = app.machine(&id).map_err(err)?;
     app.add_project(&machine, &project_id).await.map(drop).map_err(err)
 }
 
 #[tauri::command]
-async fn wake_machine(ui: State<'_, Ui>, id: String) -> Res {
-    ui.app()?.machine(&id).map_err(err)?.ensure_awake("the Wake now button").await.map_err(err)
+async fn wake_machine(ui: State<'_, Ui>, connection: String, id: String) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.ensure_awake("the Wake now button").await.map_err(err)
 }
 
 #[tauri::command]
-async fn sleep_machine(ui: State<'_, Ui>, id: String) -> Res {
-    ui.app()?.machine(&id).map_err(err)?.sleep_now().await.map_err(err)
+async fn sleep_machine(ui: State<'_, Ui>, connection: String, id: String) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.sleep_now().await.map_err(err)
 }
 
 #[tauri::command]
-async fn open_machine(ui: State<'_, Ui>, id: String, thread: Option<String>) -> Res {
-    let app = ui.app()?;
+async fn open_machine(ui: State<'_, Ui>, connection: String, id: String, thread: Option<String>) -> Res {
+    let app = ui.connected(&connection)?;
     let machine = app.machine(&id).map_err(err)?;
     app.open_in_t3(&machine, thread.as_deref()).map_err(err)
 }
 
 #[tauri::command]
-async fn pair_machine(ui: State<'_, Ui>, id: String) -> Res {
-    let app = ui.app()?;
+async fn pair_machine(ui: State<'_, Ui>, connection: String, id: String) -> Res {
+    let app = ui.connected(&connection)?;
     let machine = app.machine(&id).map_err(err)?;
     app.pair(&machine).map_err(err)
 }
 
 /// The id of the thread "Open" goes to; never wakes the machine.
 #[tauri::command]
-async fn latest_thread(ui: State<'_, Ui>, id: String) -> Res<Option<String>> {
-    Ok(ui.app()?.machine(&id).map_err(err)?.latest_thread().await)
+async fn latest_thread(ui: State<'_, Ui>, connection: String, id: String) -> Res<Option<String>> {
+    Ok(ui.connected(&connection)?.machine(&id).map_err(err)?.latest_thread().await)
 }
 
 /// For the details view; never wakes the machine.
 #[tauri::command]
-fn get_machine_details(ui: State<'_, Ui>, id: String) -> Res<app::MachineDetails> {
-    ui.app()?.details(&id).map_err(err)
+fn get_machine_details(ui: State<'_, Ui>, connection: String, id: String) -> Res<app::MachineDetails> {
+    ui.connected(&connection)?.details(&id).map_err(err)
 }
 
 /// Signs an agent in on the machine through the vendor's own login in the browser. False when
 /// the user cancelled it.
 #[tauri::command]
-async fn sign_in_agent(ui: State<'_, Ui>, id: String, instance_id: String) -> Res<bool> {
+async fn sign_in_agent(ui: State<'_, Ui>, connection: String, id: String, instance_id: String) -> Res<bool> {
     let agent = crate::machine::signin::Agent::from_instance(&instance_id)
         .ok_or("this agent has to be signed in from T3 Code's settings")?;
-    finished(ui.app()?.machine(&id).map_err(err)?.sign_in(agent).await)
+    finished(ui.connected(&connection)?.machine(&id).map_err(err)?.sign_in(agent).await)
 }
 
 /// `gh auth login` on the machine, with a device code in the browser. False when cancelled.
 #[tauri::command]
-async fn sign_in_github(ui: State<'_, Ui>, id: String) -> Res<bool> {
-    finished(ui.app()?.machine(&id).map_err(err)?.sign_in_github().await)
+async fn sign_in_github(ui: State<'_, Ui>, connection: String, id: String) -> Res<bool> {
+    finished(ui.connected(&connection)?.machine(&id).map_err(err)?.sign_in_github().await)
 }
 
-/// A shell in the system terminal on Agent37 or a private browser terminal elsewhere.
+/// Opens a private, short-lived terminal on the requested account.
 #[tauri::command]
-async fn open_terminal(ui: State<'_, Ui>, id: String) -> Res {
-    ui.app()?.open_terminal(&id).await.map_err(err)
-}
-
-#[tauri::command]
-async fn listening_ports(ui: State<'_, Ui>, id: String) -> Res<Vec<u16>> {
-    ui.app()?.machine(&id).map_err(err)?.listening_ports().await.map_err(err)
+async fn open_terminal(ui: State<'_, Ui>, connection: String, id: String, request: Option<crate::proxy::preview::TerminalRequest>) -> Res {
+    ui.connected(&connection)?.open_console(&id, &request.unwrap_or_default()).await.map_err(err)
 }
 
 #[tauri::command]
-async fn open_preview(ui: State<'_, Ui>, id: String, port: u16) -> Res {
-    ui.app()?.machine(&id).map_err(err)?.open_preview(port).await.map_err(err)
+async fn listening_ports(ui: State<'_, Ui>, connection: String, id: String) -> Res<Vec<u16>> {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.listening_ports().await.map_err(err)
+}
+
+#[tauri::command]
+async fn open_preview(ui: State<'_, Ui>, connection: String, id: String, port: u16) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.open_preview(port).await.map_err(err)
 }
 
 /// The webview follows no links: the UI opens https pages with this.
@@ -543,8 +543,8 @@ fn open_url(url: String) -> Res {
 
 /// Enumerate destination references and enrollment status without returning any secrets.
 #[tauri::command]
-fn developer_targets(ui: State<'_, Ui>) -> Vec<crate::developer::Choice> {
-    ui.fleet.developer_targets()
+fn developer_targets(ui: State<'_, Ui>, include_machines: Option<bool>) -> Vec<crate::developer::Choice> {
+    ui.fleet.developer_targets(include_machines.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -552,9 +552,21 @@ async fn sync_developer(
     ui: State<'_, Ui>,
     targets: Vec<crate::developer::Target>,
     settings: Option<crate::developer::Settings>,
+    source: Option<crate::developer::Target>,
 ) -> Res<usize> {
-    let _guard = ui.init_lock.lock().await;
-    ui.fleet.sync_developer(targets, settings).map_err(err)
+    let _guard = ui.credential_lock.lock().await;
+    ui.fleet.sync_developer(targets, settings, source).await.map_err(err)
+}
+
+#[tauri::command]
+async fn sync_template(
+    ui: State<'_, Ui>,
+    source: crate::developer::Target,
+    targets: Vec<crate::developer::Target>,
+    credentials: bool,
+) -> Res<usize> {
+    let _guard = ui.credential_lock.lock().await;
+    ui.fleet.sync_template(source, targets, credentials).map_err(err)
 }
 
 #[tauri::command]
@@ -563,56 +575,61 @@ async fn git_identity() -> [String; 2] {
 }
 
 #[tauri::command]
-async fn template_action(ui: State<'_, Ui>, request: crate::templates::Action) -> Res {
-    let app = ui.app()?;
+async fn template_action(ui: State<'_, Ui>, connection: String, request: crate::templates::Action) -> Res {
+    let _guard = if matches!(request, crate::templates::Action::Forget { .. }) {
+        Some(ui.credential_lock.lock().await)
+    } else {
+        None
+    };
+    let app = ui.connected(&connection)?;
     app.templates.run(&app, request).await.map_err(err)
 }
 
 #[tauri::command]
-async fn start_base_env(ui: State<'_, Ui>, edit: bool) -> Res {
-    ui.base_env()?.start(edit).await.map_err(err)
+async fn start_base_env(ui: State<'_, Ui>, connection: String, edit: bool) -> Res {
+    ui.base_env(&connection)?.start(edit).await.map_err(err)
 }
 
 /// A checklist step on the base env: true when done, false when cancelled.
 #[tauri::command]
-async fn base_env_step(ui: State<'_, Ui>, step: StepId) -> Res<bool> {
-    ui.base_env()?.step(step).await.map_err(err)
+async fn base_env_step(ui: State<'_, Ui>, connection: String, step: StepId) -> Res<bool> {
+    ui.base_env(&connection)?.step(step).await.map_err(err)
 }
 
 #[tauri::command]
-fn cancel_base_env_login(ui: State<'_, Ui>) -> Res {
-    ui.base_env()?.cancel_login();
+fn cancel_base_env_login(ui: State<'_, Ui>, connection: String) -> Res {
+    ui.base_env(&connection)?.cancel_login();
     Ok(())
 }
 
 /// Saves the base env as the template, then deletes the old template and the VM.
 #[tauri::command]
-async fn save_base_env(ui: State<'_, Ui>) -> Res {
-    ui.base_env()?.save().await.map_err(err)
+async fn save_base_env(ui: State<'_, Ui>, connection: String) -> Res {
+    ui.base_env(&connection)?.save().await.map_err(err)
 }
 
 #[tauri::command]
-async fn discard_base_env(ui: State<'_, Ui>) -> Res {
-    ui.base_env()?.discard().await.map_err(err)
+async fn discard_base_env(ui: State<'_, Ui>, connection: String) -> Res {
+    ui.base_env(&connection)?.discard().await.map_err(err)
 }
 
 /// Machines made from it keep running.
 #[tauri::command]
-async fn delete_template(ui: State<'_, Ui>) -> Res {
-    ui.base_env()?.delete_template().await.map_err(err)
+async fn delete_template(ui: State<'_, Ui>, connection: String) -> Res {
+    ui.base_env(&connection)?.delete_template().await.map_err(err)
 }
 
 /// Turns on T3 Connect there; resolves once other devices can reach it, after the user signed in
 /// to their T3 account in the browser. False when the user cancelled it.
 #[tauri::command]
-async fn turn_on_connect(ui: State<'_, Ui>, id: String) -> Res<bool> {
-    finished(ui.app()?.machine(&id).map_err(err)?.turn_on_connect().await)
+async fn turn_on_connect(ui: State<'_, Ui>, connection: String, id: String) -> Res<bool> {
+    finished(ui.connected(&connection)?.machine(&id).map_err(err)?.turn_on_connect().await)
 }
 
 /// Ends the sign-in running there: its command resolves false.
 #[tauri::command]
-fn cancel_login(ui: State<'_, Ui>, id: String) -> Res {
-    ui.app()?.machine(&id).map_err(err)?.cancel_login();
+fn cancel_login(ui: State<'_, Ui>, connection: String, id: String) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.cancel_login();
     Ok(())
 }
 
@@ -627,31 +644,31 @@ fn finished(result: anyhow::Result<()>) -> Res<bool> {
 
 /// "Keep awake" for `minutes`; null: until stopped; 0 ends it.
 #[tauri::command]
-async fn keep_awake(ui: State<'_, Ui>, id: String, minutes: Option<u32>) -> Res {
-    ui.app()?.machine(&id).map_err(err)?.keep_awake(minutes).await.map_err(err)
+async fn keep_awake(ui: State<'_, Ui>, connection: String, id: String, minutes: Option<u32>) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.keep_awake(minutes).await.map_err(err)
 }
 
 #[tauri::command]
-async fn grow_disk(ui: State<'_, Ui>, id: String, gib: u32) -> Res {
-    ui.app()?.machine(&id).map_err(err)?.grow_disk(gib).await.map_err(err)
+async fn grow_disk(ui: State<'_, Ui>, connection: String, id: String, gib: u32) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.grow_disk(gib).await.map_err(err)
 }
 
 #[tauri::command]
-async fn resize_machine(ui: State<'_, Ui>, id: String, size: String) -> Res {
-    ui.app()?.machine(&id).map_err(err)?.resize(&size).await.map_err(err)
+async fn resize_machine(ui: State<'_, Ui>, connection: String, id: String, size: String) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.resize(&size).await.map_err(err)
 }
 
 #[tauri::command]
-async fn delete_machine(ui: State<'_, Ui>, id: String, discard: Option<bool>) -> Res {
-    let app = ui.app()?;
+async fn delete_machine(ui: State<'_, Ui>, connection: String, id: String, discard: Option<bool>) -> Res {
+    let app = ui.connected(&connection)?;
     let machine = app.machine(&id).map_err(err)?;
     app.delete_machine(&machine, discard.unwrap_or(false)).await.map_err(err)
 }
 
 #[tauri::command]
-async fn update_settings(handle: AppHandle, ui: State<'_, Ui>, settings: Settings) -> Res {
+async fn update_settings(handle: AppHandle, ui: State<'_, Ui>, connection: String, settings: Settings) -> Res {
     let _guard = ui.init_lock.lock().await;
-    let app = ui.app()?;
+    let app = ui.connected(&connection)?;
     settings.validate(app.provider().capabilities()).map_err(err)?;
     let previous = ui.fleet.start_at_login();
     if previous != settings.start_at_login {
@@ -737,6 +754,7 @@ pub fn run() {
             template_action,
             developer_targets,
             sync_developer,
+            sync_template,
             git_identity,
             start_base_env,
             base_env_step,

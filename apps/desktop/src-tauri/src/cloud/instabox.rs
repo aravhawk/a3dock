@@ -5,6 +5,11 @@ use super::*;
 use crate::{keychain::KeyStore, proxy::auth::random_token};
 use reqwest::{Method, RequestBuilder};
 
+pub(super) const GUEST: &[(&str, &str)] = &[(
+    "host-env.sh",
+    "if [ -r /etc/profile.d/zz-instabox-secrets.sh ]; then . /etc/profile.d/zz-instabox-secrets.sh; fi\n",
+)];
+
 pub struct Client {
     pub(super) api: Api,
     session: Option<oauth::Session>,
@@ -13,7 +18,8 @@ pub struct Client {
 impl Client {
     pub fn new(_: &Profile, key: &str, keys: &KeyStore) -> Result<Self> {
         let session = key.starts_with('{').then(|| oauth::Session::load(key, keys)).transpose()?;
-        let api = Api::new(ProviderId::Instabox, "https://api.instabox.sh/v1", if session.is_some() { "" } else { key })?;
+        let api =
+            Api::new(ProviderId::Instabox, "https://api.instabox.sh/v1", if session.is_some() { "" } else { key })?;
         Ok(Self { api, session })
     }
 
@@ -46,6 +52,7 @@ fn parse(v: &Value) -> Result<Instance> {
         "creating" | "starting" | "resuming" => Status::Starting,
         "running" => Status::Running,
         "stopping" | "suspending" => Status::Stopping,
+        "resizing" | "migrating" => Status::Updating,
         "suspended" => Status::Sleeping,
         "stopped" => Status::Stopped,
         "deleting" => Status::Deleting,
@@ -54,6 +61,9 @@ fn parse(v: &Value) -> Result<Instance> {
         other => Status::Other(other.into()),
     };
     let mut i = machine(field(v, "id")?, status, &v["metadata"])?;
+    if v["free"] == true {
+        i.kind = "fixed".into();
+    }
     i.name = v["name"].as_str().map(str::to_owned);
     i.resources.cpu = v["spec"]["vcpus"].as_u64().unwrap_or_default() as u32;
     i.resources.memory = (v["spec"]["memMiB"].as_u64().unwrap_or_default() / 1024) as u32;
@@ -65,6 +75,20 @@ fn parse(v: &Value) -> Result<Instance> {
 impl CloudProvider for Client {
     fn id(&self) -> ProviderId {
         ProviderId::Instabox
+    }
+
+    fn guest_files(&self) -> &'static [(&'static str, &'static str)] {
+        GUEST
+    }
+
+    fn uses_workload(&self, vm: &Instance) -> bool {
+        vm.kind == "fixed"
+    }
+
+    async fn wallet(&self) -> Result<Option<Wallet>> {
+        let usage = http::json(self.request(Method::GET, "/usage").await?).await?;
+        // autoTopUp in /usage reports feature availability, not opt-in.
+        Ok(usage["cost"]["creditsUSD"].as_f64().map(|balance| Wallet { balance, auto_top_up: None }))
     }
 
     async fn instances(&self) -> Result<Vec<Instance>> {
@@ -106,7 +130,8 @@ impl CloudProvider for Client {
             body["templateId"] = json!(m.options.template);
         }
         let op =
-            http::json(self.request(Method::POST, "/machines").await?.header("Idempotency-Key", m.tag).json(&body)).await?;
+            http::json(self.request(Method::POST, "/machines").await?.header("Idempotency-Key", m.tag).json(&body))
+                .await?;
         // Return the machine ID immediately so the crash reaper owns it while creation runs.
         if op["machine"].is_object() {
             return parse(&op["machine"]);
@@ -119,15 +144,20 @@ impl CloudProvider for Client {
     }
 
     async fn start(&self, id: &str) -> Result<Ack> {
-        let action = if self.instance(id).await?.is_some_and(|i| i.status == Status::Sleeping) { "resume" } else { "start" };
-        self.operation(self.request(Method::POST, &format!("/machines/{}/{action}", segment(id)?)).await?.json(&json!({})))
-            .await?;
+        let action =
+            if self.instance(id).await?.is_some_and(|i| i.status == Status::Sleeping) { "resume" } else { "start" };
+        self.operation(
+            self.request(Method::POST, &format!("/machines/{}/{action}", segment(id)?)).await?.json(&json!({})),
+        )
+        .await?;
         Ok(ack(id, Status::Starting))
     }
 
     async fn sleep(&self, id: &str) -> Result<()> {
-        self.operation(self.request(Method::POST, &format!("/machines/{}/suspend", segment(id)?)).await?.json(&json!({})))
-            .await
+        self.operation(
+            self.request(Method::POST, &format!("/machines/{}/suspend", segment(id)?)).await?.json(&json!({})),
+        )
+        .await
     }
 
     async fn snapshot(&self, id: &str, name: &str) -> Result<String> {
@@ -156,7 +186,16 @@ impl CloudProvider for Client {
     }
 
     async fn resize(&self, id: &str, to: &Resize) -> Result<Resized> {
-        ensure!(to.cpu.is_none() && to.memory.is_none(), "Only the data disk can grow online.");
+        if to.cpu.is_some() || to.memory.is_some() {
+            let (cpu, memory) = compute_shape(to)?;
+            let path = format!("/machines/{}", segment(id)?);
+            let request = self
+                .request(Method::PATCH, &path)
+                .await?
+                .json(&json!({"vcpus":cpu, "memMiB":memory*1024, "apply":"restart"}));
+            self.operation(request).await?;
+            return Ok(Resized { ack: ack(id, Status::Starting), still_updating: true });
+        }
         let size = to.disk.context("Enter the new disk size in GiB.")?;
         ensure!((1..=1024).contains(&size), "Disk size must be at most 1024 GiB.");
         let path = format!("/machines/{}", segment(id)?);
@@ -190,7 +229,8 @@ impl CloudProvider for Client {
         let command = http::as_root(command);
         ensure!(command.len() <= 65536, "InstaBox command exceeds 64 KiB.");
         let req = self.request(Method::POST, &format!("/machines/{}/exec", segment(id)?)).await?;
-        let v = http::json(req.timeout(Duration::from_secs(620)).json(&json!({"cmd":command,"timeoutSeconds":600}))).await?;
+        let v = http::json(req.timeout(Duration::from_secs(620)).json(&json!({"cmd":command,"timeoutSeconds":600})))
+            .await?;
         http::result(&v)
     }
 
@@ -221,7 +261,11 @@ impl CloudProvider for Client {
                     + price("diskUSD")?
                     + price("egressUSD")?
                     + v["gpuUSD"].as_f64().unwrap_or_default();
-                usage.push(http::usage_row(field(v, "id")?, usd, v["runningSeconds"].as_i64().context("Missing runtime.")?));
+                usage.push(http::usage_row(
+                    field(v, "id")?,
+                    usd,
+                    v["runningSeconds"].as_i64().context("Missing runtime.")?,
+                ));
             }
             if rows.is_empty() || usage.len() >= page["total"].as_u64().context("Missing usage count.")? as usize {
                 break;

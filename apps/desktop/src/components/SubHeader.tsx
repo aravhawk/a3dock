@@ -1,3 +1,4 @@
+import { Button } from "./ui/button";
 import { APP_NAME } from "../cloud";
 import { useEffect, type ReactNode } from "react";
 import { Icon, Mark } from "./Icons";
@@ -25,9 +26,9 @@ export function SubHeader({ title, onBack, children }: { title: string; onBack: 
 
   return (
     <header className="topbar is-sub">
-      <button type="button" className="btn btn-icon btn-ghost" onClick={onBack} aria-label="Back">
+      <Button type="button" variant="ghost-muted" size="icon-sm" onClick={onBack} aria-label="Back">
         <Icon name="back" />
-      </button>
+      </Button>
       <h1>{title}</h1>
       {children}
     </header>

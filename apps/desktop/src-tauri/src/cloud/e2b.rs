@@ -20,6 +20,9 @@ pub struct Client {
     pub(super) api: Api,
     domain: String,
     sessions: tokio::sync::Mutex<HashMap<String, Session>>,
+    // Only SandboxDetail reports the template maxima. Inventory and create
+    // describe current resources, which do not imply fixed limits.
+    elastic: RwLock<HashMap<String, bool>>,
 }
 
 impl Client {
@@ -28,7 +31,12 @@ impl Client {
         let url = http::origin(base)?;
         let domain =
             url.domain().context("Enter the DNS name of an E2B-compatible API.")?.trim_start_matches("api.").to_owned();
-        Ok(Self { api: Api::new(ProviderId::E2b, base, key)?, domain, sessions: Default::default() })
+        Ok(Self {
+            api: Api::new(ProviderId::E2b, base, key)?,
+            domain,
+            sessions: Default::default(),
+            elastic: Default::default(),
+        })
     }
 
     fn credentials(&self, v: &Value) -> Result<Session> {
@@ -93,7 +101,17 @@ fn parse(v: &Value) -> Result<Instance> {
         "killed" => Status::Deleted,
         other => Status::Other(other.into()),
     };
-    machine(field(v, "sandboxID")?, status, &v["metadata"])
+    let mut vm = machine(field(v, "sandboxID")?, status, &v["metadata"])?;
+    apply_shape(&mut vm, v);
+    Ok(vm)
+}
+
+fn apply_shape(vm: &mut Instance, v: &Value) {
+    vm.resources.cpu = v["cpuCount"].as_u64().unwrap_or_default() as u32;
+    vm.resources.memory = (v["memoryMB"].as_u64().unwrap_or_default() / 1024) as u32;
+    if v["maxCpuCount"].as_u64().is_some_and(|n| n >= 4) && v["maxMemoryMB"].as_u64().is_some_and(|n| n >= 8192) {
+        vm.kind = "resizable".into();
+    }
 }
 
 fn request_body(command: &str) -> Result<Vec<u8>> {
@@ -158,6 +176,7 @@ impl CloudProvider for Client {
         static OTHER: LazyLock<ProviderInfo> = LazyLock::new(|| {
             let mut info = ProviderId::E2b.info().clone();
             info.capabilities.template_builder = false;
+            info.sizing = Sizing::Workload;
             info.name = "E2B compatible".into();
             info.session = "Host dependent".into();
             info.session_short = "Host".into();
@@ -191,7 +210,8 @@ impl CloudProvider for Client {
                 req = req.query(&[("nextToken", &cursor)]);
             }
             let response = http::response(req).await?;
-            let next = response.headers().get("x-next-token").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+            let next =
+                response.headers().get("x-next-token").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
             let page: Vec<Value> = response.json().await.map_err(reqwest::Error::without_url)?;
             for v in page {
                 result.push(parse(&v)?);
@@ -206,7 +226,15 @@ impl CloudProvider for Client {
     }
 
     async fn instance(&self, id: &str) -> Result<Option<Instance>> {
-        http::optional(self.api.get(&format!("/sandboxes/{}", segment(id)?))).await?.as_ref().map(parse).transpose()
+        let Some(v) = http::optional(self.api.get(&format!("/sandboxes/{}", segment(id)?))).await? else {
+            return Ok(None);
+        };
+        let vm = parse(&v)?;
+        ensure!(vm.id == id, "E2B returned a different machine.");
+        if vm.status == Status::Running {
+            self.elastic.write().unwrap().insert(id.into(), vm.kind == "resizable");
+        }
+        Ok(Some(vm))
     }
 
     async fn create(&self, m: &Launch<'_>) -> Result<Instance> {
@@ -220,7 +248,12 @@ impl CloudProvider for Client {
         if let Ok(session) = self.credentials(&v) {
             self.sessions.lock().await.insert(id.into(), session);
         }
-        machine(id, Status::Running, &m.labels())
+        // Have wait_ready read SandboxDetail after the allocation ID has
+        // been safely recorded, before applying any guest workload limits.
+        let status = if self.domain == "e2b.app" { Status::Starting } else { Status::Running };
+        let mut vm = machine(id, status, &m.labels())?;
+        apply_shape(&mut vm, &v);
+        Ok(vm)
     }
 
     async fn start(&self, id: &str) -> Result<Ack> {
@@ -234,6 +267,33 @@ impl CloudProvider for Client {
         http::response(self.api.post(&format!("/sandboxes/{}/pause", segment(id)?)).json(&body)).await?;
         self.sessions.lock().await.remove(id);
         Ok(())
+    }
+
+    fn uses_workload(&self, vm: &Instance) -> bool {
+        self.domain != "e2b.app" || !self.elastic.read().unwrap().get(&vm.id).copied().unwrap_or(vm.kind == "resizable")
+    }
+
+    async fn resize(&self, id: &str, to: &Resize) -> Result<Resized> {
+        let (cpu, memory) = compute_shape(to)?;
+        self.sleep(id).await?;
+        wait_stopped(self, id).await?;
+        let req = self
+            .api
+            .post(&format!("/v2/sandboxes/{}/connect", segment(id)?))
+            .json(&json!({"timeout":3600, "cpuCount":cpu, "memoryMB":memory*1024}));
+        let response = match http::json(req).await {
+            Ok(response) => response,
+            Err(e) => {
+                if e.is::<http::Refusal>() {
+                    self.start(id).await.context("E2B declined the resize and could not resume the previous shape.")?;
+                }
+                return Err(e);
+            }
+        };
+        ensure!(field(&response, "sandboxID")? == id, "E2B returned another machine.");
+        let session = self.credentials(&response)?;
+        self.sessions.lock().await.insert(id.into(), session);
+        Ok(Resized { ack: ack(id, Status::Running), still_updating: true })
     }
 
     async fn snapshot(&self, id: &str, name: &str) -> Result<String> {
@@ -251,6 +311,7 @@ impl CloudProvider for Client {
     async fn delete_instance(&self, id: &str) -> Result<()> {
         http::response(self.api.delete(&format!("/sandboxes/{}", segment(id)?))).await?;
         self.sessions.lock().await.remove(id);
+        self.elastic.write().unwrap().remove(id);
         Ok(())
     }
 
@@ -261,6 +322,10 @@ impl CloudProvider for Client {
     }
 
     async fn route(&self, id: &str) -> Result<Edge> {
+        // On desktop restart the first observation can be a list row.
+        if self.domain == "e2b.app" && !self.elastic.read().unwrap().contains_key(id) {
+            self.instance(id).await?.context("E2B sandbox no longer exists.")?;
+        }
         let s = self.session(segment(id)?).await?;
         Edge::new(&format!("https://{GATEWAY}-{id}.{}", s.domain)).header("e2b-traffic-access-token", &s.traffic)
     }

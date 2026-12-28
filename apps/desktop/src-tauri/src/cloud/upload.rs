@@ -1,12 +1,7 @@
-//! Writing a file on an instance through exec: base64 in the command, in chunks well under the
-//! request body limit (1 MB: a 990 KiB command ran, 1100 KiB was refused `413`, verified). Each
-//! chunk lands in a part file of its own, so a retried chunk can't corrupt the result; the last
-//! call joins the parts, checks the SHA-256, sets the mode and moves the file into place. The base64 of each chunk shows briefly in `ps` on
-//! the instance (root-only there), never in this computer's process list.
+//! Chunked, verified uploads over the selected provider's command channel.
 
 use super::exec::shell_quote;
-use super::Client;
-use crate::cloud::Provider;
+use super::Provider;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use futures_util::future::join_all;
@@ -14,29 +9,16 @@ use sha2::{Digest, Sha256};
 
 /// Bytes per chunk: about 700 KB of base64, leaving the 1 MB body limit a 30% margin.
 pub(crate) const CHUNK: usize = 512 * 1024;
-/// Chunks in flight at once; Agent37 runs up to 48 commands per instance.
+/// Bound outstanding exec calls for each upload.
 const PARALLEL: usize = 4;
-
-impl Client {
-    /// Writes `bytes` to the absolute `path` on the instance with `mode` (as 0o600), replacing
-    /// any file there atomically, and creating its folder. Fails, leaving nothing behind, unless
-    /// the instance ends up with exactly these bytes.
-    pub async fn upload(&self, id: &str, bytes: &[u8], path: &str, mode: u32) -> Result<()> {
-        self.upload_in_chunks(id, bytes, path, mode, CHUNK).await
-    }
-
-    pub(crate) async fn upload_in_chunks(&self, id: &str, bytes: &[u8], path: &str, mode: u32, chunk: usize) -> Result<()> {
-        Provider::from(self.clone()).upload_in_chunks(id, bytes, path, mode, chunk).await
-    }
-}
 
 impl Provider {
     pub async fn upload(&self, id: &str, bytes: &[u8], path: &str, mode: u32) -> Result<()> {
-        let chunk = if self.agent37().is_some() { CHUNK } else { 24 * 1024 };
+        let chunk = self.upload_chunk();
         self.upload_in_chunks(id, bytes, path, mode, chunk).await
     }
 
-    async fn upload_in_chunks(&self, id: &str, bytes: &[u8], path: &str, mode: u32, chunk: usize) -> Result<()> {
+    pub(crate) async fn upload_in_chunks(&self, id: &str, bytes: &[u8], path: &str, mode: u32, chunk: usize) -> Result<()> {
         if !path.starts_with('/') || path.ends_with('/') {
             bail!("upload needs an absolute file path, not {path}");
         }

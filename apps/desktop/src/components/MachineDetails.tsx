@@ -1,7 +1,13 @@
-import { capabilities, costSource, currentProvider } from "../cloud";
+import { Button, InlineButton } from "./ui/button";
+import { Input } from "./ui/input";
+import { Badge } from "./ui/badge";
+import { Switch } from "./ui/switch";
+import { SizePicker } from "./SizePicker";
+import { TerminalPanel } from "./TerminalPanel";
+import { costSource, currentProvider, sizeSpec, sizingHint } from "../cloud";
 import { PortPreviews } from "./PortPreviews";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { call, errorText, useMachineDetails, useLatestThread } from "../api";
+import { useAccountCall, errorText, useMachineDetails, useLatestThread } from "../api";
 import type { MachineDetails as Details, LocalProject, MachineLogin, MachineView, UiState } from "../types";
 import {
   ACTIONS,
@@ -9,7 +15,7 @@ import {
   duration,
   gb,
   GITHUB_LOGIN,
-  hourly,
+  hourlyLabel,
   STAY_AWAKE,
   keepAwake,
   canCancelLogin,
@@ -83,8 +89,9 @@ export function MachineDetails({
       <div className="view-body">
         <Glance m={m} state={state} d={d} />
         {(m.sleepWarning || m.budgetWarning) && <p role="alert" className="note is-danger">{m.sleepWarning || m.budgetWarning}</p>}
-        {!gone && capabilities(m).autoSleep && <Power wake={currentProvider(state).wake} idle={state.settings.idleMinutes} m={m} busy={busy} onAction={onAction} />}
-        {!gone && capabilities(m).previews && <div className="card group"><PortPreviews machine={m} /></div>}
+        {!gone && <Power wake={currentProvider(state).wake} idle={state.settings.idleMinutes} m={m} busy={busy} onAction={onAction} />}
+        {!gone && <TerminalPanel key={m.id} id={m.id} disabled={busy} />}
+        {!gone && <div className="card group"><PortPreviews machine={m} /></div>}
         {gone ? null : (
           <>
             <SignIns m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
@@ -107,7 +114,7 @@ export function MachineDetails({
             <>
               {m.t3Version ? <span>T3 {m.t3Version}</span> : null}
               <span>Created {shortDate(d.createdAt * 1000)}</span>
-              {m.fromTemplate ? <span>{capabilities(m).baseEnv ? "From base env" : "From template"}</span> : null}
+              {m.fromTemplate ? <span>From template</span> : null}
               <span className="selectable details-id">{m.id}</span>
             </>
           ) : (
@@ -117,13 +124,13 @@ export function MachineDetails({
       </div>
       <div className="view-foot is-row">
         {gone ? null : (
-          <button className="btn btn-lg btn-outline" disabled={busy} onClick={() => onAction(ACTIONS.terminal)}>
+          <Button variant="outline" disabled={busy} onClick={() => onAction(ACTIONS.terminal)}>
             <Icon name="terminal" size={15} />
             {ACTIONS.terminal.label}
-          </button>
+          </Button>
         )}
-        <button
-          className={`btn btn-lg grow ${primaryArmed || gone ? "btn-danger" : "btn-primary"}`}
+        <Button
+          className="grow" variant={primaryArmed || gone ? "destructive" : "default"}
           disabled={busy}
           aria-busy={busy}
           onClick={runPrimary}
@@ -137,7 +144,7 @@ export function MachineDetails({
           ) : (
             primary.label
           )}
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -149,7 +156,7 @@ function Glance({ m, state, d }: { m: MachineView; state: UiState; d: Details | 
   const detail = useDetail(m);
   const rest = detail.split(" · ");
   if (rest[0] === STATE_LABELS[m.state]) rest.shift();
-  const size = capabilities(m).resize && sizeOf(state.sizes, m.size);
+  const size = m.sizeSelected ? sizeOf(state.sizes, m.size) : undefined;
   return (
     <section className="card glance" aria-label={`${m.name}: ${detail}`}>
       <div className="glance-state">
@@ -157,28 +164,30 @@ function Glance({ m, state, d }: { m: MachineView; state: UiState; d: Details | 
         <span className="glance-detail">{rest.join(" · ")}</span>
       </div>
       <p className="glance-spec">
-        <span className="badge provider-badge">{currentProvider(state).name}</span>
+        <Badge size="sm" variant="outline" className="provider-badge">{currentProvider(state).name}</Badge>
         {!size && <span>{currentProvider(state).session}</span>}
         {size ? (
           <span>
-            {size.spec} · {hourly(size.hourly)} awake
+            {m.workload ? "Work profile · " + m.size : sizeSpec(currentProvider(state), size, m.workload)}
+            {hourlyLabel(size, state.settings.hourlyRate) && " · " + hourlyLabel(size, state.settings.hourlyRate) + " awake"}
           </span>
         ) : null}
       </p>
       {costSource(state) && <div className="stats">
         <Stat label={costSource(state) === "estimated" ? "Est. today" : "Today"} value={m.monthCost == null ? "—" : d && money(d.costToday)} />
         <Stat label={costSource(state) === "estimated" ? "Est. month" : "This month"} value={m.monthCost == null ? "—" : d && money(d.costMonth)} />
-        {!(["sprites", "instabox"].includes(m.provider)) && <Stat label="Awake today" value={m.monthCost == null ? "—" : d && duration(d.awakeSecsToday)} />}
+        {!currentProvider(state).capabilities.estimatedCost && <Stat label="Awake today" value={m.monthCost == null ? "—" : d && duration(d.awakeSecsToday)} />}
       </div>}
-      {m.state !== "missing" && capabilities(m).diskResize && !capabilities(m).onlineDiskGrowth ? <DiskMeter m={m} perGb={state.diskMonthlyPerGb} /> :
-        <p className="hint glance-charge">{currentProvider(state).idleCost}</p>}
-      {m.dataDiskGib && capabilities(m).onlineDiskGrowth && m.state !== "missing" ?
+      {m.state !== "missing" && <DiskMeter m={m} perGb={state.diskMonthlyPerGb} />}
+      <p className="hint glance-charge">{currentProvider(state).idleCost}</p>
+      {m.dataDiskGib && m.state !== "missing" ?
         <DataDisk key={m.id} m={m} current={m.dataDiskGib} /> : null}
     </section>
   );
 }
 
 function DataDisk({ m, current }: { m: MachineView; current: number }) {
+  const call = useAccountCall();
   const [size, setSize] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -203,9 +212,9 @@ function DataDisk({ m, current }: { m: MachineView; current: number }) {
           setBusy(false);
         }
       }}>
-        <input type="number" min={current + 1} max={1024} required step={1} className="input" aria-label="New size in GiB"
+        <Input nativeInput size="compact" type="number" min={current + 1} max={1024} required step={1} aria-label="New size in GiB"
           placeholder="New size (GiB)" value={size} disabled={busy} onChange={(e) => setSize(e.target.value)} />
-        <button className="btn btn-outline" disabled={busy || !valid}>{busy ? "Growing…" : "Grow disk"}</button>
+        <Button variant="outline" size="compact" disabled={busy || !valid}>{busy ? "Growing…" : "Grow disk"}</Button>
       </form> : <p className="hint">A running machine with no billing warnings is required.</p>)}
       {error && <p role="alert" className="hint is-error">{error}</p>}
     </details>
@@ -223,11 +232,11 @@ function Stat({ label, value }: { label: string; value: string | null }) {
 
 const DISK_WARNINGS = {
   nearlyFull: "Almost full. The disk will grow when the machine is idle.",
-  atMax: "At the 30 GB maximum. Free up space.",
+  atMax: "At the current capacity. Free up space.",
   growing: "Growing disk, restarting…",
 } as const;
 
-function DiskMeter({ m, perGb }: { m: MachineView; perGb: number }) {
+function DiskMeter({ m, perGb }: { m: MachineView; perGb: number | null }) {
   const disk = m.disk;
   if (!disk) {
     return (
@@ -265,8 +274,8 @@ function DiskMeter({ m, perGb }: { m: MachineView; perGb: number }) {
         </p>
       ) : null}
       <p className="hint">
-        {money(disk.sizeGb * perGb)} a month, also while asleep
-        {disk.sizeGb < disk.maxGb ? ` · grows up to ${gb(disk.maxGb)} GB` : ""}
+        {perGb != null && money(disk.sizeGb * perGb) + " a month · "}
+        {disk.sizeGb < disk.maxGb ? `Grows while idle up to ${gb(disk.maxGb)} GB` : "Host filesystem"}
       </p>
     </div>
   );
@@ -302,24 +311,21 @@ function Power({ m, idle, wake, busy, onAction }: { m: MachineView; idle: number
             {on ? "Sleeps after " + idle + " min idle. " + wake + "." : "Stays up and bills until you turn this on."}
           </span>
         </span>
-        <input
-          type="checkbox"
-          role="switch"
-          className="switch"
+        <Switch size="sm"
           checked={on}
           disabled={busy}
-          onChange={(e) => {
-            setWant(e.target.checked);
-            onAction(autoSleep(e.target.checked));
+          onCheckedChange={(checked) => {
+            setWant(checked);
+            onAction(autoSleep(checked));
           }}
         />
       </label>
       <div className="line power-row">
         {/* the wake-failure note below has the same action as "Try again" */}
         {m.wakeError && power === ACTIONS.wake ? null : (
-          <button className="btn btn-sm btn-outline" disabled={busy || !power} onClick={() => power && onAction(power)}>
+          <Button variant="outline" size="compact" disabled={busy || !power} onClick={() => power && onAction(power)}>
             {(power ?? ACTIONS.sleep).label}
-          </button>
+          </Button>
         )}
         {on ? <StayAwake m={m} busy={busy} onAction={onAction} /> : null}
       </div>
@@ -328,9 +334,9 @@ function Power({ m, idle, wake, busy, onAction }: { m: MachineView; idle: number
           <div className="note is-danger is-block" role="alert">
             <span className="note-text">Couldn't wake: {m.wakeError}</span>
             <div className="note-actions">
-              <button className="btn btn-xs btn-outline" disabled={busy} onClick={() => onAction(ACTIONS.retry)}>
+              <Button variant="outline" size="xs" disabled={busy} onClick={() => onAction(ACTIONS.retry)}>
                 {ACTIONS.retry.label}
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -350,23 +356,23 @@ function StayAwake({ m, busy, onAction }: { m: MachineView; busy: boolean; onAct
     return (
       <div className="stay-awake is-on" role="status">
         <span>Awake · {timeLeft(left)} left</span>
-        <button className="btn btn-link" disabled={busy} onClick={() => onAction(keepAwake(0))}>
+        <InlineButton disabled={busy} onClick={() => onAction(keepAwake(0))}>
           Stop
-        </button>
+        </InlineButton>
       </div>
     );
   }
   return (
     <div className="stay-awake">
-      <button
-        className={`btn btn-sm btn-ghost stay-awake-btn${open ? " is-open" : ""}`}
+      <Button
+        size="compact" variant="ghost" className={`stay-awake-btn${open ? " is-open" : ""}`}
         aria-expanded={open}
         disabled={busy}
         onClick={() => setOpen((o) => !o)}
       >
         Stay awake for…
         <Icon name="chevron" size={13} />
-      </button>
+      </Button>
       {open ? (
         <div className="segmented" role="menu">
           {STAY_AWAKE.map((min) => (
@@ -401,9 +407,9 @@ function LoginRunning({ login, onCancel }: { login: MachineLogin; onCancel: () =
     <span className="line-status">
       <Spinner /> <span className="line-status-text">{loginStep(login)}</span>
       {canCancelLogin(login) ? (
-        <button className="btn btn-link" onClick={onCancel}>
+        <InlineButton onClick={onCancel}>
           Cancel
-        </button>
+        </InlineButton>
       ) : null}
     </span>
   );
@@ -437,9 +443,9 @@ function SignIns({ m, busy, onLogin, onCancelLogin }: LoginProps) {
           ) : a.signedIn ? (
             <SignedIn />
           ) : a.canSignIn ? (
-            <button className="btn btn-sm btn-outline" disabled={busy || !!login} onClick={() => onLogin(signInTo(a))}>
+            <Button variant="outline" size="compact" disabled={busy || !!login} onClick={() => onLogin(signInTo(a))}>
               Sign in
-            </button>
+            </Button>
           ) : (
             <span className="muted">Signed out</span>
           )}
@@ -453,9 +459,9 @@ function SignIns({ m, busy, onLogin, onCancelLogin }: LoginProps) {
         ) : m.github ? (
           <SignedIn />
         ) : m.github === false ? (
-          <button className="btn btn-sm btn-outline" disabled={busy || !!login} onClick={() => onLogin(SIGN_IN_GITHUB)}>
+          <Button variant="outline" size="compact" disabled={busy || !!login} onClick={() => onLogin(SIGN_IN_GITHUB)}>
             Sign in
-          </button>
+          </Button>
         ) : (
           <span className="muted">Not known yet</span>
         )}
@@ -479,13 +485,13 @@ function Connect({ m, busy, onLogin, onCancelLogin }: LoginProps) {
         ) : m.login && m.login.instanceId === null ? (
           <LoginRunning login={m.login} onCancel={onCancelLogin} />
         ) : (
-          <button
-            className="btn btn-sm btn-outline"
+          <Button
+            variant="outline" size="compact"
             disabled={busy || !!m.login}
             onClick={() => onLogin(TURN_ON_CONNECT)}
           >
             Turn on
-          </button>
+          </Button>
         )}
         {m.login && m.login.instanceId === null && m.login.code ? <DeviceCode code={m.login.code} /> : null}
       </div>
@@ -551,7 +557,7 @@ function MachineMore({
 }) {
   const ref = useRef<HTMLDetailsElement>(null);
   const [deleteArmed, armDelete] = useArmed();
-  const size = capabilities(m).resize && sizeOf(state.sizes, m.size);
+  const size = sizeOf(state.sizes, m.size);
 
   // a refused delete (from here or the list) must be visible
   useEffect(() => {
@@ -565,38 +571,24 @@ function MachineMore({
       onToggle={(e) => e.currentTarget.open && e.currentTarget.scrollIntoView({ block: "nearest" })}
     >
       <summary className="line">
-        <span className="line-main line-title">{size ? "Size and delete" : m.provider === "ssh" ? "Detach host" : "Delete machine"}</span>
-        {size && <span className="muted">{m.size} · {hourly(size.hourly)}</span>}
+        <span className="line-main line-title">{m.detachOnly ? "Size and detach" : "Size and delete"}</span>
+        {size && m.sizeSelected && <span className="muted">{m.size}{hourlyLabel(size, state.settings.hourlyRate) && " · " + hourlyLabel(size, state.settings.hourlyRate)}</span>}
         <Icon name="chevron" size={14} />
       </summary>
       {size && <div className="line is-stacked">
-        <div className="segmented is-tall" role="radiogroup" aria-label="Size">
-          {state.sizes.map((s) => (
-            <button
-              key={s.id}
-              role="radio"
-              aria-checked={s.id === m.size}
-              className={s.id === m.size ? "is-on" : undefined}
-              disabled={busy}
-              onClick={() => s.id !== m.size && onAction(resizeTo(s.id))}
-            >
-              <span className="capitalize">{s.id}</span>
-              <small>{s.spec}</small>
-              <small>{hourly(s.hourly)}</small>
-            </button>
-          ))}
-        </div>
-        <span className="hint">{resizeHint(m)}</span>
+        <SizePicker state={state} value={m.sizeSelected ? m.size : null} workload={m.workload}
+          disabled={busy} onChange={(id) => onAction(resizeTo(id))} />
+        <span className="hint">{resizeHint(m)}. {sizingHint(currentProvider(state), m.workload)}</span>
       </div>}
-      {m.provider === "ssh" && <p className="line hint">Leaves the server, files, installed tools and hosting charges in place.</p>}
+      {m.detachOnly && <p className="line hint">Leaves the server, files, installed tools and hosting charges in place.</p>}
       <div className="line is-stacked">
-        <button
-          className={`btn btn-sm self-start ${deleteArmed ? "btn-danger" : "btn-danger-outline"}`}
+        <Button
+          size="compact" className="self-start" variant={deleteArmed ? "destructive" : "destructive-outline"}
           disabled={busy}
           onClick={() => armDelete(() => onAction(ACTIONS.del))}
         >
-          {m.provider === "ssh" ? (deleteArmed ? "Confirm detach" : "Detach host…") : deleteArmed ? "Click again to delete forever" : "Delete machine…"}
-        </button>
+          {m.detachOnly ? (deleteArmed ? "Confirm detach" : "Detach host…") : deleteArmed ? "Click again to delete forever" : "Delete machine…"}
+        </Button>
         {deleteError ? (
           <DeleteErrorNote
             error={deleteError}

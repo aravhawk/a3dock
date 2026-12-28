@@ -1,46 +1,31 @@
 # A3Dock
 
-A3Dock adds remote machines to [T3 Code](https://t3.codes) from the macOS menu bar. Choose Agent37, Boat, InstaBox, Daytona, E2B, Fly.io Sprites, Blaxel, Modal or Vercel Sandbox, or attach a dedicated Linux host over SSH. The [provider guide](apps/desktop/docs/providers.md) covers accounts, VM requirements, idle charges and session limits.
+A3Dock manages remote [T3 Code](https://t3.codes) machines from the macOS menu bar. Run machines on several providers at once. Switch accounts without interrupting an agent, dropping a local connection or changing another account’s templates.
 
-Chat in T3 Code as usual. On providers that support sleep, a message wakes the machine. Some keep the running processes, others restart from disk. Check the picker before choosing a provider. Keep the app running for desktop-controlled sleep, wake, previews and spend checks.
-
-A3Dock is a standalone open-source project originally based on [t3boat](https://github.com/paukraft/t3boat) by Pau Kraft. His MIT copyright and license are preserved in [LICENSE](LICENSE).
-
-Theo’s T3 ecosystem inspired the name. I went with A3 instead of T3, using my own initial (A for Arav) so I wouldn’t step on his brand.
+**Supported providers** include Agent37, Blaxel, Boat, Custom SSH / Hetzner, Daytona, E2B, Fly.io Sprites, InstaBox, Modal and Vercel Sandbox. The [provider guide](apps/desktop/docs/providers.md) covers setup, sleep behavior and billing for each.
 
 ## What you get
 
-- Connect multiple accounts, with credentials stored separately in macOS Keychain
-- Sign in once on an Agent37 base env or in a provider's setup terminal. Install your own tools and save a template in a trusted workspace
-- Provision selected API keys, Git identity, SSH public access and per-machine signing keys when machines launch
-- Hand off a local project, its committed branch and matching `.env` files
-- Open a terminal or preview a dev server through a local URL
-- Adjust idle sleep, sleep during rate limits, and see warnings if a provider fails to confirm a pause
-- T3 Connect, to reach a machine from your phone or browser
-- Daily and monthly costs where available, optional estimates and spending limits
-- Agent37 VM resizing, automatic disk growth and wallet balance
-- An MCP server, so agents on your computer can manage machines
+- **Machine management.** Create, pair, wake, pause and delete machines. A3Dock installs the matching T3 Code server, checks its health and keeps the local address stable across wakes.
+- **Reusable setups.** Sign in to Claude, Codex and GitHub, configure SSH and save a private template. Sync the selected tools, packages and optional developer profile to other accounts without changing their defaults.
+- **Credential sync.** Apply a saved profile to selected templates, account defaults or existing machines in one action. Choose API keys, a GitHub token, Git identity, SSH public access and per-machine signing keys.
+- **Terminals and previews.** Open a shell, attach to a named tmux session, run a command, inspect service logs and diagnostics, or open a private dev server in the browser.
+- **Project handoff.** Send a local project, its committed branch and matching `.env` files. Use T3 Connect to reach the machine from a phone or browser.
+- **Sleep and capacity.** Choose a work profile, monitor storage, set idle and rate-limit sleep rules, and get a warning if the provider doesn’t confirm a pause. A message in T3 Code wakes a sleeping machine.
+- **Spending controls.** Track daily and monthly costs, check the remaining budget and set limits for each account or machine. The panel distinguishes provider charges, estimates and prepaid balances.
+- **Agent access.** Let local coding agents manage machines through the built-in MCP server. Each request can target a specific provider account.
 
 ## What it costs
 
-You pay the provider directly. Sleep can still incur disk, snapshot and plan charges. Limits in A3Dock are best effort. Check the [cost and capability table](apps/desktop/docs/providers.md#provider-matrix) before starting a machine.
+You pay your providers directly. A3Dock defaults to three minutes of idle time before sleep. Disk, snapshot, plan and host charges can continue during sleep. Keep A3Dock running for wake requests, health checks, previews and spending controls. Local limits are best effort.
 
-For example, [Agent37](https://www.agent37.com) uses a prepaid wallet.
-
-| | While awake | While asleep |
-|---|---|---|
-| Small VM (2 vCPU / 4 GB) | $0.015 per hour | – |
-| Large VM (4 vCPU / 8 GB) | $0.030 per hour | – |
-| Disk | $0.08 per GB a month | $0.08 per GB a month |
-| Base env template | $0.08 per GB a month of what it holds | |
-
-The default idle timer is 3 minutes. One small Agent37 machine awake 3 hours a day with a 10 GB disk comes to about $2.15 a month.
+Providers differ in how they preserve a session, allocate resources and report costs. Work profiles adjust the VM, container, session or guest workload. A3Dock grows resizable home disks automatically and warns when a fixed disk is nearly full. If a provider doesn’t report costs, enter an hourly rate for a local estimate. See the [provider matrix](apps/desktop/docs/providers.md#provider-matrix) before starting a machine.
 
 ## What you need
 
-- A Mac with Apple Silicon (Linux works for development)
-- [T3 Code](https://t3.codes) desktop app
-- A supported provider account or a dedicated Linux SSH host with a trusted host key and root or passwordless sudo
+- A Mac with Apple Silicon. Linux is also supported for development.
+- The [T3 Code desktop app](https://t3.codes).
+- A supported cloud account or a Linux SSH host with a trusted host key, root or passwordless sudo, and Docker or Podman.
 
 ## Install
 
@@ -89,14 +74,13 @@ If you used a development build under the previous name, reconnect your accounts
 
 ## Usage
 
-1. Click A3Dock in the menu bar. Choose a provider and connect your account.
-2. Open **Templates** or **Base env** to customize an image. Install tools, sign in, close the terminal and save. You can also start with the provider default.
-3. Choose **New machine**, select your projects and accept the new backend in T3 Code. Review the selected files and destination before handing off a project.
-4. In **Settings**, add more accounts, provision developer settings and set sleep and spending limits. Switching accounts keeps the other machines connected.
+1. Open A3Dock in the menu bar and connect a provider. Use **Add provider** for another account.
+2. In **Settings → Templates**, use a setup machine for a private image. Finish the sign-in checklist, close any setup terminal and save. For a tool and package list, choose **Portable template** to save without starting a machine.
+3. Use **Sync credentials and keys** to enroll trusted destinations. **Sync template across accounts** copies the declared setup and can include that enrollment. Browser sessions, private SSH keys and arbitrary files stay in the original workspace.
+4. Choose **New machine**, select your template and projects, and accept the backend in T3 Code. Check the destination before sending project files.
+5. Open machine details for terminal options, previews, sign-ins and sizing. In **Settings**, configure sleep and spending or add the MCP server to Claude Code and Codex.
 
-<img src="apps/desktop/docs/screenshots/picker-dark.png" alt="Provider picker showing memory, disk and session limits" width="304"> <img src="apps/desktop/docs/screenshots/list-light.png" alt="Machines with an unconfirmed sleep warning and estimated costs" width="304">
-
-To let Claude Code or Codex on your computer manage machines, click "Add" next to them in A3Dock's settings.
+<img src="apps/desktop/docs/screenshots/picker-dark.png" alt="Choose a provider and compare sleep and session behavior" width="304"> <img src="apps/desktop/docs/screenshots/list-light.png" alt="Machine status, spending and account switching in light mode" width="304">
 
 ## Development
 
@@ -107,6 +91,10 @@ bun --filter @a3dock/desktop dev   # the panel alone in a browser, on mock data
 
 See the [release guide](apps/desktop/docs/releases.md), [architecture](apps/desktop/docs/architecture.md), [provider guide](apps/desktop/docs/providers.md) and [local checks](CONTRIBUTING.md).
 
-## License
+## Credits and license
 
-[MIT](LICENSE). Based on t3boat by Pau Kraft. Not affiliated with or endorsed by T3 Code or Agent37.
+A3Dock is based on [paukraft/t3boat](https://github.com/paukraft/t3boat) by Pau Kraft. The [MIT license](LICENSE) preserves his copyright. The theme and UI components come from [T3 Code](https://github.com/pingdotgg/t3code/tree/a04b1b197514db7adea22b8011257e73ae47d1a0/apps/web/src) under [its MIT license](apps/desktop/src/components/ui/LICENSE).
+
+Theo’s T3 ecosystem inspired the name. I used my own initial, A for Arav, in A3 so I wouldn’t step on his brand.
+
+A3Dock is an independent open-source app. It is not affiliated with or endorsed by T3 Code or any supported sandbox provider.

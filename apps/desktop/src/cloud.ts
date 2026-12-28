@@ -1,10 +1,10 @@
-import type { MachineView, UiState } from "./types";
+import type { BaseEnvStepId, MachineView, Size, UiState } from "./types";
 import catalog from "./providers.json";
 import branding from "../src-tauri/tauri.conf.json";
 
 export const APP_NAME = branding.productName;
 export type ProviderId = "agent37" | "boat" | "instabox" | "daytona" | "e2b" | "sprites" | "blaxel" | "modal" | "vercel" | "ssh";
-type Flag = "autoSleep" | "instantWake" | "snapshotsOrBaseEnv" | "baseEnv" | "templateBuilder" | "diskResize" |
+type Flag = "autoSleep" | "instantWake" | "snapshotsOrBaseEnv" | "templateBuilder" | "diskResize" |
   "resize" | "onlineDiskGrowth" | "billingAndCost" | "estimatedCost" | "nativeSpendLimit" | "wallet" | "oauthAuth" | "apiKeyAuth" |
   "sshExecTransport" | "previews" | "secretProxy" | "gpu";
 
@@ -12,7 +12,9 @@ export interface Provider {
   id: ProviderId;
   name: string;
   keyUrl: string;
-  sleep: "Memory" | "Disk" | "None";
+  billingUrl?: string | null;
+  sleep: "Memory" | "Disk";
+  sizing: "vm" | "session" | "container" | "workload";
   session: string;
   sessionShort: string;
   idleCost: string;
@@ -39,25 +41,36 @@ export interface AccountView {
 
 export interface LaunchOptions {
   template: string;
+  base?: string;
   secrets: string[];
   gpu: string;
 }
 
 export interface Catalog {
   active: string;
-  images: { name: string; reference: string; source: string | null; savedAt: number }[];
+  images: {
+    name: string; reference: string; source: string | null; savedAt: number;
+    portable: boolean; recipe: { tools: boolean; packages: string[] } | null;
+  }[];
   draft: {
-    id: string | null; tag: string; name: string; tools: boolean; paused: boolean;
+    id: string | null; tag: string; name: string; tools: boolean; packages: string[]; paused: boolean;
     prepared: boolean; lastOpen: number; cleanup: boolean; warning: boolean;
   } | null;
 }
 
 export type TemplateAction =
-  | { action: "open" | "pause" | "save" | "discard" }
-  | { action: "start"; name: string; source: string; tools: boolean }
-  | { action: "select"; reference: string };
+  | { action: "open" | "resume" | "pause" | "save" | "discard" | "refresh" | "cancelLogin" }
+  | { action: "signIn"; step: BaseEnvStepId }
+  | { action: "start" | "saveRecipe"; name: string; source: string; tools: boolean; packages?: string[] }
+  | { action: "select" | "forget"; reference: string };
 
-export interface Target { account: string; reference: string }
+export type TerminalRequest =
+  | { kind: "shell" | "diagnostics" }
+  | { kind: "attach"; session: string }
+  | { kind: "command"; command: string }
+  | { kind: "logs"; service: "boot" | "watchdog" | "gateway" | "t3" };
+
+export interface Target { account: string; reference: string; connection: string; machine?: string }
 export interface Choice { name: string; enabled: boolean; target: Target }
 export interface Developer {
   claudeKey: string;
@@ -124,17 +137,35 @@ export function validateProfile(profile: Profile): string | null {
 
 export const profileHelp: Partial<Record<ProviderId,string>> = {
   modal: "Use the token ID and secret from the same Modal token.",
-  ssh: "Choose a dedicated Linux host with a verified host key and root or passwordless sudo. The app installs T3 Code there.",
+  ssh: "Use a trusted Linux SSH host with Docker or Podman and root or passwordless sudo. Each machine gets its own container.",
   instabox: "Use a workspace key with machine access. Saving templates also requires image access.",
   sprites: "Use a Sprites 2 token for the organization that owns your machines.",
   e2b: "Use the key issued by the selected E2B-compatible host.",
   vercel: "Use an access token with Sandbox access to the selected project.",
 };
 
-export const sizeSpecs: Partial<Record<ProviderId, [string, string]>> = {
+export function sizingHint({ sizing, id }: Provider, workload?: boolean): string {
+  if (workload == null && (id === "instabox" || id === "e2b")) {
+    return "Eligible machines resize while idle. On fixed plans or templates, the profile limits the guest workload.";
+  }
+  switch (workload ? "workload" : sizing) {
+    case "vm": return "Changes VM resources while idle. Disk changes may restart the machine.";
+    case "session": return "Resizing saves the filesystem and starts a new session. Running processes end.";
+    case "container": return "Applies CPU and memory limits to this container. Host charges continue.";
+    case "workload": return "Limits build concurrency, CPU affinity and the Node heap within the host’s available resources.";
+  }
+}
+
+const sizeSpecs: Partial<Record<ProviderId, [string, string]>> = {
   vercel: ["2 vCPU", "4 vCPU"],
   boat: ["Small", "Default"],
   daytona: ["VM Medium", "VM Large"],
   blaxel: ["4 GB RAM", "8 GB RAM"],
   modal: ["2 vCPU · 4 GB", "4 vCPU · 8 GB"],
 };
+
+// Use the same shape description in launch, details and the resize picker.
+export function sizeSpec(provider: Provider, size: Size, workload?: boolean) {
+  if (workload) return size.id === "small" ? "2 jobs · ≤3 GB heap" : "4 jobs · ≤6 GB heap";
+  return sizeSpecs[provider.id]?.[size.id === "small" ? 0 : 1] ?? size.spec;
+}
