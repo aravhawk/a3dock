@@ -11,10 +11,10 @@ pub const MEMORY_USD_PER_GB_MONTH: f64 = 0.70;
 pub const VM_MULTIPLIER: f64 = 2.5;
 pub const DISK_USD_PER_GB_MONTH: f64 = 0.08;
 pub const SNAPSHOT_USD_PER_GB_MONTH: f64 = 0.08;
-/// The disk t337 gives a new machine, in GB.
+/// The disk A3Dock gives a new machine, in GB.
 pub const DEFAULT_DISK_GB: u32 = 10;
 
-/// A machine size t337 offers.
+/// A machine size A3Dock offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Size {
@@ -38,7 +38,7 @@ impl Size {
         Resources { cpu: self.cpu, memory: self.memory_gb, disk: disk_gb }
     }
 
-    /// The size with this shape, if t337 offers it.
+    /// The size with this shape, if A3Dock offers it.
     pub fn of(resources: &Resources) -> Option<&'static Size> {
         SIZES.iter().find(|s| s.cpu == resources.cpu && s.memory_gb == resources.memory)
     }

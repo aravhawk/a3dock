@@ -139,7 +139,7 @@ impl Edge {
     }
 
     pub fn auth_header(&self) -> &'static str {
-        if self.portable { "x-t337-authorization" } else { "authorization" }
+        if self.portable { "x-a3dock-authorization" } else { "authorization" }
     }
 }
 
@@ -255,7 +255,7 @@ impl Provider {
             return agent::edge(agent, id, port);
         }
         let edge = self.routes.read().unwrap().get(id).cloned().context("The machine route is reconnecting.")?;
-        edge.header("x-t337-key", secret)?.header("x-t337-port", &port.to_string())
+        edge.header("x-a3dock-key", secret)?.header("x-a3dock-port", &port.to_string())
     }
 
     pub async fn wait_ready(&self, created: &Instance) -> Result<()> {
@@ -405,5 +405,5 @@ pub fn forward_header(name: &str) -> bool {
             | "e2b-traffic-access-token"
             | "authorization"
             | "proxy-authorization"
-    ) && !name.starts_with("x-t337-")
+    ) && !name.starts_with("x-a3dock-")
 }

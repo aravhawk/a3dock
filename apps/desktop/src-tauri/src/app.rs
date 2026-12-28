@@ -90,7 +90,7 @@ const KEY_CHECKS: usize = 10;
 /// Identifies an Agent37 key in the state file without holding it: the truncated SHA-256.
 pub fn key_id(key: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(format!("t337 agent37 key\0{}", key.trim()));
+    let digest = Sha256::digest(format!("a3dock agent37 key\0{}", key.trim()));
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -179,9 +179,9 @@ pub struct MachineView {
     pub paired: bool,
     /// Its agents whose sign-in is known.
     pub agents: Vec<AgentLogin>,
-    /// No agent there is signed in: it needs one of those t337 can sign in.
+    /// No agent there is signed in: it needs one of those A3Dock can sign in.
     pub needs_sign_in: bool,
-    /// The browser sign-in t337 runs there.
+    /// The browser sign-in A3Dock runs there.
     pub login: Option<crate::machine::login::LoginView>,
     /// Empty while unknown.
     pub t3_version: String,
@@ -278,8 +278,8 @@ impl Creating {
 
 /// An instance with this app's tag that it doesn't track: not a machine, not being made or
 /// deleted, not the base env. A create whose answer was lost and whose key Agent37 didn't honour,
-/// a create that finished after the reaper gave up looking, or another computer's t337 on the
-/// same workspace. It bills its disk until someone deletes it; t337 never does on its own.
+/// a create that finished after the reaper gave up looking, or another computer's A3Dock on the
+/// same workspace. It bills its disk until someone deletes it; A3Dock never does on its own.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Untracked {
@@ -338,7 +338,7 @@ pub struct App {
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
-/// How the base env reaches its VM, and its options. `App::new` takes this app's SSH and t337's
+/// How the base env reaches its VM, and its options. `App::new` takes this app's SSH and A3Dock's
 /// names; tests and the live check bring their own. `options.app` is always the app's tag.
 pub struct BaseEnvSetup {
     pub forwarder: Arc<dyn Forwarder>,
@@ -1462,7 +1462,7 @@ pub struct AgentLogin {
     pub instance_id: String,
     pub name: String,
     pub signed_in: bool,
-    /// t337 can sign it in there.
+    /// A3Dock can sign it in there.
     pub can_sign_in: bool,
 }
 
@@ -1644,7 +1644,7 @@ pub fn open_web_page(url: &str) -> Result<()> {
         bail!("Only HTTPS pages can be opened.");
     }
     // For headless runs (the live end-to-end check): nobody is at this browser.
-    if std::env::var_os("T337_NO_BROWSER").is_some() {
+    if std::env::var_os("A3DOCK_NO_BROWSER").is_some() {
         return Ok(());
     }
     open_url(parsed.as_str())

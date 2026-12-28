@@ -8,7 +8,7 @@
   <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
   <rect x="102" y="102" width="820" height="820" rx="184" fill="none" stroke="#fff" stroke-opacity="0.14" stroke-width="4"/>
   <g fill="none" stroke="#fff" stroke-width="78" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M266 355 H449 L346 478 C420 468 468 521 468 577 C468 640 419 677 361 677 C312 677 275 656 252 617"/>
-    <path d="M568 355 H766 L642 677"/>
+    <path d="M218 677 L339 347 L460 677 M257 572 H421" />
+    <path d="M598 355 H781 L678 478 C752 468 800 521 800 577 C800 640 751 677 693 677 C644 677 607 656 584 617" />
   </g>
 </svg>

@@ -20,7 +20,7 @@ test("gateway rejects missing authentication, protected ports and malformed targ
   const port = await listen(t, gateway(key));
   for (const [token, target] of [["", 3773], [key, 22], [key, 3777], [key, 49983], [key, "3773/"]]) {
     const response = await fetch("http://127.0.0.1:" + port, {
-      headers: { "x-t337-key": token, "x-t337-port": String(target) },
+      headers: { "x-a3dock-key": token, "x-a3dock-port": String(target) },
     });
     assert.equal(response.status, 403);
   }
@@ -42,9 +42,9 @@ test("HTTP streams to the chosen port without disclosing edge credentials", asyn
   const response = await fetch("http://127.0.0.1:" + port + "/items?sort=asc", {
     method: "POST",
     headers: {
-      "x-t337-key": key,
-      "x-t337-port": String(destination),
-      "x-t337-authorization": "Bearer t3",
+      "x-a3dock-key": key,
+      "x-a3dock-port": String(destination),
+      "x-a3dock-authorization": "Bearer t3",
       "x-daytona-preview-token": "hidden",
       "x-blaxel-authorization": "hidden",
       "e2b-traffic-access-token": "hidden",
@@ -68,7 +68,7 @@ test("gateway passes an HTTP upgrade and duplex bytes", { timeout: 5000 }, async
   const echo = createServer();
   echo.on("upgrade", (req, socket) => {
     assert.equal(req.headers.authorization, "Bearer rpc");
-    assert.equal(req.headers["x-t337-key"], undefined);
+    assert.equal(req.headers["x-a3dock-key"], undefined);
     socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
     socket.pipe(socket);
     t.after(() => socket.destroy());
@@ -77,7 +77,7 @@ test("gateway passes an HTTP upgrade and duplex bytes", { timeout: 5000 }, async
   const port = await listen(t, gateway(key));
   const call = request({
     host: "127.0.0.1", port, path: "/ws?client=desktop",
-    headers: { "x-t337-key": key, "x-t337-port": destination, "x-t337-authorization": "Bearer rpc",
+    headers: { "x-a3dock-key": key, "x-a3dock-port": destination, "x-a3dock-authorization": "Bearer rpc",
       Connection: "Upgrade", Upgrade: "websocket" },
   });
   call.end();

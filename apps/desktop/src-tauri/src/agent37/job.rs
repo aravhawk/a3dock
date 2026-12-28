@@ -1,5 +1,5 @@
 //! Long-running commands followed as they write, in place of a streaming exec, which Agent37
-//! doesn't have. A job runs detached with its stdout in `$HOME/.t337/jobs/<id>.log`, its stderr
+//! doesn't have. A job runs detached with its stdout in `$HOME/.a3dock/jobs/<id>.log`, its stderr
 //! in `<id>.err`, and its exit code written to `<id>.exit` as it ends; `Job` polls those files
 //! with sync exec from the offsets it has read up to.
 
@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 /// On the instance; `$HOME` is `/root` there.
-const JOBS_DIR: &str = "$HOME/.t337/jobs";
+const JOBS_DIR: &str = "$HOME/.a3dock/jobs";
 /// Most bytes of stdout and of stderr one poll reads. As base64 both fit exec's 512 KB of output.
 const OUT_PER_POLL: u64 = 192 * 1024;
 const ERR_PER_POLL: u64 = 48 * 1024;
@@ -337,7 +337,7 @@ mod tests {
 
     #[tokio::test]
     async fn poll_and_job_commands_work_in_a_real_shell() {
-        let home = std::env::temp_dir().join(format!("t337-job-{}", random_id()));
+        let home = std::env::temp_dir().join(format!("a3dock-job-{}", random_id()));
         std::fs::create_dir_all(&home).unwrap();
         let sh = |cmd: &str| {
             let out = std::process::Command::new("sh").arg("-c").arg(cmd).env("HOME", &home).output().unwrap();
@@ -356,14 +356,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_pid_from_another_boot_is_not_the_jobs() {
-        let home = std::env::temp_dir().join(format!("t337-job-boot-{}", random_id()));
+        let home = std::env::temp_dir().join(format!("a3dock-job-boot-{}", random_id()));
         std::fs::create_dir_all(&home).unwrap();
         let sh = |cmd: &str| {
             let out = std::process::Command::new("sh").arg("-c").arg(cmd).env("HOME", &home).output().unwrap();
             ExecResult { exit_code: out.status.code(), stdout: String::from_utf8_lossy(&out.stdout).into(), ..Default::default() }
         };
         sh(&job_command("j2", "true"));
-        let boot = home.join(".t337/jobs/j2.boot");
+        let boot = home.join(".a3dock/jobs/j2.boot");
         assert_eq!(std::fs::read_to_string(&boot).unwrap(), std::fs::read_to_string(BOOT_ID).unwrap());
         // A live process with the job's pid, in this boot: alive.
         let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();

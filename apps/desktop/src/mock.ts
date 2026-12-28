@@ -26,7 +26,7 @@ import type {
 
 type Seed = Pick<MachineView, "id" | "name" | "size" | "state" | "detail" | "paired"> & Partial<MachineView>;
 
-/** T3's default Claude and Codex instances (those t337 signs in), both signed in or neither. */
+/** T3's default Claude and Codex instances (those A3Dock signs in), both signed in or neither. */
 const agents = (signedIn: boolean): Pick<MachineView, "agents" | "needsSignIn"> => ({
   agents: [
     { instanceId: "claudeAgent", name: "Claude", signedIn, canSignIn: true },

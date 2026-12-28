@@ -180,16 +180,16 @@ pub(crate) fn script_vm(fake: &FakeAgent37, stage: &Stage, ran: &Ran) {
     fake.on_exec(move |_, cmd, _| {
         ran.lock().unwrap().push(cmd.to_owned());
         let done = |stdout: &str| Some(ExecReply::Done(ExecResult { exit_code: Some(0), stdout: stdout.into(), ..Default::default() }));
-        if cmd.starts_with("bash /tmp/t337-provision-") {
+        if cmd.starts_with("bash /tmp/a3dock-provision-") {
             // provision.sh starts the supervisor, which starts T3.
             stage.lock().unwrap().t3_down = false;
             return done("{\"environmentId\":\"env\",\"upstreamToken\":\"up\"}\n");
         }
         // The machine's own tools.sh; the base env's runs its stub under the fake's home.
-        if cmd.contains("t337-provision-") || cmd.contains("/root/.t337/tools.sh stage-t3") || cmd.contains("/root/.t337/tools.sh install") {
+        if cmd.contains("a3dock-provision-") || cmd.contains("/root/.a3dock/tools.sh stage-t3") || cmd.contains("/root/.a3dock/tools.sh install") {
             return done("");
         }
-        if cmd == "/root/.t337/tools.sh status" {
+        if cmd == "/root/.a3dock/tools.sh status" {
             return done("{\"gh\":{\"installed\":true,\"signedIn\":true,\"account\":\"me\"}}\n");
         }
         None
@@ -202,7 +202,7 @@ pub(crate) fn client(fake: &FakeAgent37, edge: &str) -> Client {
 }
 
 pub(crate) fn temp_dir(test: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("t337-{test}-{}-{}", std::process::id(), random_token_lower()));
+    let dir = std::env::temp_dir().join(format!("a3dock-{test}-{}-{}", std::process::id(), random_token_lower()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("machine")).unwrap();
     dir
@@ -226,7 +226,7 @@ pub(crate) fn desktop(dir: &Path, version: &str) -> T3Desktop {
 pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str, desktop_version: &str) -> Harness {
     let dir = temp_dir(test);
     let fake = FakeAgent37::start().await;
-    let instance = fake.add_instance("agent37-ubuntu", Resources { cpu: 2, memory: 4, disk: 10 }, json!({"app": "t337-test"}));
+    let instance = fake.add_instance("agent37-ubuntu", Resources { cpu: 2, memory: 4, disk: 10 }, json!({"app": "a3dock-test"}));
     fake.set_status(&instance.id, state);
     let (url, stage) = serve_stand().await;
     let ran = Ran::default();
@@ -237,7 +237,7 @@ pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str,
         ssh: Some(Ssh::new(a37.clone(), &dir).unwrap()),
         cloud: a37.into(),
         spend: Default::default(),
-        app_tag: "t337-test".into(),
+        app_tag: "a3dock-test".into(),
         t3: desktop(&dir, desktop_version),
         settings: RwLock::new(Settings::default()),
         events: events_tx,
@@ -330,7 +330,7 @@ async fn wakes_with_start() {
     assert!(h.called("start"));
     assert!(h.requested("POST /activity"));
     assert_eq!(h.stage.lock().unwrap().keyless, 0);
-    assert!(!h.ran("t337-provision"), "nothing to provision");
+    assert!(!h.ran("a3dock-provision"), "nothing to provision");
 }
 
 /// New scripts alone don't hold a wake up: the run loop applies them live. Nor does the
@@ -339,7 +339,7 @@ async fn wakes_with_start() {
 async fn wake_leaves_new_scripts_to_the_run_loop() {
     let h = harness("wake-scripts", Status::Sleeping, "1.0", "older", "1.0").await;
     h.machine.ensure_awake("a test").await.unwrap();
-    assert!(!h.ran("t337-provision"));
+    assert!(!h.ran("a3dock-provision"));
     assert!(!h.requested("GET /status?fresh"));
     assert_eq!(h.machine.record().provision_revision, "older");
 }
@@ -350,7 +350,7 @@ async fn wake_moves_to_the_desktop_version() {
     let h = harness("wake-version", Status::Sleeping, "1.0", "older", "2.0").await;
     h.machine.ensure_awake("a test").await.unwrap();
     assert!(h.requested("GET /status?fresh"));
-    assert!(h.ran("bash /tmp/t337-provision-"));
+    assert!(h.ran("bash /tmp/a3dock-provision-"));
     let record = h.machine.record();
     assert_eq!((record.t3_version.as_str(), record.provision_revision), ("2.0", provision::revision()));
 }
@@ -361,7 +361,7 @@ async fn wake_defers_the_upgrade_while_busy() {
     let h = harness("wake-busy", Status::Sleeping, "1.0", "older", "2.0").await;
     h.set_status(status("active", true));
     h.machine.ensure_awake("a test").await.unwrap();
-    assert!(!h.ran("t337-provision"));
+    assert!(!h.ran("a3dock-provision"));
     assert_eq!(h.machine.record().t3_version, "1.0");
 }
 
@@ -370,7 +370,7 @@ async fn wake_defers_the_upgrade_while_busy() {
 async fn stages_the_desktop_version_beside_the_running_one() {
     let h = harness("stage", Status::Running, "1.0", "older", "2.0").await;
     h.machine.stage_upgrade().await.unwrap();
-    assert!(h.ran("/root/.t337/tools.sh stage-t3 2.0"));
+    assert!(h.ran("/root/.a3dock/tools.sh stage-t3 2.0"));
     // Nothing to download once the machine runs T3 Code's version.
     let h = harness("stage-same", Status::Running, "2.0", "older", "2.0").await;
     h.machine.stage_upgrade().await.unwrap();
@@ -386,7 +386,7 @@ async fn a_cold_wake_without_t3_provisions_again() {
     h.fake.set_status_reason(&h.machine.id(), Some(reason));
     h.stage.lock().unwrap().t3_down = true;
     h.machine.ensure_awake("a test").await.unwrap();
-    assert!(h.ran("bash /tmp/t337-provision-"));
+    assert!(h.ran("bash /tmp/a3dock-provision-"));
     assert_eq!(h.machine.power(), Power::Running);
 }
 
@@ -670,7 +670,7 @@ async fn the_disk_grows_while_idle_and_warns_once() {
     assert!(!h.called("resize"), "not with a shell open there");
     h.machine.note_user_action();
     h.machine.maintain(&st(with_disk(idle_for(150), 9, 10))).await;
-    assert!(!h.called("resize"), "not right after an action through t337");
+    assert!(!h.called("resize"), "not right after an action through A3Dock");
     *h.machine.last_user_action.lock().unwrap() = None;
 
     h.machine.maintain(&st(with_disk(idle_for(150), 9, 10))).await;
@@ -701,7 +701,7 @@ async fn a_lost_keepalive_port_is_made_again() {
     let url = h.machine.record().keepalive_url;
     let ports = h.fake.instance(&h.machine.id()).unwrap().public_ports;
     assert_eq!(ports.iter().find(|p| p.port == provision::KEEPALIVE_PORT).map(|p| p.url.clone()), Some(url));
-    assert!(h.ran("bash /tmp/t337-provision-"));
+    assert!(h.ran("bash /tmp/a3dock-provision-"));
     // Still there: nothing to do.
     let runs = h.ran.lock().unwrap().len();
     h.machine.repair_keepalive().await.unwrap();
@@ -716,15 +716,15 @@ async fn a_keepalive_repair_that_failed_is_made_again() {
     let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let flag = fail_once.clone();
     h.fake.on_exec(move |_, cmd, _| {
-        (cmd.starts_with("bash /tmp/t337-provision-") && flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+        (cmd.starts_with("bash /tmp/a3dock-provision-") && flag.swap(false, std::sync::atomic::Ordering::SeqCst))
             .then(|| ExecReply::Refused(503, json!({"error": "exec_unavailable", "message": "fake: try again"})))
     });
     let old = h.machine.record().keepalive_url;
     assert!(h.machine.repair_keepalive().await.is_err());
     assert_eq!(h.machine.record().keepalive_url, old, "the watchdog still pings the old URL");
-    assert!(!h.ran("bash /tmp/t337-provision-"));
+    assert!(!h.ran("bash /tmp/a3dock-provision-"));
     h.machine.repair_keepalive().await.unwrap();
-    assert!(h.ran("bash /tmp/t337-provision-"), "provisioned on the second try");
+    assert!(h.ran("bash /tmp/a3dock-provision-"), "provisioned on the second try");
     let ports = h.fake.instance(&h.machine.id()).unwrap().public_ports;
     let url = ports.iter().find(|p| p.port == provision::KEEPALIVE_PORT).map(|p| p.url.clone());
     assert_eq!(Some(h.machine.record().keepalive_url), url);
@@ -758,14 +758,14 @@ async fn a_dead_watchdog_is_reinstalled_then_the_app_sleeps_the_machine() {
     h.stage.lock().unwrap().watchdog_down = true;
     let run = tokio::spawn(h.machine.clone().run());
     until("its status called stale", 10, || h.machine.watchdog_unanswered()).await;
-    until("provisioned again", 20, || h.ran("bash /tmp/t337-provision-")).await;
+    until("provisioned again", 20, || h.ran("bash /tmp/a3dock-provision-")).await;
     assert!(!h.machine.unwatched(), "it gets its chance first");
     until("given up on", 20, || h.machine.unwatched()).await;
     assert_eq!(h.notifications(), ["dev's watchdog isn't answering"]);
     until("asleep", 20, || h.machine.power() == Power::Stopped).await;
     assert!(h.called("sleep"));
     assert!(h.requested("GET /api/orchestration/shell"), "T3 was asked what runs first");
-    assert_eq!(h.ran.lock().unwrap().iter().filter(|c| c.starts_with("bash /tmp/t337-provision-")).count(), 1);
+    assert_eq!(h.ran.lock().unwrap().iter().filter(|c| c.starts_with("bash /tmp/a3dock-provision-")).count(), 1);
     assert!(h.notifications().is_empty(), "told once");
     until("the upstream closed", 5, || h.stage.lock().unwrap().sockets == 0).await;
     let ping = tokio_tungstenite::tungstenite::Message::text(json!({"_tag": "Ping"}).to_string());
@@ -783,13 +783,13 @@ async fn a_watchdog_provisioning_brings_back_is_followed_again() {
     h.stage.lock().unwrap().watchdog_down = true;
     let stage = h.stage.clone();
     h.fake.on_exec(move |_, cmd, _| {
-        if cmd.starts_with("bash /tmp/t337-provision-") {
+        if cmd.starts_with("bash /tmp/a3dock-provision-") {
             stage.lock().unwrap().watchdog_down = false;
         }
         None
     });
     let run = tokio::spawn(h.machine.clone().run());
-    until("provisioned again", 20, || h.ran("bash /tmp/t337-provision-")).await;
+    until("provisioned again", 20, || h.ran("bash /tmp/a3dock-provision-")).await;
     until("answering again", 15, || !h.machine.watchdog_unanswered() && h.machine.watchdog_status().is_some()).await;
     assert!(!h.machine.unwatched());
     assert!(h.notifications().is_empty());
@@ -809,7 +809,7 @@ fn fake_tools(dir: &Path, login: &str) -> String {
 /// Runs `tools.sh login` jobs with `tools` in place of the VM's.
 fn script_logins(h: &Harness, tools: String) {
     h.fake.on_exec(move |_, cmd, background| {
-        (background && cmd.contains("/root/.t337/tools.sh login")).then(|| ExecReply::Run(cmd.replace("/root/.t337/tools.sh", &tools)))
+        (background && cmd.contains("/root/.a3dock/tools.sh login")).then(|| ExecReply::Run(cmd.replace("/root/.a3dock/tools.sh", &tools)))
     });
 }
 
@@ -819,7 +819,7 @@ async fn signs_github_in_with_a_device_code() {
     let h = harness("github", Status::Running, "1.0", &provision::revision(), "1.0").await;
     let tools = fake_tools(
         &h.dir,
-        "echo 'T337_URL https://github.com/login/device?t=signs-github'; echo 'T337_CODE ABCD-1234'; sleep 1; echo T337_DONE",
+        "echo 'A3DOCK_URL https://github.com/login/device?t=signs-github'; echo 'A3DOCK_CODE ABCD-1234'; sleep 1; echo A3DOCK_DONE",
     );
     script_logins(&h, tools);
     let m = h.machine.clone();
@@ -834,7 +834,7 @@ async fn signs_github_in_with_a_device_code() {
     h.machine.sign_in_github().await.unwrap();
     assert_eq!(seen.await.unwrap(), "ABCD-1234");
     assert!(crate::app::OPENED.lock().unwrap().iter().any(|u| u.contains("signs-github")));
-    assert!(h.ran("/root/.t337/tools.sh install gh"));
+    assert!(h.ran("/root/.a3dock/tools.sh install gh"));
     assert_eq!(h.machine.record().github, Some(true));
     assert!(h.machine.login_view().is_none());
 }
@@ -850,8 +850,8 @@ async fn relays_a_browser_sign_ins_callback() {
     let tools = fake_tools(
         &h.dir,
         &format!(
-            "echo 'T337_URL {url}'; echo 'T337_CALLBACK {port}'; echo 'T337_RELAY 3776'; \
-             until [ -e {c} ]; do sleep 0.1; done; echo T337_DONE",
+            "echo 'A3DOCK_URL {url}'; echo 'A3DOCK_CALLBACK {port}'; echo 'A3DOCK_RELAY 3776'; \
+             until [ -e {c} ]; do sleep 0.1; done; echo A3DOCK_DONE",
             c = called.display()
         ),
     );
@@ -885,7 +885,7 @@ async fn the_callback_relay_refuses_other_hosts() {
 #[tokio::test]
 async fn a_cancelled_sign_in_stops_its_job() {
     let h = harness("cancel", Status::Running, "1.0", &provision::revision(), "1.0").await;
-    let tools = fake_tools(&h.dir, "echo 'T337_URL https://github.com/login/device?t=cancel'; echo 'T337_CODE WXYZ-9876'; sleep 300");
+    let tools = fake_tools(&h.dir, "echo 'A3DOCK_URL https://github.com/login/device?t=cancel'; echo 'A3DOCK_CODE WXYZ-9876'; sleep 300");
     script_logins(&h, tools);
     let m = h.machine.clone();
     let signing_in = tokio::spawn(async move { m.sign_in_github().await });
@@ -895,6 +895,6 @@ async fn a_cancelled_sign_in_stops_its_job() {
     assert!(e.is::<login::Cancelled>());
     assert!(h.ran("ps -o pid= --ppid"), "its tree was stopped");
     assert!(h.ran("/proc/sys/kernel/random/boot_id"), "only in the boot it started in");
-    assert!(h.ran("rm -f $HOME/.t337/jobs/"), "its files went");
+    assert!(h.ran("rm -f $HOME/.a3dock/jobs/"), "its files went");
     assert!(h.ran("jobs/gh.raw"), "the CLI's output too");
 }

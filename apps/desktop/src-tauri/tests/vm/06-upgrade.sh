@@ -7,7 +7,7 @@ source "$(dirname "$0")/lib.sh"
 name="${1:?name}" from="${2:?from}" to="${3:?to}"
 id="$(cat "$STATE/$name")"
 
-pids() { ax "$id" '/root/.t337/boot.sh status'; }
+pids() { ax "$id" '/root/.a3dock/boot.sh status'; }
 before="$(pids)"
 
 t="$(now)"
@@ -30,10 +30,10 @@ log "live, new scripts: $(since "$t")s, $out; before $before after $after"
 [ "$(jq .t3 <<<"$before")" = "$(jq .t3 <<<"$after")" ] || die "T3 restarted on a live provision"
 [ "$(jq .supervisor <<<"$before")" != "$(jq .supervisor <<<"$after")" ] || die "the supervisor kept running old code"
 [ "$(jq .watchdog <<<"$before")" != "$(jq .watchdog <<<"$after")" ] || die "the watchdog kept running old code"
-ax "$id" 'grep adopted /root/.t337/boot.log | tail -n 2'
+ax "$id" 'grep adopted /root/.a3dock/boot.log | tail -n 2'
 
 t="$(now)"
-ax "$id" "/root/.t337/tools.sh stage-t3 $to && ls /root/.t337/staged" || die "stage failed"
+ax "$id" "/root/.a3dock/tools.sh stage-t3 $to && ls /root/.a3dock/staged" || die "stage failed"
 log "staged $to in $(since "$t")s"
 before="$after"
 t="$(now)"
@@ -42,4 +42,4 @@ after="$(pids)"
 log "to $to: $(since "$t")s, $out; before $before after $after"
 [ "$(jq .t3 <<<"$before")" != "$(jq .t3 <<<"$after")" ] || die "T3 not restarted on a new version"
 log "T3 now: $(edge "$id" 3773 /.well-known/t3/environment | head -n1 | jq -c '{serverVersion}')"
-ax "$id" 'ls /root/.t337/staged 2>&1 | head -1; ls /root/.t3/runtime/versions'
+ax "$id" 'ls /root/.a3dock/staged 2>&1 | head -1; ls /root/.t3/runtime/versions'

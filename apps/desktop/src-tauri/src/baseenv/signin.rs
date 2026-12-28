@@ -58,7 +58,7 @@ impl BaseEnv {
 
     /// `tools.sh` keeps the vendor's own output, with the sign-in address, beside the job's.
     async fn remove_login_files(&self, id: &str) {
-        let files = r#"rm -f "$HOME"/.t337/jobs/*.raw "$HOME"/.t337/jobs/*.url "$HOME"/.t337/jobs/*.browser"#;
+        let files = r#"rm -f "$HOME"/.a3dock/jobs/*.raw "$HOME"/.a3dock/jobs/*.url "$HOME"/.a3dock/jobs/*.browser"#;
         let _ = self.inner.client.exec_read(id, files).await;
     }
 
@@ -92,10 +92,10 @@ impl BaseEnv {
             let mut callback = None;
             match word {
                 // Only ever a web page: this is opened on this computer.
-                "T337_URL" if rest.starts_with("https://") && url::Url::parse(rest).is_ok() => url = Some(rest.to_owned()),
-                "T337_CODE" => code = Some(rest.to_owned()),
-                "T337_CALLBACK" => callback = rest.parse::<u16>().ok(),
-                "T337_DONE" => {
+                "A3DOCK_URL" if rest.starts_with("https://") && url::Url::parse(rest).is_ok() => url = Some(rest.to_owned()),
+                "A3DOCK_CODE" => code = Some(rest.to_owned()),
+                "A3DOCK_CALLBACK" => callback = rest.parse::<u16>().ok(),
+                "A3DOCK_DONE" => {
                     finishing = true;
                     self.set_login(|l| l.phase = LoginPhase::Finishing);
                 }

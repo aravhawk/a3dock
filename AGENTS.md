@@ -1,6 +1,6 @@
-# t337
+# A3Dock
 
-t337 is a Tauri menu bar app with a Rust/Cargo backend and a Bun workspace. Use Bun for JavaScript dependencies and scripts.
+A3Dock is a Tauri menu bar app with a Rust/Cargo backend and a Bun workspace. Use Bun for JavaScript dependencies and scripts.
 
 | Task | Working directory | Command |
 | --- | --- | --- |

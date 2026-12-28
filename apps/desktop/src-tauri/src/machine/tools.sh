@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# t337 tools, installed as /root/.t337/tools.sh on base env VMs and machines. The laptop app runs
+# A3Dock tools, installed as /root/.a3dock/tools.sh on base env VMs and machines. The laptop app runs
 # these over Agent37's exec, which runs `sh` with no TTY, no stdin and a 900 s limit: anything
 # long or interactive runs as a job (see `job`). docs/vm-protocol.md is the contract.
 #
 #   tools.sh install gh|claude|codex|ssh-keygen...   idempotent; prints {"<tool>":"<version>",...}
 #   tools.sh status                                   one JSON line: what is installed and signed in
 #   tools.sh ssh-key [title]                          ~/.ssh/id_ed25519, added to GitHub; one JSON line
-#   tools.sh login gh|claude|codex|codex-device|connect   a vendor sign-in, as a job (T337_* lines)
+#   tools.sh login gh|claude|codex|codex-device|connect   a vendor sign-in, as a job (A3DOCK_* lines)
 #   tools.sh job NAME CMD...                          runs `tools.sh CMD...` as job NAME (background exec)
 #   tools.sh job-read NAME OFFSET                     one JSON line: the job's output from OFFSET, and its exit
 #   tools.sh job-stop NAME                            ends the job and everything it started
@@ -16,8 +16,8 @@ set -euo pipefail
 
 export HOME=/root
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-[ ! -x /root/.t337/node/bin/node ] || export PATH="/root/.t337/node/bin:$PATH"
-DIR=/root/.t337
+[ ! -x /root/.a3dock/node/bin/node ] || export PATH="/root/.a3dock/node/bin:$PATH"
+DIR=/root/.a3dock
 if [ "${1:-}" != install ] && [ -r "$DIR/developer.env" ]; then . "$DIR/developer.env"; fi
 JOBS="$DIR/jobs"
 # Where a login's localhost callback is reachable from Agent37's edge while it runs.
@@ -102,9 +102,9 @@ cmd_install() {
 }
 
 # Login shells (SSH) get ~/.local/bin, where claude and codex live. Codex's installer adds its own
-# block too; this one is t337's, kept once.
+# block too; this one is A3Dock's, kept once.
 ensure_profile() {
-  local line='export PATH="$HOME/.local/bin:$PATH" # t337'
+  local line='export PATH="$HOME/.local/bin:$PATH" # a3dock'
   grep -qxF "$line" /root/.profile 2>/dev/null || printf '%s\n' "$line" >>/root/.profile
 }
 
@@ -171,7 +171,7 @@ cmd_status() {
 # A key for git over SSH, added to the signed-in GitHub account, and GitHub's host keys from its
 # API (over HTTPS, so not trusted on first use). Idempotent.
 cmd_ssh_key() {
-  local title="${1:-t337 base env}" added=false pub
+  local title="${1:-A3Dock base env}" added=false pub
   command -v ssh-keygen >/dev/null || die "ssh-keygen is not installed: run tools.sh install ssh-keygen"
   gh auth status --hostname github.com >/dev/null 2>&1 || die "GitHub CLI is not signed in"
   mkdir -p /root/.ssh
@@ -197,11 +197,11 @@ cmd_ssh_key() {
 
 # Prints, as the login goes, lines the app parses (anything else is the vendor's own output, in
 # the job log only):
-#   T337_URL <url>         the page to open in the browser
-#   T337_CODE <code>       a code to show beside it (device logins)
-#   T337_CALLBACK <port>   the login's own server on 127.0.0.1:<port> waits for the browser's redirect
-#   T337_RELAY <port>      ... and is reachable from the edge on 0.0.0.0:<port> while the login runs
-#   T337_DONE              signed in (exit 0)
+#   A3DOCK_URL <url>         the page to open in the browser
+#   A3DOCK_CODE <code>       a code to show beside it (device logins)
+#   A3DOCK_CALLBACK <port>   the login's own server on 127.0.0.1:<port> waits for the browser's redirect
+#   A3DOCK_RELAY <port>      ... and is reachable from the edge on 0.0.0.0:<port> while the login runs
+#   A3DOCK_DONE              signed in (exit 0)
 # The vendor's terminal output is in $JOBS/<login>.raw.
 cmd_login() {
   local what="${1:-}"
@@ -219,7 +219,7 @@ cmd_login() {
     connect) login_connect ;;
     *) die "usage: tools.sh login gh|claude|codex|codex-device|connect" ;;
   esac
-  echo T337_DONE
+  echo A3DOCK_DONE
 }
 
 strip_ansi() { sed -E 's/\x1b\][^\x07\x1b]*(\x07|\x1b\\)//g; s/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g'; }
@@ -242,8 +242,8 @@ login_device() {
   pid=$!
   while kill -0 "$pid" 2>/dev/null && { [ -z "$url" ] || [ -z "$code" ]; }; do
     sleep 0.3
-    [ -n "$url" ] || { url="$(strip_ansi <"$raw" | grep -oE "$url_re[^ ]*" | head -n1 || true)"; [ -z "$url" ] || echo "T337_URL $url"; }
-    [ -n "$code" ] || { code="$(strip_ansi <"$raw" | grep -oE "$code_re" | grep -oE '[A-Z0-9]{4}-[A-Z0-9]{4,6}' | head -n1 || true)"; [ -z "$code" ] || echo "T337_CODE $code"; }
+    [ -n "$url" ] || { url="$(strip_ansi <"$raw" | grep -oE "$url_re[^ ]*" | head -n1 || true)"; [ -z "$url" ] || echo "A3DOCK_URL $url"; }
+    [ -n "$code" ] || { code="$(strip_ansi <"$raw" | grep -oE "$code_re" | grep -oE '[A-Z0-9]{4}-[A-Z0-9]{4,6}' | head -n1 || true)"; [ -z "$code" ] || echo "A3DOCK_CODE $code"; }
   done
   wait_login "$pid" "$raw"
 }
@@ -266,13 +266,13 @@ login_browser() {
   until read -r -t 1 -u 3 url; do kill -0 "$pid" 2>/dev/null || break; done
   exec 3>&-
   if [ -n "$url" ]; then
-    echo "T337_URL $url"
+    echo "A3DOCK_URL $url"
     port="$(callback_port "$url")"
     if [ -n "$port" ]; then
-      echo "T337_CALLBACK $port"
+      echo "A3DOCK_CALLBACK $port"
       relay_to "$port" &
       relay=$!
-      echo "T337_RELAY $RELAY_PORT"
+      echo "A3DOCK_RELAY $RELAY_PORT"
     fi
   fi
   local status=0
@@ -299,7 +299,7 @@ relay_to() {
       c.pipe(u).pipe(c);
       c.on("error", () => u.destroy());
       u.on("error", () => c.destroy());
-    }).listen(Number(process.argv[2]), require("fs").existsSync("/root/.t337/provider") ? "127.0.0.1" : "0.0.0.0");' "$1" "$RELAY_PORT"
+    }).listen(Number(process.argv[2]), require("fs").existsSync("/root/.a3dock/provider") ? "127.0.0.1" : "0.0.0.0");' "$1" "$RELAY_PORT"
 }
 
 # Waits for the login's `script`; on failure prints the end of its output as the reason.
@@ -330,8 +330,8 @@ login_connect() {
       printf 'y\r' >&4
       answered=1
     fi
-    [ -n "$url" ] || { url="$(strip_ansi <"$raw" | grep -oE 'https://accounts\.t3\.codes/device[^ ]*' | head -n1 || true)"; [ -z "$url" ] || echo "T337_URL $url"; }
-    [ -n "$code" ] || { code="$(strip_ansi <"$raw" | sed -n 's/^Code: \([A-Z0-9-]*\).*/\1/p' | head -n1)"; [ -z "$code" ] || echo "T337_CODE $code"; }
+    [ -n "$url" ] || { url="$(strip_ansi <"$raw" | grep -oE 'https://accounts\.t3\.codes/device[^ ]*' | head -n1 || true)"; [ -z "$url" ] || echo "A3DOCK_URL $url"; }
+    [ -n "$code" ] || { code="$(strip_ansi <"$raw" | sed -n 's/^Code: \([A-Z0-9-]*\).*/\1/p' | head -n1)"; [ -z "$code" ] || echo "A3DOCK_CODE $code"; }
   done
   local status=0
   wait_login "$pid" "$raw" || status=$?
@@ -342,7 +342,7 @@ login_connect() {
 
 # --- jobs -----------------------------------------------------------------------------------
 
-# Start with a background exec:  {"command":"/root/.t337/tools.sh job NAME login claude","background":true}
+# Start with a background exec:  {"command":"/root/.a3dock/tools.sh job NAME login claude","background":true}
 # Output (stdout and stderr) goes to $JOBS/NAME.log; the exit code to $JOBS/NAME.exit when it ends.
 cmd_job() {
   local name="$1"
@@ -372,7 +372,7 @@ cmd_job_read() {
     const chunks = [];
     process.stdin.on("data", (c) => chunks.push(c)).on("end", () => {
       const buf = Buffer.concat(chunks);
-      // Whole lines only, so a T337_ line is never split across reads.
+      // Whole lines only, so an A3DOCK_ line is never split across reads.
       const end = process.env.EXIT === "null" ? buf.lastIndexOf(10) + 1 : buf.length;
       const exit = process.env.EXIT === "null" ? null : Number(process.env.EXIT);
       console.log(JSON.stringify({ next: Number(process.env.OFFSET) + end, text: buf.subarray(0, end).toString("utf8"), exit }));
@@ -420,7 +420,7 @@ valid_name() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad job name: $1"; }
 # --- T3 ---------------------------------------------------------------------------------------
 
 # Downloads and unpacks T3 VERSION on a running machine without switching to it, so the wake that
-# moves the machine there only switches and restarts T3. Its launcher goes to a folder of t337's
+# moves the machine there only switches and restarts T3. Its launcher goes to a folder of A3Dock's
 # own: T3 removes a version no launcher points at when it starts. provision.sh drops it.
 cmd_stage_t3() {
   local version="$1"

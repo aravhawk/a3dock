@@ -65,8 +65,8 @@ export function Mark({ size = 22 }: { size?: number }) {
     <svg className="mark" width={size} height={size} viewBox="100 100 824 824" aria-hidden>
       <rect x="100" y="100" width="824" height="824" rx="200" fill="#2453d8" />
       <g fill="none" stroke="#fff" strokeWidth="84" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M266 355H449L346 478C420 468 468 521 468 577C468 640 419 677 361 677C312 677 275 656 252 617" />
-        <path d="M568 355H766L642 677" />
+        <path d="M218 677 L339 347 L460 677 M257 572 H421" />
+        <path d="M598 355 H781 L678 478 C752 468 800 521 800 577 C800 640 751 677 693 677 C644 677 607 656 584 617" />
       </g>
     </svg>
   );

@@ -267,7 +267,7 @@ pub struct Shared {
     pub cloud: Provider,
     pub spend: Arc<Mutex<HashMap<String, crate::store::Spend>>>,
     pub ssh: Option<Ssh>,
-    /// `metadata.app` of this app's instances: "t337", another in tests.
+    /// `metadata.app` of this app's instances: "a3dock", another in tests.
     pub app_tag: String,
     pub t3: T3Desktop,
     pub settings: RwLock<Settings>,
@@ -377,10 +377,10 @@ pub struct MachineRuntime {
     disk: Mutex<resize::DiskState>,
     /// The last resize Agent37 refused: not asked again for a while.
     refused_resize: Mutex<Option<resize::Refusal>>,
-    /// Its T3 projects as last read, and those t337 is adding.
+    /// Its T3 projects as last read, and those A3Dock is adding.
     projects: Mutex<Vec<projects::MachineProject>>,
     adding: Mutex<Vec<projects::MachineProject>>,
-    /// The browser sign-in t337 runs there.
+    /// The browser sign-in A3Dock runs there.
     login: Mutex<Option<login::Login>>,
 }
 
@@ -668,7 +668,7 @@ impl MachineRuntime {
     }
 
     pub(crate) fn auth_header(&self) -> &'static str {
-        if self.provider().agent37().is_some() { "authorization" } else { "x-t337-authorization" }
+        if self.provider().agent37().is_some() { "authorization" } else { "x-a3dock-authorization" }
     }
 
     pub(crate) fn t3(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
@@ -803,7 +803,7 @@ impl MachineRuntime {
                         self.provider().wait_ready(&vm).await?;
                         // Idempotent on RAM resume. A disk-only restore needs the supervisor back.
                         self.provider()
-                            .exec_ok(&id, "/root/.t337/boot.sh start")
+                            .exec_ok(&id, "/root/.a3dock/boot.sh start")
                             .await
                             .context("starting T3 after resume")?;
                     }
@@ -1072,7 +1072,7 @@ impl MachineRuntime {
         self.used();
     }
 
-    /// Since a person's last use through t337, preview tunnel traffic aside.
+    /// Since a person's last use through A3Dock, preview tunnel traffic aside.
     pub(crate) fn since_user_action(&self) -> Option<Duration> {
         self.last_user_action.lock().unwrap().map(|t| t.elapsed())
     }
@@ -1454,7 +1454,7 @@ impl MachineRuntime {
     }
 
     /// Without its watchdog, every `UNWATCHED_POLL`: asks it again, and puts the machine to sleep
-    /// once nothing runs in T3 and nobody used it through t337 for the idle window. False: not
+    /// once nothing runs in T3 and nobody used it through A3Dock for the idle window. False: not
     /// due yet.
     async fn unwatched_tick(&self) -> bool {
         {

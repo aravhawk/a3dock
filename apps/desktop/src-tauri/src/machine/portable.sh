@@ -3,8 +3,8 @@
 # Install the runtime under the app's own directory, leaving system Node untouched.
 set -euo pipefail
 export HOME=/root
-export PATH="/root/.t337/node/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-dir="$HOME/.t337"
+export PATH="/root/.a3dock/node/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+dir="$HOME/.a3dock"
 mkdir -p "$dir"
 chmod 700 "$dir"
 if ! (command -v curl && command -v flock && command -v git && command -v setsid &&

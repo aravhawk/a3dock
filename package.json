@@ -1,12 +1,12 @@
 {
-  "name": "t337",
+  "name": "a3dock",
   "private": true,
   "workspaces": [
     "apps/*"
   ],
   "scripts": {
-    "dev": "bun --filter @t337/desktop tauri dev",
-    "build": "bun --filter @t337/desktop build",
-    "build:desktop": "bun --filter @t337/desktop tauri build --config src-tauri/tauri.local.json"
+    "dev": "bun --filter @a3dock/desktop tauri dev",
+    "build": "bun --filter @a3dock/desktop build",
+    "build:desktop": "bun --filter @a3dock/desktop tauri build --config src-tauri/tauri.local.json"
   }
 }

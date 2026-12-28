@@ -40,7 +40,7 @@ impl Provider {
         if !path.starts_with('/') || path.ends_with('/') {
             bail!("upload needs an absolute file path, not {path}");
         }
-        let tmp = format!("{path}.t337-{}", super::job::random_id());
+        let tmp = format!("{path}.a3dock-{}", super::job::random_id());
         let result = self.upload_parts(id, bytes, path, &tmp, mode, chunk).await;
         if result.is_err() {
             let cleanup = format!("rm -f {t} {t}.*", t = shell_quote(&tmp));
@@ -86,7 +86,7 @@ impl Provider {
         );
         // Named: a repeat after a lost answer reports the first run instead of joining parts
         // that are gone.
-        let name = format!("t337-upload-{}", super::job::random_id());
+        let name = format!("a3dock-upload-{}", super::job::random_id());
         self.exec_named(id, &finish, &name).await.and_then(super::exec::ok_unit)
     }
 }

@@ -9,7 +9,7 @@ name="${1:?name}" ahead="${2:-9}"
 id="$(cat "$STATE/$name")"
 
 due=$(( ($(date +%s) + ahead * 60) * 1000 ))
-ax "$id" "echo $due > /root/.t337/test-next-due-at"
+ax "$id" "echo $due > /root/.a3dock/test-next-due-at"
 sleep 6
 s="$(wd_ok "$id" GET /status)"
 log "due in $ahead min: $(jq -c '{phase, nextDueAt, workDue}' <<<"$s")"
@@ -35,5 +35,5 @@ s="$(wd_ok "$id" GET /status)"
 log "watchdog after the wake: $(jq -c '{phase, workDue, nextDueAt, resumedAt, wakeCron, keepalive}' <<<"$s")"
 [ "$(jq -r .phase <<<"$s")" = active ] || die "not holding the machine up for the work due"
 log "crons left: $(a37 GET "/instances/$id/crons" | jq -c '[.data[] | {id, name}]')"
-log "cron runs: $(a37 GET "/instances/$id/crons" >/dev/null; ax "$id" 'grep -h "wake cron\|resumed\|active" /root/.t337/watchdog.log | tail -n 6')"
-ax "$id" 'rm -f /root/.t337/test-next-due-at'
+log "cron runs: $(a37 GET "/instances/$id/crons" >/dev/null; ax "$id" 'grep -h "wake cron\|resumed\|active" /root/.a3dock/watchdog.log | tail -n 6')"
+ax "$id" 'rm -f /root/.a3dock/test-next-due-at'

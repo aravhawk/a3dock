@@ -114,7 +114,9 @@ jobs:
       - name: Check the signature and zip the app
         working-directory: apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle
         run: |
-          app=(macos/*.app)
+          app=macos/A3Dock.app
+          test -x "$app/Contents/MacOS/a3dock"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = dev.aravjain.a3dock
           test -x "$app/Contents/Resources/helpers/modal-client"
           codesign --verify --deep --strict --verbose=2 "$app"
           ditto -c -k --keepParent "$app" "$app.zip"

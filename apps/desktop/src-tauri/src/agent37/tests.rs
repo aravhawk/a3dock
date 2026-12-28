@@ -12,7 +12,7 @@ fn small(disk: u32) -> Resources {
 fn new_vm(name: &str) -> NewInstance {
     let mut new = NewInstance::vm("agent37-ubuntu", small(10));
     new.name = Some(name.to_owned());
-    new.metadata = Some(json!({"app": "t337", "machine_id": name}));
+    new.metadata = Some(json!({"app": "a3dock", "machine_id": name}));
     new
 }
 
@@ -118,7 +118,7 @@ async fn instances_go_through_their_lifecycle() {
     assert_eq!(a37.create_instance(&new_vm("a"), "key-a").await.unwrap().id, a.id);
     fake.add_instance("agent37-ubuntu", small(10), json!({"app": "someone-else"}));
     assert_eq!(a37.instances().await.unwrap().len(), 2);
-    let mine = a37.instances_of("t337").await.unwrap();
+    let mine = a37.instances_of("a3dock").await.unwrap();
     assert_eq!(mine.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), [a.id.as_str()]);
 
     let patched = a37
@@ -244,7 +244,7 @@ async fn a_job_reads_more_output_than_one_poll_holds() {
     assert_eq!(n, 100_000);
     assert_eq!(job.exit_code().await.unwrap(), 0);
     job.remove().await.unwrap();
-    assert!(!fake.home().join(format!(".t337/jobs/{}.log", job.id())).exists());
+    assert!(!fake.home().join(format!(".a3dock/jobs/{}.log", job.id())).exists());
 }
 
 #[tokio::test]
@@ -309,22 +309,22 @@ async fn snapshots_save_then_become_ready() {
     let fake = FakeAgent37::start().await;
     let a37 = fake.client();
     let id = fake.add_instance("agent37-ubuntu", small(10), json!({})).id;
-    let saved = a37.snapshot(&id, "t337-base-1", Some("base")).await.unwrap();
+    let saved = a37.snapshot(&id, "a3dock-base-1", Some("base")).await.unwrap();
     assert_eq!((saved.status, saved.revision), (Some(TemplateStatus::Saving), Some(1)));
-    assert!(!a37.template("t337-base-1").await.unwrap().unwrap().is_ready());
-    let ready = a37.template("t337-base-1").await.unwrap().unwrap();
+    assert!(!a37.template("a3dock-base-1").await.unwrap().unwrap().is_ready());
+    let ready = a37.template("a3dock-base-1").await.unwrap().unwrap();
     assert!(ready.is_ready());
     assert_eq!(ready.snapshot_bytes(), 83_513_344);
     let boot = vec!["/bin/bash".to_owned(), "-c".to_owned(), "exec tini".to_owned()];
     let patched = a37
-        .patch_template("t337-base-1", &TemplatePatch { entrypoint: Some(boot.clone()), ..Default::default() })
+        .patch_template("a3dock-base-1", &TemplatePatch { entrypoint: Some(boot.clone()), ..Default::default() })
         .await
         .unwrap();
     assert_eq!(patched.entrypoint, Some(boot));
-    assert_eq!(a37.template("t337-base-1").await.unwrap().unwrap().snapshot_bytes(), 83_513_344, "the entrypoint revision reuses the snapshot");
-    assert_eq!(a37.templates().await.unwrap().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["t337-base-1"]);
+    assert_eq!(a37.template("a3dock-base-1").await.unwrap().unwrap().snapshot_bytes(), 83_513_344, "the entrypoint revision reuses the snapshot");
+    assert_eq!(a37.templates().await.unwrap().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["a3dock-base-1"]);
     // From it, an instance takes crons; agent37-ubuntu doesn't.
-    let mut new = NewInstance::vm("t337-base-1", small(10));
+    let mut new = NewInstance::vm("a3dock-base-1", small(10));
     new.kind = None;
     let born = a37.create_instance(&new, "k").await.unwrap();
     let cron = NewCron { prompt: "wake".into(), schedule: "*/5 * * * *".into(), ..Default::default() };
@@ -335,9 +335,9 @@ async fn snapshots_save_then_become_ready() {
     let refused = a37.create_cron(&id, &cron).await.unwrap_err();
     assert!(plain(&refused).contains("nothing to schedule"));
 
-    a37.delete_template("t337-base-1").await.unwrap();
-    assert_eq!(a37.template("t337-base-1").await.unwrap(), None);
-    a37.delete_template("t337-base-1").await.unwrap();
+    a37.delete_template("a3dock-base-1").await.unwrap();
+    assert_eq!(a37.template("a3dock-base-1").await.unwrap(), None);
+    a37.delete_template("a3dock-base-1").await.unwrap();
 }
 
 #[tokio::test]
@@ -345,8 +345,8 @@ async fn public_ports_ssh_keys_and_usage() {
     let fake = FakeAgent37::start().await;
     let a37 = fake.client();
     let id = fake.add_instance("agent37-ubuntu", small(10), json!({})).id;
-    let port = a37.create_public_port(&id, 3774, Some("t337 keepalive")).await.unwrap();
-    assert_eq!((port.port, port.label.as_deref()), (3774, Some("t337 keepalive")));
+    let port = a37.create_public_port(&id, 3774, Some("A3Dock keepalive")).await.unwrap();
+    assert_eq!((port.port, port.label.as_deref()), (3774, Some("A3Dock keepalive")));
     assert!(is_code(&a37.create_public_port(&id, 3774, None).await.unwrap_err(), "public_port_exists"));
     assert_eq!(a37.public_ports(&id).await.unwrap(), [port]);
     assert_eq!(a37.instance(&id).await.unwrap().unwrap().public_ports.len(), 1);
@@ -354,7 +354,7 @@ async fn public_ports_ssh_keys_and_usage() {
     assert!(a37.public_ports(&id).await.unwrap().is_empty());
 
     let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOoTZTv0c1uKuZmCqJ6yvqk3sVK2ExCHiSeWY9hYxBBd laptop";
-    let key = a37.add_ssh_key(line, "laptop (t337)").await.unwrap();
+    let key = a37.add_ssh_key(line, "laptop (A3Dock)").await.unwrap();
     assert_eq!(key.kind, "ssh-ed25519");
     assert!(is_code(&a37.add_ssh_key(line, "again").await.unwrap_err(), "ssh_key_exists"));
     assert_eq!(a37.ssh_key_by_fingerprint(&key.fingerprint).await.unwrap(), Some(key.clone()));

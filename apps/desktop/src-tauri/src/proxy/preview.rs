@@ -170,7 +170,7 @@ impl Preview {
         if !app_cookies.is_empty()
             && let Ok(value) = HeaderValue::from_str(&app_cookies)
         {
-            out.insert(if self.edge.portable { "x-t337-cookie" } else { "cookie" }, value);
+            out.insert(if self.edge.portable { "x-a3dock-cookie" } else { "cookie" }, value);
         }
         out
     }
@@ -201,7 +201,7 @@ pub async fn serve(
         edge,
         host,
         link: Mutex::new(Some(link)),
-        cookie: format!("t337_{}={}", random_token(), random_token()),
+        cookie: format!("a3dock_{}={}", random_token(), random_token()),
         prefix: format!("dev_{}_", random_token()),
         http: Shared::edge_http()?,
         last_used: Mutex::new(Instant::now()),
@@ -360,12 +360,12 @@ mod tests {
         let headers = req.headers_mut();
         headers.insert("cookie", "cookie=secret; unrelated=private; dev_123_test=value".parse().unwrap());
         headers.insert("authorization", "Bearer browser".parse().unwrap());
-        headers.insert("x-t337-port", "3774".parse().unwrap());
+        headers.insert("x-a3dock-port", "3774".parse().unwrap());
         let out = preview.headers(headers);
         assert_eq!(out["authorization"], "Bearer ingress");
-        assert_eq!(out["x-t337-authorization"], "Bearer browser");
-        assert_eq!(out["x-t337-cookie"], "test=value");
-        assert!(!out.contains_key("x-t337-port"));
+        assert_eq!(out["x-a3dock-authorization"], "Bearer browser");
+        assert_eq!(out["x-a3dock-cookie"], "test=value");
+        assert!(!out.contains_key("x-a3dock-port"));
         assert!(preview.authorize(&req).is_none());
         req.headers_mut().insert("origin", "https://other.example".parse().unwrap());
         assert_eq!(preview.authorize(&req).unwrap().status(), StatusCode::FORBIDDEN);

@@ -124,7 +124,7 @@ fn ok(status: StatusCode, v: impl serde::Serialize) -> Response {
 
 impl FakeAgent37 {
     pub async fn start() -> Self {
-        let home = std::env::temp_dir().join(format!("t337-fake-agent37-{}", random(10, b"abcdefghijklmnopqrstuvwxyz")));
+        let home = std::env::temp_dir().join(format!("a3dock-fake-agent37-{}", random(10, b"abcdefghijklmnopqrstuvwxyz")));
         std::fs::create_dir_all(&home).expect("fake home");
         let state = Arc::new(Mutex::new(Fake {
             instances: BTreeMap::new(),

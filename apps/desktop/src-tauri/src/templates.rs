@@ -261,20 +261,20 @@ impl Templates {
             return self.cleanup(app, data, &id).await.context("Template saved. The setup machine still needs cleanup.");
         }
         if !draft.prepared {
-            provider.upload(&id, provision::PORTABLE_SH.as_bytes(), "/root/.t337/portable.sh", 0o700).await?;
-            provider.exec_ok(&id, "bash /root/.t337/portable.sh").await?;
-            provider.upload(&id, provision::TOOLS_SH.as_bytes(), "/root/.t337/tools.sh", 0o700).await?;
+            provider.upload(&id, provision::PORTABLE_SH.as_bytes(), "/root/.a3dock/portable.sh", 0o700).await?;
+            provider.exec_ok(&id, "bash /root/.a3dock/portable.sh").await?;
+            provider.upload(&id, provision::TOOLS_SH.as_bytes(), "/root/.a3dock/tools.sh", 0o700).await?;
             let args = if draft.tools { "install gh claude codex ssh-keygen" } else { "ensure-profile" };
-            provider.exec_ok(&id, &format!("/root/.t337/tools.sh {args}")).await?;
+            provider.exec_ok(&id, &format!("/root/.a3dock/tools.sh {args}")).await?;
             draft.prepared = true;
             data.draft = Some(draft);
             self.commit(&data)?;
         }
         self.disconnect();
         let key = random_token();
-        provider.upload(&id, provision::GATEWAY_MJS.as_bytes(), "/root/.t337/template.mjs", 0o600).await?;
+        provider.upload(&id, provision::GATEWAY_MJS.as_bytes(), "/root/.a3dock/template.mjs", 0o600).await?;
         provider
-            .upload(&id, &serde_json::to_vec(&serde_json::json!({"secret":key}))?, "/root/.t337/template.json", 0o600)
+            .upload(&id, &serde_json::to_vec(&serde_json::json!({"secret":key}))?, "/root/.a3dock/template.json", 0o600)
             .await?;
         provider.exec_ok(&id, &format!("bash -c {} -- open", crate::agent37::shell_quote(BUILDER))).await?;
         provider.invalidate(&id);
@@ -349,7 +349,7 @@ impl Templates {
             return;
         }
         // The terminal holds this lock until the user closes its tab.
-        if draft.prepared && app.provider().exec_ok(id, "flock -n /root/.t337/terminal.lock true").await.is_err() {
+        if draft.prepared && app.provider().exec_ok(id, "flock -n /root/.a3dock/terminal.lock true").await.is_err() {
             return;
         }
         if let Err(e) = self.apply(app, Action::Pause).await {

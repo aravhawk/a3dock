@@ -2,7 +2,7 @@
 # Runs on an Agent37 VM, as root (HOME=/root). Idempotent; also used to upgrade a machine. A
 # version of `-` upgrades a running machine live: T3 is left as it runs, neither installed nor
 # restarted.
-#   T337_SECRET=<watchdog-secret> T337_KEEPALIVE_URL=<public-port-url> \
+#   A3DOCK_SECRET=<watchdog-secret> A3DOCK_KEEPALIVE_URL=<public-port-url> \
 #     provision.sh <t3-version|-> <sleep-after-secs> <mint-upstream-token:0|1> <name> <instance-id> <idle-timeout-secs>
 # Expects boot.sh, watchdog.mjs and tools.sh next to it. Prints one JSON line:
 # {"environmentId", "upstreamToken"?}. docs/vm-protocol.md is the contract.
@@ -10,9 +10,9 @@ set -euo pipefail
 
 [ $# = 6 ] || { echo "usage: provision.sh <t3-version|-> <sleep-after-secs> <mint:0|1> <name> <instance-id> <idle-timeout-secs>" >&2; exit 2; }
 version="$1" sleep_after="$2" mint_upstream="$3" name="$4" instance="$5" idle_timeout="$6"
-secret="${T337_SECRET:?T337_SECRET is required}"
-keepalive="${T337_KEEPALIVE_URL:-}"
-provider="${T337_PROVIDER:-agent37}"
+secret="${A3DOCK_SECRET:?A3DOCK_SECRET is required}"
+keepalive="${A3DOCK_KEEPALIVE_URL:-}"
+provider="${A3DOCK_PROVIDER:-agent37}"
 [ "$provider" != agent37 ] || [ -n "$keepalive" ] || { echo "Missing Agent37 keepalive" >&2; exit 1; }
 [[ "$sleep_after" =~ ^[0-9]+$ && "$idle_timeout" =~ ^[0-9]+$ ]] || { echo "sleep and idle timeout must be seconds" >&2; exit 2; }
 
@@ -20,7 +20,7 @@ export HOME=/root
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 here="$(cd "$(dirname "$0")" && pwd)"
 t3="$HOME/.local/bin/t3"
-dir="$HOME/.t337"
+dir="$HOME/.a3dock"
 entrypoint=/usr/local/bin/agent37-entrypoint.sh
 mkdir -p "$dir" "$HOME/.t3/userdata"
 chmod 700 "$dir"
@@ -43,8 +43,8 @@ install_if_changed() {
 # One line before its final exec starts the supervisor. Kept on the VM's overlay root, which
 # survives reboots, snapshots and forks. Refuses an entrypoint it does not understand.
 patch_entrypoint() {
-  local marker='# t337-boot' line tmp
-  line="[ ! -x /root/.t337/boot.sh ] || /root/.t337/boot.sh start || true $marker"
+  local marker='# a3dock-boot' line tmp
+  line="[ ! -x /root/.a3dock/boot.sh ] || /root/.a3dock/boot.sh start || true $marker"
   [ -f "$entrypoint" ] || { echo "no $entrypoint: not an agent37-ubuntu VM?" >&2; return 1; }
   if [ "$(grep -cxF -- "$line" "$entrypoint")" = 1 ] && [ "$(grep -cF -- "$marker" "$entrypoint")" = 1 ] &&
     awk -v m="$marker" 'index($0, m) { p = 1; next } p && /^exec[[:space:]]/ { ok = 1 } p && NF && !/^#/ { exit } END { exit !ok }' "$entrypoint"; then
@@ -127,7 +127,7 @@ fi
 config="$dir/config.json"
 watchdog_token="$(node -e 'try{process.stdout.write(require(process.argv[1]).t3Token||"")}catch{}' "$config")"
 if [ -z "$watchdog_token" ]; then
-  watchdog_token="$("$t3" auth session issue --token-only --ttl 3650d --label t337-watchdog --scope orchestration:read)"
+  watchdog_token="$("$t3" auth session issue --token-only --ttl 3650d --label "A3Dock watchdog" --scope orchestration:read)"
 fi
 SECRET="$secret" TOKEN="$watchdog_token" SLEEP="$sleep_after" INSTANCE="$instance" KEEPALIVE="$keepalive" \
   PROVIDER="$provider" IDLE="$idle_timeout" node -e '
@@ -135,7 +135,7 @@ SECRET="$secret" TOKEN="$watchdog_token" SLEEP="$sleep_after" INSTANCE="$instanc
   require("fs").writeFileSync(process.argv[1], JSON.stringify({
     secret: e.SECRET, t3Token: e.TOKEN, sleepAfterSecs: Number(e.SLEEP), instanceId: e.INSTANCE,
     keepaliveUrl: e.KEEPALIVE, idleTimeoutSecs: Number(e.IDLE),
-    portable: e.PROVIDER !== "agent37", loopbackOnly: e.PROVIDER === "ssh", canSleep: e.T337_CAN_SLEEP !== "0"
+    portable: e.PROVIDER !== "agent37", loopbackOnly: e.PROVIDER === "ssh", canSleep: e.A3DOCK_CAN_SLEEP !== "0"
   }, null, 2), { mode: 0o600 });
 ' "$dir/config.new"
 install_if_changed "$dir/config.new" "$config" 600 && watchdog_changed=1
@@ -160,7 +160,7 @@ fi
 
 upstream_token=""
 if [ "$mint_upstream" = 1 ]; then
-  upstream_token="$("$t3" auth session issue --token-only --ttl 3650d --label t337)"
+  upstream_token="$("$t3" auth session issue --token-only --ttl 3650d --label A3Dock)"
 fi
 environment_id="$(curl -sf http://127.0.0.1:3773/.well-known/t3/environment | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).environmentId))')"
 ENV_ID="$environment_id" TOK="$upstream_token" node -e '

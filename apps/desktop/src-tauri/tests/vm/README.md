@@ -4,9 +4,9 @@ Bash + curl + jq scripts that do what the Rust app will do on Agent37, against t
 check the VM side (`src/machine/{provision.sh,boot.sh,watchdog.mjs,tools.sh}`). The contract they
 exercise is `docs/vm-protocol.md`. They cost real credit (a few cents for the whole set).
 
-The workspace key is read from `~/.config/t337-dev/agent37_key` (`A37_KEY_FILE`) into a variable,
+The workspace key is read from `~/.config/a3dock-dev/agent37_key` (`A37_KEY_FILE`) into a variable,
 sent on curl's stdin, never printed; responses are scrubbed of `sk_live_…`. Instances are named
-`t337-dev-p2-…` (`PREFIX`) with metadata `{app: "t337-dev"}`; ids, secrets and logs go to `.state/`.
+`a3dock-dev-p2-…` (`PREFIX`) with metadata `{app: "a3dock-dev"}`; ids, secrets and logs go to `.state/`.
 
 | Script | Checks |
 | - | - |
@@ -20,6 +20,6 @@ sent on curl's stdin, never printed; responses are scrubbed of `sk_live_…`. In
 | `08-idle-sleep.sh NAME` | nobody around: idle → drain → no ack → auto-sleep |
 | `99-cleanup.sh` | deletes what these made, checks none is left |
 
-A full run: `05-base-env.sh base` with `SNAPSHOT=t337-dev-p2-base`; `01-provision.sh m1`;
-`TEMPLATE=t337-dev-p2-base 01-provision.sh m2`; `01-provision.sh m3 0.1.16`; then `02` on m1 and
+A full run: `05-base-env.sh base` with `SNAPSHOT=a3dock-dev-p2-base`; `01-provision.sh m1`;
+`TEMPLATE=a3dock-dev-p2-base 01-provision.sh m2`; `01-provision.sh m3 0.1.16`; then `02` on m1 and
 m3 (`laptop`), `04` on m2, `06 m3 0.1.16 0.1.17`, `03` on m3, `07` and `08` on m1; `99-cleanup.sh`.

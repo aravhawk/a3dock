@@ -42,4 +42,4 @@ k3="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$ka/keepalive")"
 log "keepalive URL, no credentials: GET /keepalive $k1, GET /status $k2, POST /keepalive $k3"
 [ "$k1/$k2/$k3" = 204/404/404 ] || die "keepalive port serves more than GET /keepalive"
 
-ax "$id" '/root/.t337/boot.sh status; grep -n "t337-boot" -A1 /usr/local/bin/agent37-entrypoint.sh; cat /etc/machine-info; grep t337 /root/.profile; ls -la /root/.t337'
+ax "$id" '/root/.a3dock/boot.sh status; grep -n "a3dock-boot" -A1 /usr/local/bin/agent37-entrypoint.sh; cat /etc/machine-info; grep a3dock /root/.profile; ls -la /root/.a3dock'

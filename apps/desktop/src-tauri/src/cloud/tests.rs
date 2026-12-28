@@ -89,7 +89,7 @@ fn keys() -> KeyStore {
     KeyStore::new(Path::new("unused"))
 }
 fn launch<'a>(vm: &'a agent37::NewInstance, options: &'a LaunchOptions) -> Launch<'a> {
-    Launch { app: "t337", tag: "t337-test", size: "small", options, vm }
+    Launch { app: "a3dock", tag: "a3dock-test", size: "small", options, vm }
 }
 fn vm() -> agent37::NewInstance {
     agent37::NewInstance::vm("agent37-ubuntu", Resources { cpu: 2, memory: 4, disk: 10 })
@@ -130,7 +130,7 @@ fn default_account_keeps_state_and_credentials_while_profiles_isolate_endpoints(
     let legacy = profiles.selected().unwrap();
     assert_eq!(legacy.dir(&root).unwrap(), root);
     assert_eq!(legacy.key_name().unwrap(), "agent37-api-key");
-    assert_eq!(crate::keychain::SERVICE, "dev.t337.app");
+    assert_eq!(crate::keychain::SERVICE, "dev.aravjain.a3dock");
     Store::new(&root).save(&State { retired_ports: vec![34826], ..Default::default() }).unwrap();
     let mut e2b = profile(ProviderId::E2b);
     e2b.endpoint = "https://api.machines.minitap.ai".into();
@@ -193,7 +193,7 @@ async fn boat_trial_retry_preserves_disk_and_distinguishes_archiving_from_archiv
         &mut c.api,
         vec![
             (400, json!({"code":"trial_auto_stop_required"})),
-            (201, json!({"sandbox":{"id":"bx_1","state":"ready","labels":{"app":"t337"}}})),
+            (201, json!({"sandbox":{"id":"bx_1","state":"ready","labels":{"app":"a3dock"}}})),
             (200, json!({"exitCode":4,"stdout":"out","stderr":"err","timedOut":false})),
             (200, json!({"url":"https://test-3777.on.boat.dev?_token=port-secret","access":"private"})),
             (202, json!({"status":"archiving"})),
@@ -207,7 +207,7 @@ async fn boat_trial_retry_preserves_disk_and_distinguishes_archiving_from_archiv
     .await;
     let machine =
         c.create(&launch(&vm(), &LaunchOptions { template: "my-tools".into(), ..Default::default() })).await.unwrap();
-    assert!(machine.belongs_to("t337"));
+    assert!(machine.belongs_to("a3dock"));
     assert_eq!(machine.status, Status::Running);
     assert_eq!(c.exec("bx_1", "false").await.unwrap().exit_code, Some(4));
     let edge = c.route("bx_1").await.unwrap();
@@ -274,9 +274,9 @@ async fn agent37_adapter_keeps_control_plane_edge_and_lifecycle_semantics() {
     let fake = agent37::fake::FakeAgent37::start().await;
     let p = Provider::from(fake.client());
     let mut new = vm();
-    new.metadata = Some(json!({"app":"t337","machine":"t337-test"}));
+    new.metadata = Some(json!({"app":"a3dock","machine":"a3dock-test"}));
     let i = p.create(&launch(&new, &LaunchOptions::default())).await.unwrap();
-    assert_eq!(p.instances_of("t337").await.unwrap()[0].id, i.id);
+    assert_eq!(p.instances_of("a3dock").await.unwrap()[0].id, i.id);
     let edge = p.edge(&i.id, 3773, "unused").unwrap();
     assert!(!edge.portable);
     assert!(edge.headers.contains_key(agent37::KEY_HEADER));
@@ -297,7 +297,7 @@ async fn daytona_creates_a_private_vm_and_requests_pause_then_start() {
         &mut c.api,
         vec![
             (201, json!({"id":"d1","state":"creating"})),
-            (200, json!({"items":[{"id":"d1","state":"started","labels":{"machine":"t337-test"}}]})),
+            (200, json!({"items":[{"id":"d1","state":"started","labels":{"machine":"a3dock-test"}}]})),
             (200, json!({"url":"https://3777-d1.daytona.works","token":"preview"})),
             (200, json!({})),
             (200, json!({"id":"d1","state":"paused"})),
@@ -368,11 +368,11 @@ async fn sprites_versioned_contract_maps_memory_and_disk_and_spend_limit() {
     let server = Fixture::new(
         &mut c.api,
         vec![
-            (201, json!({"name":"t337-test","status":"running","labels":["app=t337","machine=t337-test"]})),
+            (201, json!({"name":"a3dock-test","status":"running","labels":["app=a3dock","machine=a3dock-test"]})),
             (200, json!("{\"type\":\"status\"}\n{\"type\":\"exec\",\"exit_status\":0,\"stdout\":\"ok\"}\n")),
             (200, json!({"type":"stopped"})),
-            (200, json!({"name":"t337-test","status":"suspended"})),
-            (200, json!({"name":"t337-test","status":"warm"})),
+            (200, json!({"name":"a3dock-test","status":"suspended"})),
+            (200, json!({"name":"a3dock-test","status":"warm"})),
             (200, json!({"type":"resumed"})),
             (200, json!({})),
             (200, json!({"type":"error"})),
@@ -380,7 +380,7 @@ async fn sprites_versioned_contract_maps_memory_and_disk_and_spend_limit() {
     )
     .await;
     let i = c.create(&launch(&vm(), &LaunchOptions::default())).await.unwrap();
-    assert!(i.belongs_to("t337"));
+    assert!(i.belongs_to("a3dock"));
     assert_eq!(c.exec(&i.id, "pwd").await.unwrap().stdout, "ok");
     c.sleep(&i.id).await.unwrap();
     assert_eq!(c.instance(&i.id).await.unwrap().unwrap().status, Status::Sleeping);
@@ -392,7 +392,7 @@ async fn sprites_versioned_contract_maps_memory_and_disk_and_spend_limit() {
     assert_eq!(r[0].headers["sprites-api-version"], "2026-12-01");
     assert_eq!(r[0].body["config"]["auto_idle"], "suspend");
     assert_eq!(r[1].body["argv"], json!(["bash", "-lc", "pwd"]));
-    assert_eq!(r[2].path, "/v1/sprites/t337-test/suspend");
+    assert_eq!(r[2].path, "/v1/sprites/a3dock-test/suspend");
     assert_eq!(r[6].method, Method::PUT);
     assert_eq!(r[6].body, json!({"spend_limit":{"amount_cents":525}}));
 }
@@ -400,7 +400,7 @@ async fn sprites_versioned_contract_maps_memory_and_disk_and_spend_limit() {
 #[tokio::test]
 async fn blaxel_standby_is_distinct_from_deployment() {
     let mut c = blaxel::Client::new(&profile(ProviderId::Blaxel), "example-credential", &keys()).unwrap();
-    let meta = json!({"name":"sandbox","url":"https://sbx-test.bl.run","labels":{"app":"t337"}});
+    let meta = json!({"name":"sandbox","url":"https://sbx-test.bl.run","labels":{"app":"a3dock"}});
     let server = Fixture::new(
         &mut c.api,
         vec![
@@ -637,16 +637,16 @@ async fn checkpoint_forks_and_session_snapshots_use_the_right_source() {
         vec![
             (201, json!({"id":"sn","status":"pending"})),
             (200, json!({"id":"sn","status":"ready"})),
-            (200, json!({"type":"sandbox","name":"t337-test"})),
+            (200, json!({"type":"sandbox","name":"a3dock-test"})),
         ],
     )
     .await;
     let options = LaunchOptions { template: blaxel.snapshot("m", "base").await.unwrap(), ..Default::default() };
-    assert_eq!(blaxel.create(&launch(&vm(), &options)).await.unwrap().id, "t337-test");
+    assert_eq!(blaxel.create(&launch(&vm(), &options)).await.unwrap().id, "a3dock-test");
     let calls = f.finish(&blaxel).await;
     assert_eq!(calls[0].body["source"]["name"], "m");
     assert_eq!(calls[2].path, "/v0/snapshots/sn/fork");
-    assert_eq!(calls[2].body, json!({"targetType":"sandbox","targetName":"t337-test"}));
+    assert_eq!(calls[2].body, json!({"targetType":"sandbox","targetName":"a3dock-test"}));
 
     let mut sprites = sprites::Client::new(&profile(ProviderId::Sprites), "example-credential", &keys()).unwrap();
     let f = Fixture::new(
@@ -654,17 +654,17 @@ async fn checkpoint_forks_and_session_snapshots_use_the_right_source() {
         vec![
             (200, json!({"type":"complete"})),
             (200, json!({"id":"base"})),
-            (200, json!({"type":"complete","sprite_name":"t337-test"})),
-            (200, json!({"name":"t337-test","status":"running"})),
+            (200, json!({"type":"complete","sprite_name":"a3dock-test"})),
+            (200, json!({"name":"a3dock-test","status":"running"})),
         ],
     )
     .await;
     let options = LaunchOptions { template: sprites.snapshot("m", "base").await.unwrap(), ..Default::default() };
     assert_eq!(options.template, "m/base");
-    assert_eq!(sprites.create(&launch(&vm(), &options)).await.unwrap().id, "t337-test");
+    assert_eq!(sprites.create(&launch(&vm(), &options)).await.unwrap().id, "a3dock-test");
     let calls = f.finish(&sprites).await;
     assert_eq!(calls[2].path, "/v1/sprites/m/fork");
-    assert_eq!(calls[2].body, json!({"id":"base","new_sprite_name":"t337-test"}));
+    assert_eq!(calls[2].body, json!({"id":"base","new_sprite_name":"a3dock-test"}));
     assert_eq!(calls[3].method, Method::PUT);
     assert_eq!(calls[3].body["url_settings"]["auth"], "sprite");
 }
@@ -706,16 +706,16 @@ async fn a_deleted_meter_is_unknown_and_does_not_zero_the_account() {
 #[test]
 fn fork_recovery_uses_the_exact_allocation_nonce_even_with_inherited_labels() {
     let p = ProviderRegistry::connect(&profile(ProviderId::Blaxel), "example-credential", &keys()).unwrap();
-    let tag = "t337-f34a5j8vclh7b981";
-    let inherited = json!({"app":"t337","machine":"t337-aaaaaaaaaaaaaaaa"});
+    let tag = "a3dock-f34a5j8vclh7b981";
+    let inherited = json!({"app":"a3dock","machine":"a3dock-aaaaaaaaaaaaaaaa"});
     let fork = machine(tag, Status::Running, &inherited).unwrap();
-    assert!(p.matches_launch(&fork, "t337", tag));
-    assert!(!p.matches_launch(&fork, "t337", "t337-aaaaaaaaaaaaaaaa"));
-    let other = machine("t337-old", Status::Running, &Value::Null).unwrap();
-    assert!(!p.matches_launch(&other, "t337", "t337-old"));
+    assert!(p.matches_launch(&fork, "a3dock", tag));
+    assert!(!p.matches_launch(&fork, "a3dock", "a3dock-aaaaaaaaaaaaaaaa"));
+    let other = machine("a3dock-old", Status::Running, &Value::Null).unwrap();
+    assert!(!p.matches_launch(&other, "a3dock", "a3dock-old"));
     let p = ProviderRegistry::connect(&profile(ProviderId::Boat), "example-credential", &keys()).unwrap();
-    assert!(!p.matches_launch(&fork, "t337", tag));
-    assert!(p.matches_launch(&fork, "t337", "t337-aaaaaaaaaaaaaaaa"));
+    assert!(!p.matches_launch(&fork, "a3dock", tag));
+    assert!(p.matches_launch(&fork, "a3dock", "a3dock-aaaaaaaaaaaaaaaa"));
 }
 
 #[tokio::test]

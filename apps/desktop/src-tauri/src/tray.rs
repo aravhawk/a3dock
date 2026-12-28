@@ -53,7 +53,7 @@ struct Ui {
     sent: Mutex<Option<UiState>>,
 }
 
-/// Whether each coding agent CLI has t337's MCP server; `None`: that CLI is not installed.
+/// Whether each coding agent CLI has A3Dock's MCP server; `None`: that CLI is not installed.
 #[derive(Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct McpStatus {
@@ -290,7 +290,7 @@ fn place_under_tray(handle: &AppHandle, panel: &tauri::WebviewWindow, anchor: Op
     let anchor = anchor.or_else(|| {
         let cursor = handle.cursor_position().ok()?;
         // Linux trays don't say where their icon is; there the panel opens from the tray
-        // menu, so the cursor that just picked "Open t337" stands in for the icon.
+        // menu, so the cursor that just picked "Open A3Dock" stands in for the icon.
         let icon = handle.tray_by_id("main")?.rect().ok().flatten().unwrap_or(tauri::Rect {
             position: cursor.into(),
             size: tauri::PhysicalSize::new(0, 0).into(),
@@ -302,11 +302,11 @@ fn place_under_tray(handle: &AppHandle, panel: &tauri::WebviewWindow, anchor: Op
     }
 }
 
-/// Follows whether a tray can show t337's icon. Linux desktops may have none (GNOME without
+/// Follows whether a tray can show A3Dock's icon. Linux desktops may have none (GNOME without
 /// the AppIndicator extension): there the panel becomes an ordinary window, shown at once and
-/// reopened by launching t337 again. Trays find icons through the StatusNotifierWatcher on
+/// reopened by launching A3Dock again. Trays find icons through the StatusNotifierWatcher on
 /// the session bus, so its owner coming and going switches modes, also when the tray starts
-/// after t337 at login.
+/// after A3Dock at login.
 #[cfg(target_os = "linux")]
 fn follow_tray_host(handle: &AppHandle) {
     use gtk::gio;
@@ -687,7 +687,7 @@ async fn setup_action(handle: AppHandle, ui: State<'_, Ui>, action: String) -> R
     Ok(())
 }
 
-/// Lets a coding agent CLI control t337 (registers the MCP server in its user config).
+/// Lets a coding agent CLI control A3Dock (registers the MCP server in its user config).
 #[tauri::command]
 async fn add_mcp(handle: AppHandle, client: mcp::Client) -> Res {
     let result = mcp::register(client).await.map_err(err);
@@ -705,7 +705,7 @@ pub fn run() {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
     tauri::Builder::default()
-        // Launching t337 again, from an app launcher say, shows it.
+        // Launching A3Dock again, from an app launcher say, shows it.
         .plugin(tauri_plugin_single_instance::init(|handle, _, _| open_panel(handle, None)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_notification::init())
@@ -790,7 +790,7 @@ pub fn run() {
                 let hide = panel.clone();
                 let handle = app.handle().clone();
                 // For screen recordings: keep the card up while clicking around other apps.
-                let keep_open = std::env::var_os("T337_KEEP_PANEL_OPEN").is_some();
+                let keep_open = std::env::var_os("A3DOCK_KEEP_PANEL_OPEN").is_some();
                 panel.on_window_event(move |e| match e {
                     WindowEvent::Focused(false) if !keep_open && !windowed(&handle) => {
                         let _ = hide.hide();

@@ -11,7 +11,7 @@ Agent37 API facts are in the spike's `FINDINGS.md`.
 The live measurements in this document apply to the original Agent37 guest only. Other adapters share the T3 and watchdog contracts. See [providers.md](providers.md) for transport details.
 
 1. The provider supplies a private exec plane. `portable.sh` installs guest dependencies and a checksum-verified Node 24 runtime if the existing runtime lacks SQLite or WebSocket support. `provision.sh` pins the T3 version to the desktop and generates independent guest credentials. `boot.sh start` is idempotent on memory resume and restarts the supervisor on disk restore.
-2. `gateway.mjs` listens on 3777, loopback only on a dedicated SSH machine. The gateway authenticates `x-t337-key`, accepts an internal port from the desktop and removes transport credentials before forwarding HTTP or a WebSocket upgrade. The desktop rejects client-supplied routing headers. A private loopback preview listener exchanges a one-use URL for a scoped browser cookie.
+2. `gateway.mjs` listens on 3777, loopback only on a dedicated SSH machine. The gateway authenticates `x-a3dock-key`, accepts an internal port from the desktop and removes transport credentials before forwarding HTTP or a WebSocket upgrade. The desktop rejects client-supplied routing headers. A private loopback preview listener exchanges a one-use URL for a scoped browser cookie.
 3. Port 3773 is T3, 3774 the watchdog, 3776 the interactive login relay and 3778 a selector for the private ttyd Unix socket. `terminal.sh` checks the pinned ttyd binary and holds a terminal lock. A terminal launch that nobody connects to expires after two minutes. The setup gateway allows only the terminal. `template.sh seal` checks the lock and removes temporary gateway credentials before an image is saved.
 4. The authenticated watchdog accepts `POST /policy` with `sleepAfterSecs` (60–86400), `sleepOnLimit` and `budgetHold`. Status includes `idleTargetSecs` and `rateLimitedUntil`. The guest defers drain while agents are active. The desktop confirms suspend or stop using a control-plane read. Neither Modal nor a dedicated SSH host accepts sleep. Only Agent37 uses the keepalive and cron mechanisms below.
 5. `POST /developer` delivers a selected launch profile over the authenticated connection. The guest consumes the profile on stdin and restricts permissions on the resulting files. The operation never sends values back to the webview or puts them in a provider exec command.
@@ -24,7 +24,7 @@ until we write one, and exec runs `sh` (dash) with no TTY, stdin, cwd or env, ki
 
 | Path | What |
 | - | - |
-| `/root/.t337/` (700) | t337's directory |
+| `/root/.a3dock/` (700) | A3Dock's directory |
 | `boot.sh` | the supervisor: keeps T3 and the watchdog running |
 | `watchdog.mjs`, `config.json` (600) | the watchdog and its config, written by `provision.sh` |
 | `tools.sh` | base env tools, sign-ins, jobs, T3 staging. Also on base env VMs |
@@ -37,7 +37,7 @@ until we write one, and exec runs `sh` (dash) with no TTY, stdin, cwd or env, ki
 | `/root/.local/bin/t3` | T3's launcher (T3's installer) |
 | `/usr/local/bin/agent37-entrypoint.sh` | the image's entrypoint, patched to start `boot.sh` at every boot |
 | `/etc/machine-info` | `PRETTY_HOSTNAME=<name>`: T3's environment label |
-| `/root/.profile` | `export PATH="$HOME/.local/bin:$PATH" # t337` (login shells: SSH) |
+| `/root/.profile` | `export PATH="$HOME/.local/bin:$PATH" # a3dock` (login shells: SSH) |
 
 | Port (0.0.0.0) | Server | Reached as | Auth |
 | - | - | - | - |
@@ -54,7 +54,7 @@ The edge strips `X-Agent37-*` and passes `Authorization`, so the laptop sends bo
 1. `POST /v1/instances` with `auto_sleep: true`, `idle_timeout_seconds: 300` (the minimum),
    `auto_wake: true`, `template` = the user's base env template (or `agent37-ubuntu`), sizes
    small `{cpu:2,memory:4}` / large `{cpu:4,memory:8}`, `disk` ≥ the template's.
-2. `POST /v1/instances/{id}/public-ports {"port":3775,"label":"t337 keepalive"}` → `{"url":
+2. `POST /v1/instances/{id}/public-ports {"port":3775,"label":"A3Dock keepalive"}` → `{"url":
    "https://<slug>.agent37.app", ...}`. That `url` (no path) is the **keepalive URL**. Keep it in the
    machine's record: re-provisioning needs it. To rotate it, delete and re-create the port, then
    provision again. A `409 public_port_exists` means it exists: read it from the instance's
@@ -66,7 +66,7 @@ The edge strips `X-Agent37-*` and passes `Authorization`, so the laptop sends bo
 Idempotent; the same call creates and upgrades a machine. Never restarts T3 in live mode.
 
 ```
-T337_SECRET=<watchdog secret> T337_KEEPALIVE_URL=<keepalive url> \
+A3DOCK_SECRET=<watchdog secret> A3DOCK_KEEPALIVE_URL=<keepalive url> \
   bash provision.sh <t3-version|-> <sleep-after-secs> <mint:0|1> <name> <instance-id> <idle-timeout-secs>
 ```
 
@@ -79,14 +79,14 @@ T337_SECRET=<watchdog secret> T337_KEEPALIVE_URL=<keepalive url> \
 | `instance-id` | the Agent37 instance id (`config.json` `instanceId`) |
 | `idle-timeout-secs` | the instance's `idle_timeout_seconds` (300), for the status |
 
-Env (never argv, so neither appears in `ps`): `T337_SECRET` (watchdog API secret) and
-`T337_KEEPALIVE_URL`, both required. `boot.sh`, `watchdog.mjs` and `tools.sh` must sit next to
+Env (never argv, so neither appears in `ps`): `A3DOCK_SECRET` (watchdog API secret) and
+`A3DOCK_KEEPALIVE_URL`, both required. `boot.sh`, `watchdog.mjs` and `tools.sh` must sit next to
 `provision.sh`.
 
 How to run it (as provision.rs does): build one bash
 script that writes the four files into a temp dir and runs provision.sh, upload it as a file
-(`echo <base64> | base64 -d > /tmp/t337-provision-<random>.sh` through exec; the whole body is
-~100 KB, under exec's 1 MB), then exec `bash /tmp/t337-provision-<random>.sh` synchronously
+(`echo <base64> | base64 -d > /tmp/a3dock-provision-<random>.sh` through exec; the whole body is
+~100 KB, under exec's 1 MB), then exec `bash /tmp/a3dock-provision-<random>.sh` synchronously
 (allow 600 s; a fresh install takes ~25 s). The script deletes itself and the temp dir:
 
 ```bash
@@ -95,7 +95,7 @@ echo <b64 provision.sh> | base64 -d > "$d/provision.sh"
 echo <b64 boot.sh>      | base64 -d > "$d/boot.sh"
 echo <b64 watchdog.mjs> | base64 -d > "$d/watchdog.mjs"
 echo <b64 tools.sh>     | base64 -d > "$d/tools.sh"
-T337_SECRET='<secret>' T337_KEEPALIVE_URL='<url>' bash "$d/provision.sh" 0.1.17 180 1 'name' 'abc123' 300
+A3DOCK_SECRET='<secret>' A3DOCK_KEEPALIVE_URL='<url>' bash "$d/provision.sh" 0.1.17 180 1 'name' 'abc123' 300
 ```
 
 (`tests/vm/lib.sh` `provision()` is exactly this.) Exec responses are
@@ -115,7 +115,7 @@ upgrades), restarting the watchdog if it or its config changed; mints the upstre
 The script revision (`provision::revision()`) should hash all four scripts.
 
 **Entrypoint patch.** One line before the entrypoint's only top-level `exec` line (`exec dockerd`):
-`[ ! -x /root/.t337/boot.sh ] || /root/.t337/boot.sh start || true # t337-boot`. Re-applied
+`[ ! -x /root/.a3dock/boot.sh ] || /root/.a3dock/boot.sh start || true # a3dock-boot`. Re-applied
 in place on every provision, so a changed line replaces the old one. If the entrypoint has no or
 several top-level `exec` lines (a new image shape), provision.sh fails loudly instead of
 guessing. It lives on the VM's overlay root: it survives reboots, resizes, snapshots and forks,
@@ -123,8 +123,8 @@ and is lost only by Agent37's `update` (re-provision after one). A template's `e
 (`PATCH /v1/templates`) also works but is reset by every new snapshot, so it isn't used.
 
 **Staging** a T3 version ahead (was `provision::stage`): exec
-`/root/.t337/tools.sh stage-t3 <version>` (sync, allow 600 s; ~7 s). Downloads it beside the
-running one with its launcher in `~/.t337/staged`; the next non-live provision with that version
+`/root/.a3dock/tools.sh stage-t3 <version>` (sync, allow 600 s; ~7 s). Downloads it beside the
+running one with its launcher in `~/.a3dock/staged`; the next non-live provision with that version
 switches to it (a restart, ~7 s) and drops `staged/`.
 
 ## boot.sh, the supervisor
@@ -137,12 +137,12 @@ the watchdog (and are saved to `agent37.env` for a supervisor started without th
 
 | Command (exec, sync) | Does | Output |
 | - | - | - |
-| `/root/.t337/boot.sh status` | | `{"supervisor":pid\|null,"t3":pid\|null,"t3Answers":bool,"watchdog":pid\|null}`; `t3Answers` = `GET 127.0.0.1:3773/.well-known/t3/environment` answered |
-| `/root/.t337/boot.sh restart-t3` | kills T3's session (TERM, KILL after 10 s), the loop starts it at once; waits ≤ 120 s for it to answer | exit 1 with `t3.log`'s tail if it doesn't |
-| `/root/.t337/boot.sh restart-watchdog` | same for the watchdog, no wait | |
-| `/root/.t337/boot.sh start` | starts the supervisor if it isn't running | |
-| `/root/.t337/boot.sh wait-t3 [secs]` | waits for T3 to answer | |
-| `/root/.t337/boot.sh stop-supervisor` | ends the supervisor only; programs run on | |
+| `/root/.a3dock/boot.sh status` | | `{"supervisor":pid\|null,"t3":pid\|null,"t3Answers":bool,"watchdog":pid\|null}`; `t3Answers` = `GET 127.0.0.1:3773/.well-known/t3/environment` answered |
+| `/root/.a3dock/boot.sh restart-t3` | kills T3's session (TERM, KILL after 10 s), the loop starts it at once; waits ≤ 120 s for it to answer | exit 1 with `t3.log`'s tail if it doesn't |
+| `/root/.a3dock/boot.sh restart-watchdog` | same for the watchdog, no wait | |
+| `/root/.a3dock/boot.sh start` | starts the supervisor if it isn't running | |
+| `/root/.a3dock/boot.sh wait-t3 [secs]` | waits for T3 to answer | |
+| `/root/.a3dock/boot.sh stop-supervisor` | ends the supervisor only; programs run on | |
 
 ## The watchdog
 
@@ -177,14 +177,14 @@ cleared (boot id).
 **Wake cron.** While not `active` with work due (`nextDueAt`), the watchdog keeps one Agent37 cron
 for the UTC minute `nextDueAt − 2 min` (floored): `POST https://www.agent37.com/api/starter/crons`
 with `Authorization: Bearer $AGENT37_MANAGED_TOKEN`, body
-`{"schedule":"M H D Mon *","prompt":"t337 wake","name":"t337-wake"}`. It is made before the phase
+`{"schedule":"M H D Mon *","prompt":"A3Dock wake","name":"a3dock-wake"}`. It is made before the phase
 becomes `drained`, replaced when the due time changes, and deleted (`DELETE …/crons/{id}`) when the
-machine goes active, when its minute has passed, and at watchdog start (every `t337-wake` cron on
+machine goes active, when its minute has passed, and at watchdog start (every `a3dock-wake` cron on
 the instance). A cron firing on the sleeping VM wakes it with memory intact (Agent37 records the
 run as `skipped`/`wake_failed`; harmless). Instances made from `agent37-ubuntu` itself refuse
 crons (`400`): `wakeCron.state` is then `unsupported` (asked again every 6 h).
 
-### Config (`/root/.t337/config.json`, written by provision.sh)
+### Config (`/root/.a3dock/config.json`, written by provision.sh)
 
 `{"secret","t3Token","sleepAfterSecs","instanceId","keepaliveUrl","idleTimeoutSecs"}`. `t3Token`
 is the watchdog's own read-only T3 session (`orchestration:read`), kept across upgrades.
@@ -262,7 +262,7 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
 
 ### Removed, and what replaced it
 
-| Before the port to Agent37 | t337 on Agent37 |
+| Before the port to Agent37 | A3Dock on Agent37 |
 | - | - |
 | the watchdog stopping the VM at the end of a drain | stop the keepalive pings (`drained`); the laptop's sleep API call, or auto-sleep |
 | a snapshot at every sleep, the `saving` phase | nothing: Agent37 keeps the disk (and memory) while asleep |
@@ -272,14 +272,14 @@ Every request: `X-Agent37-Key: <workspace key>` (edge) and `Authorization: Beare
 
 ## tools.sh: base env tools and sign-ins
 
-Installed to `/root/.t337/tools.sh` (mode 700) on base env VMs by the app (upload it as for
+Installed to `/root/.a3dock/tools.sh` (mode 700) on base env VMs by the app (upload it as for
 provision), and on machines by provision.sh. All commands are exec calls; long ones run as jobs.
 
 | Command (exec, sync) | Output |
 | - | - |
-| `/root/.t337/tools.sh install gh claude codex ssh-keygen` (any subset) | `{"gh":"2.108.0","claude":"2.1.358","codex":"0.180.0","ssh-keygen":"1:10.2p1-2ubuntu3.8"}`; idempotent (0.7 s when all are there) |
-| `/root/.t337/tools.sh status` | one JSON line, below (~0.6 s; one GitHub API call when signed in with a key) |
-| `/root/.t337/tools.sh ssh-key ['t337 base env']` | `{"publicKey":"ssh-ed25519 AAAA…","added":bool}` |
+| `/root/.a3dock/tools.sh install gh claude codex ssh-keygen` (any subset) | `{"gh":"2.108.0","claude":"2.1.358","codex":"0.180.0","ssh-keygen":"1:10.2p1-2ubuntu3.8"}`; idempotent (0.7 s when all are there) |
+| `/root/.a3dock/tools.sh status` | one JSON line, below (~0.6 s; one GitHub API call when signed in with a key) |
+| `/root/.a3dock/tools.sh ssh-key ['A3Dock base env']` | `{"publicKey":"ssh-ed25519 AAAA…","added":bool}` |
 
 Sources: gh from its GitHub release tarball into `/usr/local/bin` (1.8 s); Claude Code's native
 installer (`curl -fsSL https://claude.ai/install.sh | bash` → `~/.local/bin/claude`, 4.6 s);
@@ -316,45 +316,45 @@ lacks the scope.
 
 No streaming exec exists, so anything long runs as a job:
 
-- Start: exec `{"command":"/root/.t337/tools.sh job <name> <tools.sh command…>","background":true}`
+- Start: exec `{"command":"/root/.a3dock/tools.sh job <name> <tools.sh command…>","background":true}`
   → `{"pid"}`. `<name>`: `[A-Za-z0-9._-]+`; a new job of the same name stops the old one. Output
-  (stdout+stderr) goes to `/root/.t337/jobs/<name>.log`, the exit code to `<name>.exit`.
-- Read: exec `/root/.t337/tools.sh job-read <name> <offset>` (start at 0, then `next`) →
+  (stdout+stderr) goes to `/root/.a3dock/jobs/<name>.log`, the exit code to `<name>.exit`.
+- Read: exec `/root/.a3dock/tools.sh job-read <name> <offset>` (start at 0, then `next`) →
   `{"next":int,"text":"…","exit":null|int}`. While running, `text` holds whole lines only; once
   `exit` is set, everything. Poll every ~1 s.
-- Stop: exec `/root/.t337/tools.sh job-stop <name>`: TERM, then KILL after 2 s, to the job and
+- Stop: exec `/root/.a3dock/tools.sh job-stop <name>`: TERM, then KILL after 2 s, to the job and
   every process under it (a CLI under `script` survives a TERM otherwise). Its `exit` is then
   `143`.
 
 ### Sign-ins: `tools.sh job <name> login <what>`
 
 The job's output is only these lines (the vendor's own output is in
-`/root/.t337/jobs/<what>.raw`, removed with the browser hook and fifos as the login ends, is
+`/root/.a3dock/jobs/<what>.raw`, removed with the browser hook and fifos as the login ends, is
 stopped, or is cancelled from the app):
 
 | Line | Meaning |
 | - | - |
-| `T337_URL <url>` | open it in the browser here |
-| `T337_CODE <code>` | show it beside the page (device sign-ins) |
-| `T337_CALLBACK <port>` | the CLI's own server waits on VM `127.0.0.1:<port>` for the browser's redirect to `http://localhost:<port>/…` |
-| `T337_RELAY 3776` | …and is reachable from the edge at `https://{id}-3776.agent37.app` while the job runs |
-| `T337_DONE` | signed in; then exit 0 |
+| `A3DOCK_URL <url>` | open it in the browser here |
+| `A3DOCK_CODE <code>` | show it beside the page (device sign-ins) |
+| `A3DOCK_CALLBACK <port>` | the CLI's own server waits on VM `127.0.0.1:<port>` for the browser's redirect to `http://localhost:<port>/…` |
+| `A3DOCK_RELAY 3776` | …and is reachable from the edge at `https://{id}-3776.agent37.app` while the job runs |
+| `A3DOCK_DONE` | signed in; then exit 0 |
 
 On failure the job exits non-zero; its log's last lines (the vendor's last 5 lines) say why.
 
 | `<what>` | Runs | Shows | Verified up to |
 | - | - | - | - |
-| `gh` | `gh auth login --hostname github.com --git-protocol ssh --web --scopes admin:public_key` (no TTY: with one it waits for Enter), then `gh auth setup-git` | `T337_URL https://github.com/login/device`, `T337_CODE XXXX-XXXX` (vendor lines: `! First copy your one-time code: XXXX-XXXX`, `Open this URL to continue in your web browser: https://github.com/login/device`) | URL + code in 1.0 s |
-| `claude` | `claude auth login` under `script` with `BROWSER` set to a hook | `T337_URL https://claude.com/cai/oauth/authorize?…redirect_uri=http%3A%2F%2Flocalhost%3A<random>%2Fcallback…`, `T337_CALLBACK <random>`, `T337_RELAY 3776` | URL in 1.0 s; a request through the relay reached Claude's callback server (`400 Invalid state parameter` for a fake code, which also ends Claude's login) |
-| `codex` | `codex login` the same way | `T337_URL https://auth.openai.com/oauth/authorize?…redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback…`, `T337_CALLBACK 1455`, `T337_RELAY 3776` | URL in 1.0 s; relay reached Codex's server (`400 State mismatch`) |
-| `codex-device` | `codex login --device-auth` (no callback) | `T337_URL https://auth.openai.com/codex/device`, `T337_CODE XXXX-XXXXX` | URL + code in 0.9 s. **UNVERIFIED** whether every ChatGPT account may use device codes (OpenAI may require enabling it) |
-| `connect` | `t3 connect link --headless` (see T3 Connect) | `T337_URL https://accounts.t3.codes/device?user_code=XXXX-XXXX`, `T337_CODE XXXX-XXXX` | URL + code |
+| `gh` | `gh auth login --hostname github.com --git-protocol ssh --web --scopes admin:public_key` (no TTY: with one it waits for Enter), then `gh auth setup-git` | `A3DOCK_URL https://github.com/login/device`, `A3DOCK_CODE XXXX-XXXX` (vendor lines: `! First copy your one-time code: XXXX-XXXX`, `Open this URL to continue in your web browser: https://github.com/login/device`) | URL + code in 1.0 s |
+| `claude` | `claude auth login` under `script` with `BROWSER` set to a hook | `A3DOCK_URL https://claude.com/cai/oauth/authorize?…redirect_uri=http%3A%2F%2Flocalhost%3A<random>%2Fcallback…`, `A3DOCK_CALLBACK <random>`, `A3DOCK_RELAY 3776` | URL in 1.0 s; a request through the relay reached Claude's callback server (`400 Invalid state parameter` for a fake code, which also ends Claude's login) |
+| `codex` | `codex login` the same way | `A3DOCK_URL https://auth.openai.com/oauth/authorize?…redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback…`, `A3DOCK_CALLBACK 1455`, `A3DOCK_RELAY 3776` | URL in 1.0 s; relay reached Codex's server (`400 State mismatch`) |
+| `codex-device` | `codex login --device-auth` (no callback) | `A3DOCK_URL https://auth.openai.com/codex/device`, `A3DOCK_CODE XXXX-XXXXX` | URL + code in 0.9 s. **UNVERIFIED** whether every ChatGPT account may use device codes (OpenAI may require enabling it) |
+| `connect` | `t3 connect link --headless` (see T3 Connect) | `A3DOCK_URL https://accounts.t3.codes/device?user_code=XXXX-XXXX`, `A3DOCK_CODE XXXX-XXXX` | URL + code |
 
 Completing any of them in a browser is **UNVERIFIED** (no accounts in the test).
 
 **Callbacks** (claude, codex). The browser is redirected to `http://localhost:<port>/…` on the
 laptop, which must reach the CLI on the VM. Two ways:
-1. The relay (no SSH): on `T337_RELAY`, the app listens on laptop `127.0.0.1:<T337_CALLBACK port>`
+1. The relay (no SSH): on `A3DOCK_RELAY`, the app listens on laptop `127.0.0.1:<A3DOCK_CALLBACK port>`
    and forwards each HTTP request (method, path+query, headers less `Host`) to
    `https://{id}-3776.agent37.app<path>` with `X-Agent37-Key`, relaying the response back. The
    relay lives only as long as the job. Verified through the edge with curl; the laptop side is
@@ -366,7 +366,7 @@ only a minute or two after it is registered. Tested against a stand-in callback 
 (`machine/tests.rs`); a real vendor's callback through it is **UNVERIFIED** (no accounts). Live,
 `examples/live_e2e.rs` follows `tools.sh login gh` to its device code and cancels it.
 
-The app starts sign-ins with its own job (`agent37::Job` running `exec /root/.t337/tools.sh login
+The app starts sign-ins with its own job (`agent37::Job` running `exec /root/.a3dock/tools.sh login
 <what>`, the same lines on its stdout) rather than `tools.sh job`, and stops one by its process
 tree (`ps --ppid`, TERM then KILL), as `job-stop` does.
 
@@ -386,12 +386,12 @@ so the supervisor's T3 session covers it). So boot.sh needs nothing for it: no f
 
 Flow for connect.rs:
 1. Guard: `GET /status?fresh` not busy and `waitingThreads == 0` (the restart ends turns).
-2. Job `tools.sh job connect login connect` → `T337_URL` / `T337_CODE` → open the page; wait for
+2. Job `tools.sh job connect login connect` → `A3DOCK_URL` / `A3DOCK_CODE` → open the page; wait for
    `exit` (≤ 11 min; the code expires in 10). The first time, `t3 connect link` asks
    `The T3 relay client is required for T3 Connect. Download and install version 2026.10.4? (y/N)`
    on its terminal; tools.sh runs it under `script` and answers yes (verified: it downloads
    cloudflared, then shows the sign-in).
-3. Guard again, then exec `/root/.t337/boot.sh restart-t3` (sync, ≤ 2 min).
+3. Guard again, then exec `/root/.a3dock/boot.sh restart-t3` (sync, ≤ 2 min).
 4. Poll `GET /api/connect/link-state` (T3 API, as connect.rs does) until `linked` and
    `managedTunnelActive`, then set `holdWebhooksWhileOffline` as today.
 5. Off: exec `/root/.local/bin/t3 connect unlink` then `boot.sh restart-t3`.

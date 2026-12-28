@@ -4,7 +4,7 @@
 set -euo pipefail
 umask 077
 cd /root
-dir=/root/.t337
+dir=/root/.a3dock
 export PATH="$dir/node/bin:/root/.local/bin:$PATH"
 exe="$dir/ttyd-1.7.7"
 socket="$dir/terminal.sock"
@@ -32,7 +32,7 @@ rm -f "$socket" "$dir/terminal.attached"
 # the browser never opens. Bound that wait so it cannot keep a draft billing.
 setsid bash -c '
   cd "$1"
-  timeout 12h "$2" -i "$3" -o -W -m 1 bash -c "touch /root/.t337/terminal.attached; cd /root; exec bash -l" &
+  timeout 12h "$2" -i "$3" -o -W -m 1 bash -c "touch /root/.a3dock/terminal.attached; cd /root; exec bash -l" &
   server=$!
   trap "kill -TERM $server 2>/dev/null || true" TERM INT
   for _ in {1..120}; do
