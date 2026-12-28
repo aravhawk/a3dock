@@ -5,11 +5,12 @@
 //!
 //! Uses the profiles and credentials in A3DOCK_DATA_DIR. Prefix a command with
 //! @provider/account to address a particular connection. A3DOCK_APP_TAG overrides
-//! the default machine label for isolated development runs.
+//! the default machine label for isolated development runs. Background messages
+//! identify connections by provider and position in the enabled profiles.
 
 use a3dock_lib::{
     app::{self, App},
-    cloud::ProviderRegistry,
+    cloud::{ProviderId, ProviderRegistry},
     fleet::Fleet,
     keychain::KeyStore,
     machine::Event,
@@ -17,6 +18,25 @@ use a3dock_lib::{
 };
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+/// Only the provider enum and a process-local ordinal belong in background output.
+/// Profile names, provider errors and notification text can all contain private data.
+enum Notice {
+    ConnectFailed,
+    ResumeFailed,
+    Notification,
+}
+
+impl Notice {
+    fn message(self, provider: ProviderId, position: usize) -> String {
+        let label = format!("{} #{}", provider.as_str(), position + 1);
+        match self {
+            Self::ConnectFailed => format!("{label} could not connect. Check provider settings."),
+            Self::ResumeFailed => format!("{label} could not resume earlier setup. Check the setup machine."),
+            Self::Notification => format!("NOTIFY {label} Check machine status and billing."),
+        }
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     // ssh runs this binary as its ProxyCommand too.
@@ -39,13 +59,14 @@ async fn run() -> anyhow::Result<()> {
     let fleet = Fleet::default();
     fleet.load(&dir)?;
     let tag = std::env::var("A3DOCK_APP_TAG").unwrap_or_else(|_| app::APP_TAG.to_owned());
-    for profile in fleet.profiles().enabled() {
+    for (position, profile) in fleet.profiles().enabled().enumerate() {
+        let provider_id = profile.provider;
         let keys = KeyStore::for_profile(&dir, profile)?;
         let (provider, credential_id) = match ProviderRegistry::restore(profile, &keys).await {
             Ok(Some(connected)) => connected,
             Ok(None) => continue,
-            Err(e) => {
-                eprintln!("{} could not connect: {e:#}", profile.id());
+            Err(_) => {
+                eprintln!("{}", Notice::ConnectFailed.message(provider_id, position));
                 continue;
             }
         };
@@ -53,18 +74,17 @@ async fn run() -> anyhow::Result<()> {
         let workspace = app::Workspace { profile: profile.clone(), credential_id, ports: fleet.ports() };
         let app = App::with_provider(provider, workspace, t3.clone(), profile.dir(&dir)?, tx, &tag, None)?;
         fleet.insert(profile, app.clone());
-        let account = profile.id();
         tokio::spawn(async move {
             if let Some(env) = app.base_env()
-                && let Err(e) = env.resume_on_launch().await
+                && env.resume_on_launch().await.is_err()
             {
-                eprintln!("{account} could not resume earlier setup: {e:#}");
+                eprintln!("{}", Notice::ResumeFailed.message(provider_id, position));
             }
             while let Some(ev) = rx.recv().await {
                 match ev {
                     Event::Persist => app.save(),
                     Event::Changed => {}
-                    Event::Notify { title, body } => println!("NOTIFY {account} {title}: {body}"),
+                    Event::Notify { .. } => println!("{}", Notice::Notification.message(provider_id, position)),
                 }
             }
         });
@@ -120,4 +140,30 @@ async fn command(app: &Arc<App>, words: &[String]) -> anyhow::Result<()> {
         _ => println!("?"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_messages_distinguish_connections_using_only_public_labels() {
+        for &provider in ProviderId::ALL {
+            let id = provider.as_str();
+            assert_eq!(
+                Notice::ConnectFailed.message(provider, 0),
+                format!("{id} #1 could not connect. Check provider settings.")
+            );
+            assert_eq!(
+                Notice::ResumeFailed.message(provider, 0),
+                format!("{id} #1 could not resume earlier setup. Check the setup machine.")
+            );
+            for position in [0, 1] {
+                assert_eq!(
+                    Notice::Notification.message(provider, position),
+                    format!("NOTIFY {id} #{} Check machine status and billing.", position + 1)
+                );
+            }
+        }
+    }
 }
