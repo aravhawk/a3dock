@@ -32,11 +32,11 @@ case "$1" in
     echo '{"publicKey":"x","added":true}' ;;
   login)
     case "$2" in
-      gh) echo "T337_URL https://github.com/login/device"; echo "T337_CODE ABCD-1234" ;;
-      claude) echo "T337_URL https://claude.com/oauth?redirect_uri=http%3A%2F%2Flocalhost%3A43327%2Fcallback"
-        echo "T337_CALLBACK 43327"; echo "T337_RELAY 3776" ;;
-      codex) echo "T337_URL https://auth.openai.com/oauth?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcb"
-        echo "T337_CALLBACK 1455" ;;
+      gh) echo "A3DOCK_URL https://github.com/login/device"; echo "A3DOCK_CODE ABCD-1234" ;;
+      claude) echo "A3DOCK_URL https://claude.com/oauth?redirect_uri=http%3A%2F%2Flocalhost%3A43327%2Fcallback"
+        echo "A3DOCK_CALLBACK 43327"; echo "A3DOCK_RELAY 3776" ;;
+      codex) echo "A3DOCK_URL https://auth.openai.com/oauth?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcb"
+        echo "A3DOCK_CALLBACK 1455" ;;
     esac
     [ -e "$S/silent" ] && sleep 30
     # As a CLI under `script`: in a process group of its own, which the job's group kill misses.
@@ -47,7 +47,7 @@ case "$1" in
     while [ ! -e "$S/approve" ] && [ ! -e "$S/deny" ]; do sleep 0.05; done
     kill "$(cat "$S/cli.pid")" 2>/dev/null
     [ -e "$S/deny" ] && { echo "authorization was denied" >&2; exit 1; }
-    echo T337_DONE
+    echo A3DOCK_DONE
     [ -e "$S/slow-finish" ] && sleep 1
     exit 0 ;;
 esac
@@ -222,8 +222,8 @@ async fn starts_a_fresh_base_env() {
     assert_eq!(vm.template, "agent37-ubuntu");
     assert_eq!(vm.resources, Resources { cpu: 2, memory: 4, disk: 10 });
     assert_eq!((vm.kind.as_str(), vm.region.as_str(), vm.auto_sleep), ("vm", "us", false));
-    assert_eq!((vm.meta("app"), vm.meta("role")), (Some("t337"), Some("baseenv")));
-    assert!(vm.name.as_deref().unwrap().starts_with("t337-baseenv-"));
+    assert_eq!((vm.meta("app"), vm.meta("role")), (Some("a3dock"), Some("baseenv")));
+    assert!(vm.name.as_deref().unwrap().starts_with("a3dock-baseenv-"));
     assert_eq!(s.env.instance_id(), Some(view.id.clone()));
     let calls = s.calls_made();
     assert_eq!(calls.lines().collect::<Vec<_>>(), ["install gh", "install claude", "install codex", "install ssh-keygen", "status"]);
@@ -241,7 +241,7 @@ async fn saves_edits_and_replaces_the_template_only_once_the_new_one_is_ready() 
     let first_vm = s.view().id;
     s.env.save().await.unwrap();
     let first = s.env.template_record().unwrap();
-    assert!(first.name.starts_with("t337-base-"), "{}", first.name);
+    assert!(first.name.starts_with("a3dock-base-"), "{}", first.name);
     assert_eq!((first.disk_gb, first.size_bytes), (10, 83_513_344));
     assert!(!first.snapshot_id.is_empty() && first.saved_at_ms > 0);
     assert!(s.env.view().0.is_none());
@@ -283,18 +283,18 @@ async fn with_template() -> Setup {
 
 #[tokio::test]
 async fn an_edit_keeps_the_disk_the_template_needs() {
-    let fake_template = template("t337-base-old");
+    let fake_template = template("a3dock-base-old");
     let s = setup_with(Persisted { template: Some(fake_template), ..Default::default() }, |_| {}).await;
     let vm = s.fake.add_instance("agent37-ubuntu", Resources { cpu: 2, memory: 4, disk: 12 }, json!({}));
-    s.fake.client().snapshot(&vm.id, "t337-base-old", None).await.unwrap();
-    s.fake.client().template("t337-base-old").await.unwrap();
+    s.fake.client().snapshot(&vm.id, "a3dock-base-old", None).await.unwrap();
+    s.fake.client().template("a3dock-base-old").await.unwrap();
     s.env.start(true).await.unwrap();
     assert_eq!(s.fake.instance(&s.view().id).unwrap().resources.disk, 12);
 }
 
 #[tokio::test]
 async fn an_edit_of_a_vanished_template_forgets_it() {
-    let s = setup_with(Persisted { template: Some(template("t337-base-gone")), ..Default::default() }, |_| {}).await;
+    let s = setup_with(Persisted { template: Some(template("a3dock-base-gone")), ..Default::default() }, |_| {}).await;
     let e = s.env.start(true).await.unwrap_err();
     assert!(e.to_string().contains("no longer has your template"), "{e}");
     assert!(s.env.view().1.is_none() && s.env.view().0.is_none());
@@ -326,9 +326,9 @@ async fn a_failed_save_keeps_the_old_template_and_the_base_env() {
     assert!(s.persisted().stale_templates.is_empty() && s.persisted().base_env.unwrap().saving.is_none());
 
     // The cleanup removed tools.sh: a refresh puts it back.
-    assert!(!s.fake.home().join(".t337/tools.sh").exists());
+    assert!(!s.fake.home().join(".a3dock/tools.sh").exists());
     s.env.refresh().await.unwrap();
-    assert!(s.fake.home().join(".t337/tools.sh").exists());
+    assert!(s.fake.home().join(".a3dock/tools.sh").exists());
     s.env.save().await.unwrap();
     assert!(s.fake.template(&old).is_none() && s.fake.instances().is_empty());
 }
@@ -386,15 +386,15 @@ async fn cleans_the_vm_before_the_snapshot() {
         std::fs::write(path, text).unwrap();
     };
     let gone = [
-        ".t337/jobs/gh.raw",
-        ".t337/install-claude.log",
+        ".a3dock/jobs/gh.raw",
+        ".a3dock/install-claude.log",
         ".t3/userdata/settings.json",
         ".local/bin/t3",
         ".bash_history",
         ".zsh_history",
         ".python_history",
         ".local/share/fish/fish_history",
-        "sys/tmp/t337-provision-abc.sh",
+        "sys/tmp/a3dock-provision-abc.sh",
         "sys/usr/local/bin/t3",
     ];
     for path in gone {
@@ -406,12 +406,12 @@ async fn cleans_the_vm_before_the_snapshot() {
     }
     write(root.join("etc/machine-info"), "PRETTY_HOSTNAME=box\n");
     let entrypoint = root.join("usr/local/bin/agent37-entrypoint.sh");
-    write(entrypoint.clone(), "#!/bin/bash\n[ ! -x /root/.t337/boot.sh ] || /root/.t337/boot.sh start || true # t337-boot\nexec dockerd\n");
+    write(entrypoint.clone(), "#!/bin/bash\n[ ! -x /root/.a3dock/boot.sh ] || /root/.a3dock/boot.sh start || true # a3dock-boot\nexec dockerd\n");
     s.env.save().await.unwrap();
     for path in gone {
         assert!(!home.join(path).exists(), "{path} is left");
     }
-    assert!(!home.join(".t337").exists(), ".t337 is left");
+    assert!(!home.join(".a3dock").exists(), ".a3dock is left");
     for path in kept {
         assert_eq!(std::fs::read_to_string(home.join(path)).unwrap(), "keep", "{path}");
     }
@@ -464,7 +464,7 @@ async fn signs_in_to_github_with_a_device_code() {
     assert_eq!(s.done(), [Some(true), Some(false), Some(false), Some(false)]);
     assert!(s.persisted().base_env.unwrap().login_job.is_none());
     assert!(s.forwarder.log.lock().unwrap().iter().all(|l| l == "prepare"), "no port for a device code");
-    let jobs = std::fs::read_dir(s.fake.home().join(".t337/jobs")).unwrap().count();
+    let jobs = std::fs::read_dir(s.fake.home().join(".a3dock/jobs")).unwrap().count();
     assert_eq!(jobs, 0, "job files hold sign-in addresses");
 }
 
@@ -586,7 +586,7 @@ async fn the_ssh_key_needs_github() {
     };
     std::fs::write(s.stub().join("status.json"), status(false)).unwrap();
     assert!(s.env.step(StepId::Ssh).await.unwrap());
-    assert_eq!(std::fs::read_to_string(s.stub().join("ssh-title")).unwrap().trim(), "t337 base env");
+    assert_eq!(std::fs::read_to_string(s.stub().join("ssh-title")).unwrap().trim(), "A3Dock base env");
     std::fs::write(s.stub().join("status.json"), status(true)).unwrap();
     s.env.refresh().await.unwrap();
     let steps = s.view().steps;
@@ -698,10 +698,10 @@ async fn resume_adopts_only_a_base_env_of_this_app() {
     let s = setup().await;
     let small = Resources { cpu: 2, memory: 4, disk: 10 };
     s.fake.add_instance("agent37-ubuntu", small, json!({"app": "other", "role": "baseenv"}));
-    s.fake.add_instance("agent37-ubuntu", small, json!({"app": "t337", "machine_id": "m"}));
+    s.fake.add_instance("agent37-ubuntu", small, json!({"app": "a3dock", "machine_id": "m"}));
     s.env.resume_on_launch().await.unwrap();
     assert!(s.env.view().0.is_none());
-    let vm = s.fake.add_instance("t337-base-x", small, json!({"app": "t337", "role": "baseenv", "key": "k", "from": "t337-base-x"}));
+    let vm = s.fake.add_instance("a3dock-base-x", small, json!({"app": "a3dock", "role": "baseenv", "key": "k", "from": "a3dock-base-x"}));
     s.fake.set_status(&vm.id, VmStatus::Stopped);
     s.env.resume_on_launch().await.unwrap();
     let view = s.view();
@@ -737,12 +737,12 @@ async fn resume_finishes_an_interrupted_save() {
     let old = s.template_name();
     s.env.start(true).await.unwrap();
     let id = s.view().id;
-    s.fake.client().snapshot(&id, "t337-base-new", None).await.unwrap();
-    s.env.update_record(|r| (r.saving, r.saving_disk_gb) = (Some("t337-base-new".into()), 11));
+    s.fake.client().snapshot(&id, "a3dock-base-new", None).await.unwrap();
+    s.env.update_record(|r| (r.saving, r.saving_disk_gb) = (Some("a3dock-base-new".into()), 11));
     let env = relaunch(&s);
     env.resume_on_launch().await.unwrap();
     let template = env.template_record().unwrap();
-    assert_eq!((template.name.as_str(), template.disk_gb), ("t337-base-new", 11));
+    assert_eq!((template.name.as_str(), template.disk_gb), ("a3dock-base-new", 11));
     assert!(s.fake.template(&old).is_none() && s.fake.instances().is_empty());
     assert!(env.view().0.is_none());
 }
@@ -751,7 +751,7 @@ async fn resume_finishes_an_interrupted_save() {
 async fn resume_after_a_save_that_never_started_keeps_the_base_env() {
     let s = setup().await;
     s.env.start(false).await.unwrap();
-    s.env.update_record(|r| r.saving = Some("t337-base-never".into()));
+    s.env.update_record(|r| r.saving = Some("a3dock-base-never".into()));
     let env = relaunch(&s);
     env.resume_on_launch().await.unwrap();
     assert_eq!(env.view().0.unwrap().state, EnvState::Ready);
@@ -782,15 +782,15 @@ async fn deletes_the_template_beside_a_sign_in() {
 async fn delete_template_spares_one_saved_while_it_swept() {
     let s = with_template().await;
     let old = s.template_name();
-    s.env.note(|p| p.stale_templates.push("t337-base-stale".into()));
+    s.env.note(|p| p.stale_templates.push("a3dock-base-stale".into()));
     let mut deleting = Box::pin(s.env.do_delete_template());
     // Stops at the sweep's request; a save finishes before it is answered.
     assert!(futures_util::poll!(deleting.as_mut()).is_pending());
-    s.env.note(|p| p.template = Some(template("t337-base-new")));
+    s.env.note(|p| p.template = Some(template("a3dock-base-new")));
     deleting.await.unwrap();
-    assert_eq!(s.template_name(), "t337-base-new");
+    assert_eq!(s.template_name(), "a3dock-base-new");
     assert!(s.fake.template(&old).is_none());
-    assert!(!s.fake.calls().iter().any(|c| c == "DELETE /v1/templates/t337-base-new"));
+    assert!(!s.fake.calls().iter().any(|c| c == "DELETE /v1/templates/a3dock-base-new"));
 }
 
 #[tokio::test]
@@ -811,8 +811,8 @@ async fn discard_is_refused_during_a_save() {
 async fn discard_is_refused_while_a_resumed_save_finishes() {
     let s = setup().await;
     s.env.start(false).await.unwrap();
-    s.fake.client().snapshot(&s.view().id, "t337-base-new", None).await.unwrap();
-    s.env.update_record(|r| (r.saving, r.saving_disk_gb) = (Some("t337-base-new".into()), 10));
+    s.fake.client().snapshot(&s.view().id, "a3dock-base-new", None).await.unwrap();
+    s.env.update_record(|r| (r.saving, r.saving_disk_gb) = (Some("a3dock-base-new".into()), 10));
     keep_saving(&s, 100);
     let env = relaunch(&s);
     let resuming = tokio::spawn({
@@ -824,7 +824,7 @@ async fn discard_is_refused_while_a_resumed_save_finishes() {
     let e = env.discard().await.unwrap_err();
     assert!(e.to_string().contains("being saved"), "{e}");
     resuming.await.unwrap().unwrap();
-    assert_eq!(env.template_record().unwrap().name, "t337-base-new");
+    assert_eq!(env.template_record().unwrap().name, "a3dock-base-new");
     env.discard().await.unwrap();
 }
 
@@ -851,7 +851,7 @@ fn refuse_list(s: &Setup) {
 /// A base env this computer has no record of.
 fn orphan(s: &Setup) -> String {
     let small = Resources { cpu: 2, memory: 4, disk: 10 };
-    s.fake.add_instance("agent37-ubuntu", small, json!({"app": "t337", "role": "baseenv", "key": "k"})).id
+    s.fake.add_instance("agent37-ubuntu", small, json!({"app": "a3dock", "role": "baseenv", "key": "k"})).id
 }
 
 #[tokio::test]
@@ -941,11 +941,11 @@ fn serializes_as_types_ts_has_it() {
 
 #[test]
 fn keeps_state_in_a_json_file() {
-    let dir = std::env::temp_dir().join(format!("t337-baseenv-{}", random(10)));
+    let dir = std::env::temp_dir().join(format!("a3dock-baseenv-{}", random(10)));
     let file = JsonFile(dir.join("baseenv.json"));
     assert_eq!(file.load().unwrap(), Persisted::default());
     let state = Persisted {
-        template: Some(template("t337-base-a")),
+        template: Some(template("a3dock-base-a")),
         base_env: Some(BaseEnvRecord { key: "k".into(), ..Default::default() }),
         stale_templates: vec!["b".into()],
     };

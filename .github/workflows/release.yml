@@ -100,7 +100,9 @@ jobs:
         run: |
           set -euo pipefail
           cd "$BUNDLE"
-          app=(macos/*.app)
+          app=macos/A3Dock.app
+          [[ -x "$app/Contents/MacOS/a3dock" ]]
+          [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == dev.aravjain.a3dock ]]
           dmg=(dmg/*.dmg)
           test -s "$app.tar.gz"
           test -s "$app.tar.gz.sig"

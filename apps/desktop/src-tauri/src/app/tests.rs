@@ -71,7 +71,7 @@ async fn launch_with(test: &str, fake: FakeAgent37, state: Option<State>, base_e
     script_vm(&fake, &stage, &ran);
     let (tx, events) = mpsc::unbounded_channel();
     let setup = BaseEnvSetup { forwarder: Arc::new(FakeForwarder::default()), options: crate::baseenv::tests::options(&fake) };
-    let app = App::with_base_env(client(&fake, &url), desktop(&dir, "1.0"), dir.clone(), tx, "t337-test", Some(setup)).unwrap();
+    let app = App::with_base_env(client(&fake, &url), desktop(&dir, "1.0"), dir.clone(), tx, "a3dock-test", Some(setup)).unwrap();
     Launched { fake, app, dir, ran, _events: events }
 }
 
@@ -110,9 +110,9 @@ fn vm(fake: &FakeAgent37, metadata: serde_json::Value) -> String {
 #[tokio::test]
 async fn reaper_deletes_until_agent37_confirms() {
     let fake = FakeAgent37::start().await;
-    let a = vm(&fake, json!({"app": "t337-test"}));
-    let stuck = vm(&fake, json!({"app": "t337-test"}));
-    let made = vm(&fake, json!({"app": "t337-test", "machine": "tag-made"}));
+    let a = vm(&fake, json!({"app": "a3dock-test"}));
+    let stuck = vm(&fake, json!({"app": "a3dock-test"}));
+    let made = vm(&fake, json!({"app": "a3dock-test", "machine": "tag-made"}));
     let refused = json!({"error": {"code": "internal_error", "message": "down"}});
     fake.fail(Method::DELETE, &format!("/instances/{a}"), 500, refused.clone(), 2);
     fake.fail(Method::DELETE, &format!("/instances/{stuck}"), 500, refused.clone(), 1000);
@@ -171,17 +171,17 @@ fn notifications(l: &mut Launched) -> Vec<String> {
     titles
 }
 
-/// A VM with this app's tag that it doesn't track (a lost create, another computer's t337) is
+/// A VM with this app's tag that it doesn't track (a lost create, another computer's A3Dock) is
 /// listed, at launch and on later polls, and the user told once; never deleted. Machines, what
 /// the reaper deletes, creates under way and the base env don't count.
 #[tokio::test]
 async fn untracked_instances_are_reported_never_deleted() {
     let fake = FakeAgent37::start().await;
-    let mine = vm(&fake, json!({"app": "t337-test"}));
-    let doomed = vm(&fake, json!({"app": "t337-test"}));
-    let _base = vm(&fake, json!({"app": "t337-test", "role": "baseenv"}));
+    let mine = vm(&fake, json!({"app": "a3dock-test"}));
+    let doomed = vm(&fake, json!({"app": "a3dock-test"}));
+    let _base = vm(&fake, json!({"app": "a3dock-test", "role": "baseenv"}));
     let _others = vm(&fake, json!({"app": "someone-else"}));
-    let lost = vm(&fake, json!({"app": "t337-test", "machine": "tag-lost"}));
+    let lost = vm(&fake, json!({"app": "a3dock-test", "machine": "tag-lost"}));
     // The reaper leaves this one alone: its delete is refused.
     fake.fail(Method::DELETE, &format!("/instances/{doomed}"), 500, json!({"error": {"code": "internal_error", "message": "down"}}), 1000);
     let state = State { machines: vec![record(&mine, free())], doomed: vec![instance(&doomed)], ..State::default() };
@@ -194,11 +194,11 @@ async fn untracked_instances_are_reported_never_deleted() {
         instance: None,
     });
     // Made by that create, its answer not back yet.
-    vm(&l.fake, json!({"app": "t337-test", "machine": "tag-creating"}));
+    vm(&l.fake, json!({"app": "a3dock-test", "machine": "tag-creating"}));
     l.app.poll_power().await.unwrap();
     let ids = |l: &Launched| l.app.untracked().iter().map(|u| u.id.clone()).collect::<Vec<_>>();
     assert_eq!(ids(&l), std::slice::from_ref(&lost));
-    assert_eq!(notifications(&mut l), ["A VM t337 isn't tracking"]);
+    assert_eq!(notifications(&mut l), ["A VM A3Dock isn't tracking"]);
     l.app.poll_power().await.unwrap();
     assert!(notifications(&mut l).is_empty(), "told once");
     assert!(l.fake.instance(&lost).is_some(), "never deleted");
@@ -212,7 +212,7 @@ async fn untracked_instances_are_reported_never_deleted() {
 #[tokio::test]
 async fn untracked_instances_are_found_with_no_machines() {
     let fake = FakeAgent37::start().await;
-    let lost = vm(&fake, json!({"app": "t337-test", "machine": "tag-lost"}));
+    let lost = vm(&fake, json!({"app": "a3dock-test", "machine": "tag-lost"}));
     let l = launch("untracked-none", fake, None).await;
     until("found by the launch's poll", || l.app.untracked().iter().any(|u| u.id == lost)).await;
 }
@@ -223,7 +223,7 @@ async fn untracked_instances_are_found_with_no_machines() {
 async fn a_key_for_another_workspace_is_refused_unless_confirmed() {
     let workspace_a = FakeAgent37::start().await;
     let workspace_b = FakeAgent37::start().await;
-    let a_machine = vm(&workspace_a, json!({"app": "t337"}));
+    let a_machine = vm(&workspace_a, json!({"app": "a3dock"}));
     let tracked = vec!["deleted000".to_owned(), a_machine.clone()];
     let e = check_new_key(&workspace_b.client(), &tracked, false).await.unwrap_err();
     assert!(e.to_string().starts_with(OTHER_WORKSPACE), "{e}");
@@ -267,7 +267,7 @@ async fn another_workspaces_key_deletes_nothing_from_the_state() {
 #[tokio::test]
 async fn a_key_that_lists_a_machine_is_trusted_from_then_on() {
     let fake = FakeAgent37::start().await;
-    let listed = vm(&fake, json!({"app": "t337-test"}));
+    let listed = vm(&fake, json!({"app": "a3dock-test"}));
     let state = State {
         machines: vec![record(&listed, free()), record("deleted000", free())],
         key_id: Some(key_id("sk_live_rotated_away")),
@@ -284,7 +284,7 @@ async fn a_key_that_lists_a_machine_is_trusted_from_then_on() {
 #[tokio::test]
 async fn a_machine_is_missing_only_on_agent37s_word() {
     let fake = FakeAgent37::start().await;
-    let listed = vm(&fake, json!({"app": "t337-test"}));
+    let listed = vm(&fake, json!({"app": "a3dock-test"}));
     let untagged = vm(&fake, json!({"app": "someone-else"}));
     let machines = vec![record(&listed, free()), record(&untagged, free()), record("deleted000", free())];
     let l = launch("poll", fake, Some(State { machines, ..State::default() })).await;
@@ -319,7 +319,7 @@ async fn costs_count_this_apps_rows_only() {
 #[tokio::test]
 async fn spend_of_gone_instances_is_dropped_once_it_bills_nothing() {
     let fake = FakeAgent37::start().await;
-    let machine = vm(&fake, json!({"app": "t337-test"}));
+    let machine = vm(&fake, json!({"app": "a3dock-test"}));
     let old = Spend { machine: "gone000000".into(), at: 0, day: 0, today: 0.0, awake_secs_today: 0, month: 0.0 };
     let state = State {
         machines: vec![record(&machine, free())],
@@ -340,17 +340,17 @@ async fn creates_a_machine_from_the_template() {
     let fake = FakeAgent37::start().await;
     // On Agent37 and recorded as the base env saved it, from a 12 GB disk.
     let a37 = fake.client();
-    a37.snapshot(&vm(&fake, json!({})), "t337-base-1", None).await.unwrap();
-    let saved = a37.template("t337-base-1").await.unwrap().unwrap();
+    a37.snapshot(&vm(&fake, json!({})), "a3dock-base-1", None).await.unwrap();
+    let saved = a37.template("a3dock-base-1").await.unwrap().unwrap();
     let snapshot_id = saved.revisions[0].snapshot_id.clone().unwrap();
-    let l = launch_with("create", fake, None, with_template(template("t337-base-1", &snapshot_id, 12))).await;
+    let l = launch_with("create", fake, None, with_template(template("a3dock-base-1", &snapshot_id, 12))).await;
 
     let m = l.app.create_machine("dev", "small", true, Vec::new()).await.unwrap();
     let i = l.fake.instance(&m.id()).unwrap();
-    assert_eq!(i.template, "t337-base-1");
+    assert_eq!(i.template, "a3dock-base-1");
     assert_eq!(i.resources, Resources { cpu: 2, memory: 4, disk: 12 });
-    assert_eq!(i.meta("app"), Some("t337-test"));
-    assert!(i.meta("machine").is_some_and(|t| t.starts_with("t337-")));
+    assert_eq!(i.meta("app"), Some("a3dock-test"));
+    assert!(i.meta("machine").is_some_and(|t| t.starts_with("a3dock-")));
     assert!(i.auto_sleep && i.auto_wake);
     assert_eq!(i.idle_timeout_seconds, Some(300));
     let port = i.public_ports.iter().find(|p| p.port == 3775).expect("the keepalive port");
@@ -358,7 +358,7 @@ async fn creates_a_machine_from_the_template() {
     assert_eq!(record.keepalive_url, port.url);
     assert!(record.from_template);
     assert_eq!(record.upstream_token, "up");
-    assert!(l.ran.lock().unwrap().iter().any(|c| c.starts_with("bash /tmp/t337-provision-")));
+    assert!(l.ran.lock().unwrap().iter().any(|c| c.starts_with("bash /tmp/a3dock-provision-")));
     assert!(l.app.views()[0].from_template);
     assert!(OPENED.lock().unwrap().iter().any(|u| u.starts_with("t3code://pair")));
 }
@@ -381,7 +381,7 @@ async fn a_failed_create_deletes_its_vm() {
     let fake = FakeAgent37::start().await;
     let l = launch("create-fails", fake, None).await;
     l.fake.on_exec(|_, cmd, _| {
-        cmd.starts_with("bash /tmp/t337-provision-").then(|| {
+        cmd.starts_with("bash /tmp/a3dock-provision-").then(|| {
             ExecReply::Done(ExecResult { exit_code: Some(1), stderr: "T3 install failed".into(), ..Default::default() })
         })
     });
@@ -463,7 +463,7 @@ async fn the_base_env_makes_the_template_machines_start_from() {
     let (base_env, shown) = env.view();
     assert!(base_env.is_none() && env.instance_id().is_none(), "the base env is gone after the save");
     let t = l.app.template().expect("the template");
-    assert!(t.name.starts_with("t337-base-"), "{t:?}");
+    assert!(t.name.starts_with("a3dock-base-"), "{t:?}");
     assert_eq!(shown.map(|v| v.disk_gb), Some(10));
     assert!(l.fake.instance(&id).is_none(), "its VM deleted");
     assert!(l.app.terminal_target(&id).is_err());
@@ -508,14 +508,14 @@ async fn another_workspaces_base_env_is_set_aside() {
     let dir = temp_dir("baseenv-aside");
     assert_eq!(set_aside_other_workspaces_base_env(&dir, &workspace_b.client()).await.unwrap(), None, "no file");
     let a37 = workspace_a.client();
-    a37.snapshot(&vm(&workspace_a, json!({})), "t337-base-a", None).await.unwrap();
+    a37.snapshot(&vm(&workspace_a, json!({})), "a3dock-base-a", None).await.unwrap();
     let file = JsonFile(dir.join(BASE_ENV_FILE));
-    let saved = with_template(template("t337-base-a", "snap", 10));
+    let saved = with_template(template("a3dock-base-a", "snap", 10));
     file.save(&saved).unwrap();
     assert_eq!(set_aside_other_workspaces_base_env(&dir, &a37).await.unwrap(), None);
     assert_eq!(file.load().unwrap(), saved, "kept for its own workspace");
     let set_aside = set_aside_other_workspaces_base_env(&dir, &workspace_b.client()).await.unwrap();
-    assert_eq!(set_aside.map(|t| t.name).as_deref(), Some("t337-base-a"));
+    assert_eq!(set_aside.map(|t| t.name).as_deref(), Some("a3dock-base-a"));
     assert_eq!(file.load().unwrap(), Persisted::default(), "the new key starts with none");
     let aside: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()

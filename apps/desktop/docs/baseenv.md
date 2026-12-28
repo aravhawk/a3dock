@@ -38,11 +38,11 @@ returned future (a closed window) doesn't abandon them half way.
 | - | - |
 | Image | `agent37-ubuntu`; when editing, the current template (`type` left out) |
 | Shape | small 2 vCPU / 4 GB, disk 10 GB or the template's if larger, region `us`, `auto_sleep: false` |
-| Name | `t337-baseenv-<12 random>` |
-| Metadata | `app: "t337"`, `role: "baseenv"`, `key` (the create's idempotency key), `from` (template name or null) |
+| Name | `a3dock-baseenv-<12 random>` |
+| Metadata | `app: "a3dock"`, `role: "baseenv"`, `key` (the create's idempotency key), `from` (template name or null) |
 
-**Anything that lists t337's machines must leave out `role == "baseenv"`.** The VM carries
-`app: "t337"` like a machine.
+**Anything that lists A3Dock's machines must leave out `role == "baseenv"`.** The VM carries
+`app: "a3dock"` like a machine.
 
 `Ssh::ensure_key` runs before the create, so the VM has this computer's key at boot.
 
@@ -61,17 +61,17 @@ and a launch that couldn't reach Agent37 about a recorded base env (the next `re
 
 ## Steps
 
-`tools.sh` is uploaded to `/root/.t337/tools.sh` and put back whenever it is missing.
+`tools.sh` is uploaded to `/root/.a3dock/tools.sh` and put back whenever it is missing.
 
 | Step | Runs | `done` / `detail` |
 | - | - | - |
 | `github` | job `tools.sh login gh` (ends with `gh auth setup-git`) | `gh.signedIn` / account |
-| `ssh` | `tools.sh ssh-key 't337 base env'`; refused with "Sign in to GitHub first" | key exists and is on GitHub / fingerprint |
+| `ssh` | `tools.sh ssh-key 'A3Dock base env'`; refused with "Sign in to GitHub first" | key exists and is on GitHub / fingerprint |
 | `claude` | job `tools.sh login claude` | `claude.signedIn` / account, else method |
 | `codex` | job `tools.sh login codex` | `codex.signedIn` / method |
 
 For `claude` and `codex` the page redirects to `localhost:<port>` on this computer. The port from
-the page's `redirect_uri` (or `T337_CALLBACK`) is forwarded with `Ssh::forward_port` before the
+the page's `redirect_uri` (or `A3DOCK_CALLBACK`) is forwarded with `Ssh::forward_port` before the
 page opens (the relay on port 3776 isn't used). Codex's port is always 1455, so it must be free
 here. GitHub's page opens once its code is known.
 
@@ -82,7 +82,7 @@ its files, which hold sign-in addresses.
 ## Saving
 
 1. Clean the VM (below). The save fails if any T3 file is left.
-2. Snapshot to a new name, `t337-base-<6 random>`, persisted first.
+2. Snapshot to a new name, `a3dock-base-<6 random>`, persisted first.
 3. Wait up to 10 min for `ready`. On failure, delete only the new name.
 4. Record the new template, then delete the old one, then the VM.
 
@@ -90,9 +90,9 @@ A failed delete of an old template is kept in `staleTemplates` and retried by `r
 `resume_on_launch` and the next save. A snapshot under a new name is used because Agent37 can't
 delete a single revision (spike §8).
 
-**Cleanup removes** `~/.t337` (tools.sh, job and install logs), `~/.t3`, `t3` launchers in
-`~/.local/bin` and `/usr/local/bin`, `/tmp/t337-*`, shell, REPL, pager and editor history files, any
-`# t337-boot` line in the entrypoint, and an `/etc/machine-info` that only sets `PRETTY_HOSTNAME`.
+**Cleanup removes** `~/.a3dock` (tools.sh, job and install logs), `~/.t3`, `t3` launchers in
+`~/.local/bin` and `/usr/local/bin`, `/tmp/a3dock-*`, shell, REPL, pager and editor history files, any
+`# a3dock-boot` line in the entrypoint, and an `/etc/machine-info` that only sets `PRETTY_HOSTNAME`.
 Sign-ins, `~/.ssh`, the `~/.profile` PATH line and the user's own files stay.
 
 **No entrypoint patch in the template.** `vm-protocol.md` has `provision.sh` apply it on every
@@ -105,7 +105,7 @@ A template `entrypoint` would be reset by every snapshot.
 savedAtMs, sizeBytes}`), `baseEnv` (instance id, create key, progress of a setup or save, running
 sign-in job) and `staleTemplates`. `JsonFile(path)` keeps it in a file of its own.
 
-`resume_on_launch` looks for an instance with `app: t337`, `role: baseenv`:
+`resume_on_launch` looks for an instance with `app: a3dock`, `role: baseenv`:
 
 - Found: adopts it, stops a leftover sign-in, finishes an unfinished install, starts it if stopped.
 - Recorded but gone: forgets it.
@@ -130,7 +130,7 @@ The base env and template belong to the workspace key. Keep one `BaseEnv` per ke
 `App` (`app.rs`) owns one `BaseEnv` for its key. `App::new` makes it with `JsonFile(<app data
 dir>/baseenv.json)`, the app's `Ssh` as the forwarder, the app's tag as `Options::app`,
 `on_change` sending `Event::Changed` (the panel gets the new state) and `app::open_web_page`
-for sign-in pages (https only; `T337_NO_BROWSER` opens nothing). `App::with_base_env` takes
+for sign-in pages (https only; `A3DOCK_NO_BROWSER` opens nothing). `App::with_base_env` takes
 another forwarder and `Options` (tests, the live check); `Options::app` is always the app's tag.
 
 | Where | What |
@@ -138,7 +138,7 @@ another forwarder and `Options` (tests, the live check); `Options::app` is alway
 | `App::base_env()` | The handle the commands use |
 | `App::template()` | `BaseEnv::template_record()`: `baseenv.json` is the only record of the template |
 | `App::create_machine(.., template: true, ..)` | `provision::new_instance`: `NewInstance::vm(&t.name, size.resources(10.max(t.disk_gb)))`, `kind = None`, then `provision.sh` as for any machine, which applies the entrypoint patch |
-| `App::open_terminal(id)` | A machine by id or name, else the base env's id ("t337 · base env") |
+| `App::open_terminal(id)` | A machine by id or name, else the base env's id ("A3Dock · base env") |
 | `App::refresh_costs` | Counts the base env VM's and the template snapshot's usage rows |
 | `App::note_untracked` | Skips `role == "baseenv"` and the base env's id; the power poll follows only tracked machines |
 | `App::check_key_change()` | Refuses while `view()` says `creating` or `saving`, or a sign-in is open |
@@ -162,8 +162,8 @@ Anything found, or a lookup failing: the file stays.
 
 ## Live check
 
-`T337_AGENT37_KEY=... cargo run --example baseenv_smoke` runs the flow against real Agent37 with
-no account signed in. It names things `t337-dev-p4-*` (`app: t337-dev`), deletes only what it made
+`A3DOCK_AGENT37_KEY=... cargo run --example baseenv_smoke` runs the flow against real Agent37 with
+no account signed in. It names things `a3dock-dev-p4-*` (`app: a3dock-dev`), deletes only what it made
 and needs port 1455 free on the computer running it.
 
 Two runs from Linux, both passing with nothing left behind (ranges cover both):
@@ -193,8 +193,8 @@ Also seen:
 **Spend:** under $0.01 for both runs and the disk measurements (balance $4.9507 before, $4.9429
 after, in a shared workspace; compute can settle for 2 h).
 
-**Through the app** (`T337_AGENT37_KEY=... cargo run --example live_e2e -- --template-flow`, names
-`t337-dev-p5-*`, `app: t337-dev`): the base env and a machine made from its template, driven
+**Through the app** (`A3DOCK_AGENT37_KEY=... cargo run --example live_e2e -- --template-flow`, names
+`a3dock-dev-p5-*`, `app: a3dock-dev`): the base env and a machine made from its template, driven
 through `App` as the tray does. One run passed end to end on Linux (an earlier one stopped at a
 check of the example itself, which read the watchdog's status after the app had dropped it, and
 cleaned up):
@@ -212,10 +212,10 @@ cleaned up):
 | Delete the machine / the template | 0.6 / 1.2 |
 
 On the machine: the marker written in `/root` on the base env, Claude Code, Codex and gh on a login
-PATH; none of a planted `~/.t3` file, a job log in `~/.t337/jobs` or `~/.bash_history`. The base env
+PATH; none of a planted `~/.t3` file, a job log in `~/.a3dock/jobs` or `~/.bash_history`. The base env
 VM was neither a machine nor untracked, and a key change was refused during the sign-in. The
 example checks `untracked` only for the base env's own id: the workspace may hold other
-`t337-dev` VMs. Spend: $0.0005 and $0.0009 by the balance (before settling); nothing of either
+`a3dock-dev` VMs. Spend: $0.0005 and $0.0009 by the balance (before settling); nothing of either
 run left, the run's SSH key included.
 
 **Not verified:** approving any sign-in in a browser (so `finishing`, `done: true` and sign-ins

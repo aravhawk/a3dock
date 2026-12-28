@@ -1,8 +1,8 @@
 //! Live end-to-end check of the Agent37 platform layer against the real API. Costs a few cents.
 //!
-//!   T337_AGENT37_KEY=sk_live_... cargo run --example a37_smoke
+//!   A3DOCK_AGENT37_KEY=sk_live_... cargo run --example a37_smoke
 //!
-//! Creates one small VM (`t337-dev-p1-*`, metadata `app: t337-dev`), runs exec, a job, an upload,
+//! Creates one small VM (`a3dock-dev-p1-*`, metadata `app: a3dock-dev`), runs exec, a job, an upload,
 //! sleep and wake, a disk resize, a snapshot, SSH through this binary's own tunnel and a port
 //! forward, then deletes everything it created, and only that, even when a step fails. It serves
 //! as its own ProxyCommand (`a37_smoke tunnel <host>`) unless `A37_SMOKE_TUNNEL_EXE` names the
@@ -11,9 +11,9 @@
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
-use t337_lib::agent37::{self, Client, NewInstance, Resize, Resources, Status};
-use t337_lib::keychain::KEY_ENV;
-use t337_lib::ssh::Ssh;
+use a3dock_lib::agent37::{self, Client, NewInstance, Resize, Resources, Status};
+use a3dock_lib::keychain::KEY_ENV;
+use a3dock_lib::ssh::Ssh;
 
 /// What this run made, for cleanup.
 #[derive(Default)]
@@ -36,16 +36,16 @@ fn random(n: usize) -> String {
 fn main() -> Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "tunnel") {
-        std::process::exit(t337_lib::ssh::tunnel_main(&args[1..]));
+        std::process::exit(a3dock_lib::ssh::tunnel_main(&args[1..]));
     }
     tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into())).init();
     tokio::runtime::Runtime::new()?.block_on(run_all())
 }
 
 async fn run_all() -> Result<()> {
-    let key = std::env::var(KEY_ENV).context("set T337_AGENT37_KEY")?;
+    let key = std::env::var(KEY_ENV).context("set A3DOCK_AGENT37_KEY")?;
     let a37 = Client::new(&key)?;
-    let data = std::env::temp_dir().join(format!("t337-a37-smoke-{}", random(6)));
+    let data = std::env::temp_dir().join(format!("a3dock-a37-smoke-{}", random(6)));
     std::fs::create_dir_all(&data)?;
     // Exercise the billing API without printing the account's finances.
     a37.billing().await?;
@@ -62,18 +62,18 @@ async fn run_all() -> Result<()> {
 
 async fn run(a37: &Client, data: &std::path::Path, made: &mut Made) -> Result<()> {
     let tag = random(8);
-    let name = format!("t337-dev-p1-{tag}");
+    let name = format!("a3dock-dev-p1-{tag}");
 
     let t = Instant::now();
     let mut new = NewInstance::vm("agent37-ubuntu", Resources { cpu: 2, memory: 4, disk: 10 });
     new.name = Some(name.clone());
-    new.metadata = Some(serde_json::json!({"app": "t337-dev"}));
-    let vm = a37.create_instance(&new, &format!("t337-dev-p1-{tag}")).await?;
+    new.metadata = Some(serde_json::json!({"app": "a3dock-dev"}));
+    let vm = a37.create_instance(&new, &format!("a3dock-dev-p1-{tag}")).await?;
     made.instance = Some(vm.id.clone());
     let id = vm.id.as_str();
     ensure!(vm.status == Status::Running, "created {}", vm.status);
     step(&format!("create {id}"), t);
-    ensure!(a37.instances_of("t337-dev").await?.iter().any(|i| i.id == id), "not listed");
+    ensure!(a37.instances_of("a3dock-dev").await?.iter().any(|i| i.id == id), "not listed");
 
     let t = Instant::now();
     let out = a37.exec_ok(id, &agent37::bash("x=agent37; echo ${x:0:5} $(whoami) $HOME")).await?;
@@ -95,9 +95,9 @@ async fn run(a37: &Client, data: &std::path::Path, made: &mut Made) -> Result<()
     }
 
     let t = Instant::now();
-    let mut job = a37.start_job(id, "echo starting; sleep 1; echo 'Open https://example.com/device?code=T337 to sign in'; sleep 300").await?;
+    let mut job = a37.start_job(id, "echo starting; sleep 1; echo 'Open https://example.com/device?code=A3DOCK to sign in'; sleep 300").await?;
     let url = tokio::time::timeout(Duration::from_secs(30), job.next_url()).await??;
-    ensure!(url.as_deref() == Some("https://example.com/device?code=T337"), "job url {url:?}");
+    ensure!(url.as_deref() == Some("https://example.com/device?code=A3DOCK"), "job url {url:?}");
     step("job: follow to its URL", t);
     let t = Instant::now();
     job.kill().await?;
@@ -113,7 +113,7 @@ async fn run(a37: &Client, data: &std::path::Path, made: &mut Made) -> Result<()
 
     let t = Instant::now();
     let bytes: Vec<u8> = (0..1_500_000).map(|_| rand::random::<u8>()).collect();
-    let path = "/root/.t337/smoke/blob.bin";
+    let path = "/root/.a3dock/smoke/blob.bin";
     a37.upload(id, &bytes, path, 0o600).await?;
     let remote = a37.exec_ok(id, &format!("sha256sum {path} | cut -d' ' -f1; stat -c %a {path}")).await?;
     let local: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
@@ -142,9 +142,9 @@ async fn run(a37: &Client, data: &std::path::Path, made: &mut Made) -> Result<()
     step("resize disk 10 -> 12 GB, usable", t);
 
     let t = Instant::now();
-    let template = format!("t337-dev-p1-{}", random(8));
+    let template = format!("a3dock-dev-p1-{}", random(8));
     made.template = Some(template.clone());
-    let saved = a37.snapshot(id, &template, Some("t337 dev smoke")).await?;
+    let saved = a37.snapshot(id, &template, Some("A3Dock dev smoke")).await?;
     println!("      snapshot answered {:?}", saved.status);
     loop {
         let t = a37.template(&template).await?.context("template gone")?;
@@ -159,7 +159,7 @@ async fn run(a37: &Client, data: &std::path::Path, made: &mut Made) -> Result<()
     made.template = None;
     step("snapshot to a template, ready, deleted", t);
 
-    // The app's own binary when given (`t337 tunnel %h`), else this one.
+    // The app's own binary when given (`a3dock tunnel %h`), else this one.
     let exe = std::env::var_os("A37_SMOKE_TUNNEL_EXE").map_or_else(std::env::current_exe, |p| Ok(p.into()))?;
     println!("      tunnel: {}", exe.display());
     let ssh = Ssh::new(a37.clone(), data)?.with_tunnel_exe(exe);
@@ -199,12 +199,12 @@ async fn run(a37: &Client, data: &std::path::Path, made: &mut Made) -> Result<()
 
     let t = Instant::now();
     let server = a37
-        .start_job(id, "mkdir -p /tmp/www && echo t337-forward > /tmp/www/index.html && cd /tmp/www && exec python3 -m http.server 8765 --bind 127.0.0.1")
+        .start_job(id, "mkdir -p /tmp/www && echo a3dock-forward > /tmp/www/index.html && cd /tmp/www && exec python3 -m http.server 8765 --bind 127.0.0.1")
         .await?;
     wait_exec(a37, id, "curl -fsS http://127.0.0.1:8765/").await?;
     let forward = ssh.forward(id, 8765).await?;
     let body = reqwest::get(format!("http://127.0.0.1:{}/", forward.local_port())).await?.text().await?;
-    ensure!(body.trim() == "t337-forward", "forward served {body:?}");
+    ensure!(body.trim() == "a3dock-forward", "forward served {body:?}");
     drop(forward);
     server.kill().await?;
     server.remove().await?;

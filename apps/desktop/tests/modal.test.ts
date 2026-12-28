@@ -7,7 +7,7 @@ test("Modal creates a tagged GPU sandbox, executes through the SDK and closes on
   let settings: unknown;
   const sandbox = {
     sandboxId: "sb-test",
-    getTags: async () => ({ app: "t337" }),
+    getTags: async () => ({ app: "a3dock" }),
     status: async () => ({ state: "ready" }),
     exec: async (cmd: string[]) => {
       expect(cmd).toEqual(["bash", "-lc", "pwd"]);
@@ -21,7 +21,7 @@ test("Modal creates a tagged GPU sandbox, executes through the SDK and closes on
     images: { fromRegistry: (image: string) => image },
     sandboxes: {
       create: async (app: string, image: string, options: unknown) => {
-        expect(app).toBe("t337");
+        expect(app).toBe("a3dock");
         expect(image).toBe("node:24-bookworm");
         settings = options;
         return sandbox;
@@ -31,8 +31,8 @@ test("Modal creates a tagged GPU sandbox, executes through the SDK and closes on
     },
   } as unknown as ModalClient;
   const request = {
-    id: "sb-test", app: "t337", tokenId: "test", tokenSecret: "test", port: 3777,
-    args: { name: "machine", image: "node:24-bookworm", gpu: "T4", command: "pwd", tags: { app: "t337" } },
+    id: "sb-test", app: "a3dock", tokenId: "test", tokenSecret: "test", port: 3777,
+    args: { name: "machine", image: "node:24-bookworm", gpu: "T4", command: "pwd", tags: { app: "a3dock" } },
   };
   expect(await dispatch(client, { ...request, action: "create" })).toMatchObject({ id: "sb-test", state: "created" });
   expect(settings).toMatchObject({ gpu: "T4", encryptedPorts: [3777], timeoutMs: 86400000 });
@@ -46,7 +46,7 @@ test("Modal creates a tagged GPU sandbox, executes through the SDK and closes on
 
 test("Modal propagates service failures instead of returning a missing machine", async () => {
   const client = { sandboxes: { fromId: async () => { throw new Error("permission denied"); } } } as unknown as ModalClient;
-  await expect(dispatch(client, { action: "get", id: "sb-1", tokenId: "test", tokenSecret: "test", port: 3777, app: "t337", args: {} }))
+  await expect(dispatch(client, { action: "get", id: "sb-1", tokenId: "test", tokenSecret: "test", port: 3777, app: "a3dock", args: {} }))
     .rejects.toThrow("permission denied");
 });
 
@@ -68,7 +68,7 @@ test("Modal captures a filesystem image and launches it through the image servic
     },
   } as unknown as ModalClient;
   const request = {
-    id: "sb-test", app: "t337", tokenId: "test", tokenSecret: "test", port: 3777,
+    id: "sb-test", app: "a3dock", tokenId: "test", tokenSecret: "test", port: 3777,
     args: { name: "machine", image: "image:im-test" },
   };
   expect(await dispatch(client, { ...request, action: "snapshot" })).toEqual({ id: "im-test" });

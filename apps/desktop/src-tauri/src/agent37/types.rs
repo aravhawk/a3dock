@@ -177,7 +177,7 @@ impl Instance {
         self.metadata.as_ref()?.get(key)?.as_str()
     }
 
-    /// Tagged `metadata.app == app` at create: how t337 tells its machines from the workspace's others.
+    /// Tagged `metadata.app == app` at create: how A3Dock tells its machines from the workspace's others.
     pub fn belongs_to(&self, app: &str) -> bool {
         self.meta("app") == Some(app)
     }
@@ -188,7 +188,7 @@ impl Instance {
     }
 }
 
-/// A new instance. `NewInstance::vm` fills in t337's defaults; change the public fields as needed.
+/// A new instance. `NewInstance::vm` fills in A3Dock's defaults; change the public fields as needed.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NewInstance {
     pub template: String,
@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(i.status, Status::Running);
         assert_eq!(i.resources, Resources { cpu: 2, memory: 4, disk: 10 });
         assert_eq!(i.kind, "vm");
-        assert!(i.belongs_to("t337") && !i.belongs_to("t337-dev"));
+        assert!(i.belongs_to("a3dock") && !i.belongs_to("a3dock-dev"));
         assert_eq!(i.meta("machine_id"), Some("spike-a"));
         assert_eq!((i.slept_at, i.status_reason.clone()), (None, None));
         let s: Instance = serde_json::from_str(SLEEPING).unwrap();
@@ -533,7 +533,7 @@ mod tests {
         let resized: Ack = serde_json::from_str(&fixture("resize-disk.json")).unwrap();
         assert_eq!(resized.resources, Some(Resources { cpu: 2, memory: 4, disk: 12 }));
         let port: PublicPort = serde_json::from_str(&fixture("public-port-create.json")).unwrap();
-        assert_eq!((port.port, port.label.as_deref(), port.prefix), (3775, Some("t337 keepalive"), None));
+        assert_eq!((port.port, port.label.as_deref(), port.prefix), (3775, Some("A3Dock keepalive"), None));
         let key: SshKey = serde_json::from_str(&fixture("ssh-key-register.json")).unwrap();
         assert_eq!((key.kind.as_str(), key.fingerprint.starts_with("SHA256:")), ("ssh-ed25519", true));
         let saving: Template = serde_json::from_str(&fixture("snapshot-create.json")).unwrap();

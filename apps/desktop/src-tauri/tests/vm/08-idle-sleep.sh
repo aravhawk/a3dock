@@ -10,4 +10,4 @@ log "waiting with no traffic for the VM to sleep by itself"
 took="$(wait_status "$id" sleeping 900)" || die "it did not sleep"
 log "sleeping after ${took}s"
 log "wake: $(wake "$id")s"
-ax "$id" 'grep -E "draining|drained|resumed|active" /root/.t337/watchdog.log | tail -n 4'
+ax "$id" 'grep -E "draining|drained|resumed|active" /root/.a3dock/watchdog.log | tail -n 4'

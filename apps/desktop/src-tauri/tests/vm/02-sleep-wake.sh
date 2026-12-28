@@ -7,7 +7,7 @@ source "$(dirname "$0")/lib.sh"
 name="${1:?name}" mode="${2:-closed}"
 id="$(cat "$STATE/$name")"
 
-t3_pid() { ax "$id" 'cat /root/.t337/t3.pid'; }
+t3_pid() { ax "$id" 'cat /root/.a3dock/t3.pid'; }
 pid_before="$(t3_pid)"
 
 s="$(wd_ok "$id" POST /drain '{}')" || die "drain refused"
@@ -46,4 +46,4 @@ log "T3 pid $pid_before -> $pid_after; VM clock off by $(( clock - $(date +%s) )
 sleep 6
 s="$(wd_ok "$id" GET /status)"
 log "a tick later: $(jq -c '{phase, resumedAt, keepalive}' <<<"$s")"
-ax "$id" 'tail -n 6 /root/.t337/watchdog.log'
+ax "$id" 'tail -n 6 /root/.a3dock/watchdog.log'

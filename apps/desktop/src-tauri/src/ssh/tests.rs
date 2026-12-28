@@ -63,7 +63,7 @@ async fn the_tunnel_says_plainly_when_the_key_is_refused() {
 
 #[test]
 fn fingerprints_match_ssh_keygen() {
-    let dir = std::env::temp_dir().join(format!("t337-fp-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("a3dock-fp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let key = dir.join("k");
@@ -82,23 +82,23 @@ fn fingerprints_match_ssh_keygen() {
 
 fn ssh_with_exe(exe: &str) -> Ssh {
     let client = Client::new("sk_live_test").unwrap();
-    Ssh::new(client, Path::new("/data/t337")).unwrap().with_tunnel_exe(PathBuf::from(exe))
+    Ssh::new(client, Path::new("/data/a3dock")).unwrap().with_tunnel_exe(PathBuf::from(exe))
 }
 
 #[test]
 fn command_lines_survive_spaces_and_quotes() {
-    let ssh = ssh_with_exe("/Applications/t337 beta.app/Contents/MacOS/t337");
+    let ssh = ssh_with_exe("/Applications/A3Dock beta.app/Contents/MacOS/a3dock");
     let args = ssh.args("ab12cd34ef");
-    assert_eq!(args[1], "ProxyCommand='/Applications/t337 beta.app/Contents/MacOS/t337' tunnel %h");
+    assert_eq!(args[1], "ProxyCommand='/Applications/A3Dock beta.app/Contents/MacOS/a3dock' tunnel %h");
     assert_eq!(args.last().unwrap(), "ab12cd34ef.agent37.app");
-    assert!(args.contains(&"IdentityFile=\"/data/t337/ssh/id_ed25519\"".to_owned()));
+    assert!(args.contains(&"IdentityFile=\"/data/a3dock/ssh/id_ed25519\"".to_owned()));
     // What a person pastes into sh comes back as the same words.
     let line = ssh.command_line("ab12cd34ef");
     let out = std::process::Command::new("sh").arg("-c").arg(format!("printf '%s\\n' {}", &line["ssh ".len()..])).output().unwrap();
     let words: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
     assert_eq!(words, args);
     assert!(!line.contains("sk_live"), "the key never goes into a command line");
-    assert_eq!(ssh_with_exe("/odd/100%/t337").proxy_command(), "/odd/100%%/t337 tunnel %h");
+    assert_eq!(ssh_with_exe("/odd/100%/a3dock").proxy_command(), "/odd/100%%/a3dock tunnel %h");
 }
 
 #[test]
@@ -116,15 +116,15 @@ fn ssh_takes_a_key_path_with_spaces() {
         eprintln!("no ssh here; skipped");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("t337-ssh-G-{}/Application Support/dev.t337's app", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("a3dock-ssh-G-{}/Application Support/dev.a3dock's app", std::process::id()));
     let client = Client::new("sk_live_test").unwrap();
-    let ssh = Ssh::new(client, &dir).unwrap().with_tunnel_exe(PathBuf::from("/Applications/t337 beta.app/Contents/MacOS/t337"));
+    let ssh = Ssh::new(client, &dir).unwrap().with_tunnel_exe(PathBuf::from("/Applications/A3Dock beta.app/Contents/MacOS/a3dock"));
     let out = std::process::Command::new("ssh").args(["-F", "none", "-G"]).args(ssh.args("ab12cd34ef")).output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "ssh -G failed: {}", String::from_utf8_lossy(&out.stderr));
     let option = |name: &str| said.lines().find_map(|l| l.strip_prefix(&format!("{name} "))).map(str::to_owned);
     assert_eq!(option("identityfile"), Some(ssh.key_path().to_string_lossy().into_owned()));
-    assert_eq!(option("proxycommand").as_deref(), Some("'/Applications/t337 beta.app/Contents/MacOS/t337' tunnel %h"));
+    assert_eq!(option("proxycommand").as_deref(), Some("'/Applications/A3Dock beta.app/Contents/MacOS/a3dock' tunnel %h"));
     assert_eq!(option("user").as_deref(), Some("root"));
     assert_eq!(option("hostname").as_deref(), Some("ab12cd34ef.agent37.app"));
 }
@@ -138,12 +138,12 @@ fn the_terminal_script_survives_spaces_and_quotes_in_paths() {
         eprintln!("no ssh here; skipped");
         return;
     }
-    let root = std::env::temp_dir().join(format!("t337-term-sp-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("a3dock-term-sp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let data = root.join("Application Support").join("it's \"t337\"");
+    let data = root.join("Application Support").join("it's \"a3dock\"");
     let client = Client::new("sk_live_test").unwrap();
-    let ssh = Ssh::new(client, &data).unwrap().with_tunnel_exe(PathBuf::from("/Applications/t337 beta.app/t337"));
-    let script = ssh.terminal_script("ab12cd34ef", "t337 · dev").unwrap();
+    let ssh = Ssh::new(client, &data).unwrap().with_tunnel_exe(PathBuf::from("/Applications/A3Dock beta.app/a3dock"));
+    let script = ssh.terminal_script("ab12cd34ef", "A3Dock · dev").unwrap();
     // An `ssh` first on PATH that only prints what it was given.
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -156,19 +156,19 @@ fn the_terminal_script_survives_spaces_and_quotes_in_paths() {
     let said = String::from_utf8_lossy(&out.stdout);
     let key = ssh.key_path().to_string_lossy().into_owned();
     assert!(said.lines().any(|l| l == format!("identityfile {key}")), "{said}");
-    assert!(said.lines().any(|l| l == "proxycommand '/Applications/t337 beta.app/t337' tunnel %h"), "{said}");
+    assert!(said.lines().any(|l| l == "proxycommand '/Applications/A3Dock beta.app/a3dock' tunnel %h"), "{said}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
 #[test]
 fn the_terminal_script_runs_ssh_with_a_title() {
-    let dir = std::env::temp_dir().join(format!("t337-term-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("a3dock-term-{}", std::process::id()));
     let client = Client::new("sk_live_test").unwrap();
-    let ssh = Ssh::new(client, &dir).unwrap().with_tunnel_exe(PathBuf::from("/opt/t337"));
-    let script = ssh.terminal_script("ab12cd34ef", "t337 · it's mine").unwrap();
+    let ssh = Ssh::new(client, &dir).unwrap().with_tunnel_exe(PathBuf::from("/opt/a3dock"));
+    let script = ssh.terminal_script("ab12cd34ef", "A3Dock · it's mine").unwrap();
     let text = std::fs::read_to_string(&script).unwrap();
-    assert!(text.starts_with("#!/bin/sh\nprintf '\\033]0;%s\\007' 't337 · it'\\''s mine'\nexec ssh "), "{text}");
+    assert!(text.starts_with("#!/bin/sh\nprintf '\\033]0;%s\\007' 'A3Dock · it'\\''s mine'\nexec ssh "), "{text}");
     assert!(!text.contains("sk_live"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -191,7 +191,7 @@ exec perl -MIO::Socket::INET -e '
 #[cfg(unix)]
 fn fake_ssh_dir(name: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("t337-ssh-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("a3dock-ssh-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let bin = dir.join("ssh");
@@ -204,7 +204,7 @@ fn fake_ssh_dir(name: &str) -> PathBuf {
 #[tokio::test]
 async fn a_forward_is_ready_once_it_reaches_the_far_side_and_frees_its_port_when_dropped() {
     let dir = fake_ssh_dir("forward");
-    let ssh = Ssh { ssh_bin: dir.join("ssh"), ..ssh_with_exe("/opt/t337") };
+    let ssh = Ssh { ssh_bin: dir.join("ssh"), ..ssh_with_exe("/opt/a3dock") };
     let forward = ssh.forward("ab12cd34ef", 43327).await.unwrap();
     let port = forward.local_port();
     let pid = forward.child.id() as libc::pid_t;

@@ -1,4 +1,4 @@
-// t337 watchdog. Runs on the Agent37 VM next to the T3 server and lets the VM sleep once no agent
+// A3Dock watchdog. Runs on the Agent37 VM next to the T3 server and lets the VM sleep once no agent
 // works and nobody used it for `sleepAfterSecs`. It lives here, not on the laptop, so machines
 // finish their work and then sleep even when the laptop is closed.
 //
@@ -29,7 +29,7 @@ import { availableParallelism, homedir } from "node:os";
 import { join } from "node:path";
 
 const HOME = homedir();
-const DIR = join(HOME, ".t337");
+const DIR = join(HOME, ".a3dock");
 const CONFIG_PATH = join(DIR, "config.json");
 // On disk, so it survives watchdog restarts (upgrades); a sleep ends it (see BOOT_ID).
 const KEEP_AWAKE_PATH = join(DIR, "keep-awake-until");
@@ -43,9 +43,9 @@ const TEST_DUE_PATH = join(DIR, "test-next-due-at");
 const DB_PATH = join(HOME, ".t3", "userdata", "statev2.sqlite");
 const T3_ORIGIN = "http://127.0.0.1:3773";
 // Overridable for running it off a VM (tests) only.
-const PORT = Number(process.env.T337_WATCHDOG_PORT || 3774);
+const PORT = Number(process.env.A3DOCK_WATCHDOG_PORT || 3774);
 // Reachable without credentials through the VM's public port: it must serve nothing but GET /keepalive.
-const KEEPALIVE_PORT = Number(process.env.T337_KEEPALIVE_PORT) || 3775;
+const KEEPALIVE_PORT = Number(process.env.A3DOCK_KEEPALIVE_PORT) || 3775;
 const TICK_MS = 5_000;
 // Agent37 counts a VM idle after idleTimeoutSecs without edge traffic; a ping a minute keeps it
 // well inside the minimum of 300 s, a missed one or two included.
@@ -171,13 +171,13 @@ function setKeepAwake(minutes) {
 // time stays behind in T3's rows after it ran.
 const DUE_SOON_MS = 5 * 60_000;
 const OVERDUE_MS = 2 * 60_000;
-/** When T3 next starts work on its own, ms since epoch; null for never. A cron or t337 wakes the machine for it. */
+/** When T3 next starts work on its own, ms since epoch; null for never. A cron or A3Dock wakes the machine for it. */
 let nextDueAt = null;
 let rateLimitedUntil = null;
 const dueSoon = () => nextDueAt !== null && nextDueAt - Date.now() < DUE_SOON_MS;
 
-// Events only a person causes, from any client: T3 Code through t337, but also a phone or
-// another computer through T3 Connect, which t337 never sees.
+// Events only a person causes, from any client: T3 Code through A3Dock, but also a phone or
+// another computer through T3 Connect, which A3Dock never sees.
 const PERSON_EVENTS = [
   "thread.created",
   "thread.visit-recorded",
@@ -599,7 +599,7 @@ async function reconcileCron() {
   const retryAfter = wakeCron.state === "unsupported" ? CRON_UNSUPPORTED_RETRY_MS : wakeCron.state === "failed" ? CRON_RETRY_MS : 0;
   if (Date.now() - wakeCron.since < retryAfter) return;
   const schedule = cronSchedule(want);
-  const res = await starter("POST", "/api/starter/crons", { schedule, prompt: "t337 wake", name: "t337-wake" });
+  const res = await starter("POST", "/api/starter/crons", { schedule, prompt: "a3dock wake", name: "a3dock-wake" });
   wakeCron.since = Date.now();
   if (res.status === 200 || res.status === 201) {
     cron = { id: res.json.id, at: want, schedule };
@@ -626,12 +626,12 @@ async function deleteCron(id) {
   log(`wake cron ${id} deleted`);
 }
 
-/** At start: any t337 wake cron left by an earlier watchdog (one killed mid-way) goes. */
+/** At start: any A3Dock wake cron left by an earlier watchdog (one killed mid-way) goes. */
 async function deleteLeftoverCrons() {
   try {
     const res = await starter("GET", "/api/starter/crons");
     if (res.status !== 200) return;
-    for (const c of res.json?.data ?? []) if (c.name === "t337-wake") await deleteCron(c.id);
+    for (const c of res.json?.data ?? []) if (c.name === "a3dock-wake") await deleteCron(c.id);
   } catch (e) {
     log("listing crons", e.message);
   }
@@ -679,9 +679,9 @@ function disk() {
   }
 }
 
-// SSH sessions open on the VM (a shell from t337's "Open terminal", scp, a port forward): sshd
+// SSH sessions open on the VM (a shell from A3Dock's "Open terminal", scp, a port forward): sshd
 // names each session's process `sshd: user@tty` (`sshd-session: ...` from OpenSSH 9.8). A person
-// may be in one, so t337 doesn't grow the disk (a cold boot) under it. Null if /proc can't be read.
+// may be in one, so A3Dock doesn't grow the disk (a cold boot) under it. Null if /proc can't be read.
 function sshSessions() {
   try {
     let n = 0;

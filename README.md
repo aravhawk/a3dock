@@ -1,10 +1,12 @@
-# t337
+# A3Dock
 
-t337 adds remote machines to [T3 Code](https://t3.codes) from the macOS menu bar. Choose Agent37, Boat, InstaBox, Daytona, E2B, Fly.io Sprites, Blaxel, Modal or Vercel Sandbox, or attach a dedicated Linux host over SSH. The [provider guide](apps/desktop/docs/providers.md) covers accounts, VM requirements, idle charges and session limits.
+A3Dock adds remote machines to [T3 Code](https://t3.codes) from the macOS menu bar. Choose Agent37, Boat, InstaBox, Daytona, E2B, Fly.io Sprites, Blaxel, Modal or Vercel Sandbox, or attach a dedicated Linux host over SSH. The [provider guide](apps/desktop/docs/providers.md) covers accounts, VM requirements, idle charges and session limits.
 
 Chat in T3 Code as usual. On providers that support sleep, a message wakes the machine. Some keep the running processes, others restart from disk. Check the picker before choosing a provider. Keep the app running for desktop-controlled sleep, wake, previews and spend checks.
 
-t337 is a standalone open-source project originally based on [t3boat](https://github.com/paukraft/t3boat) by Pau Kraft. His MIT copyright and license are preserved in [LICENSE](LICENSE).
+A3Dock is a standalone open-source project originally based on [t3boat](https://github.com/paukraft/t3boat) by Pau Kraft. His MIT copyright and license are preserved in [LICENSE](LICENSE).
+
+Theo’s T3 ecosystem inspired the name. I went with A3 instead of T3, using my own initial (A for Arav) so I wouldn’t step on his brand.
 
 ## What you get
 
@@ -21,7 +23,7 @@ t337 is a standalone open-source project originally based on [t3boat](https://gi
 
 ## What it costs
 
-You pay the provider directly. Sleep can still incur disk, snapshot and plan charges. Limits in t337 are best effort. Check the [cost and capability table](apps/desktop/docs/providers.md#provider-matrix) before starting a machine.
+You pay the provider directly. Sleep can still incur disk, snapshot and plan charges. Limits in A3Dock are best effort. Check the [cost and capability table](apps/desktop/docs/providers.md#provider-matrix) before starting a machine.
 
 For example, [Agent37](https://www.agent37.com) uses a prepaid wallet.
 
@@ -44,35 +46,35 @@ The default idle timer is 3 minutes. One small Agent37 machine awake 3 hours a d
 
 ### From GitHub Releases
 
-The first public release is pending. Once available, download the Apple Silicon `.dmg` from [GitHub Releases](https://github.com/aravhawk/t337/releases), open it, and drag the signed and notarized app into Applications. Open it from there and look for the menu bar icon.
+The first public release is pending. Once available, download the Apple Silicon `.dmg` from [GitHub Releases](https://github.com/aravhawk/a3dock/releases), open it, and drag the signed and notarized app into Applications. Open it from there and look for the menu bar icon.
 
 The app checks for updates automatically at startup. Choose **Settings → Check for updates** to check manually. Review the version and release notes, then choose **Install & Relaunch** when ready.
 
 ### From CI
 
-For a development build, download the `t337-macos-arm64` artifact from a successful [CI run](https://github.com/aravhawk/t337/actions/workflows/ci.yml). Unzip it and use the disk image or app archive. CI builds are ad hoc signed and lack Apple notarization. macOS may block them on first launch.
+For a development build, download the `a3dock-macos-arm64` artifact from a successful [CI run](https://github.com/aravhawk/a3dock/actions/workflows/ci.yml). Unzip it and use the disk image or app archive. CI builds are ad hoc signed and lack Apple notarization. macOS may block them on first launch.
 
 ### From source
 
 You need [Rust](https://rustup.rs) and [Bun](https://bun.sh). Linux also needs [Tauri's system packages](https://v2.tauri.app/start/prerequisites/#linux) (Debian/Ubuntu: `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev build-essential file`).
 
 ```sh
-git clone https://github.com/aravhawk/t337 && cd t337
+git clone https://github.com/aravhawk/a3dock && cd a3dock
 bun install --frozen-lockfile
 bun run build:desktop
 ```
 
-The app lands in `apps/desktop/src-tauri/target/release/bundle/`: `macos/t337.app` on macOS, `deb/` and `appimage/` on Linux.
+The app lands in `apps/desktop/src-tauri/target/release/bundle/`: `macos/A3Dock.app` on macOS, `deb/` and `appimage/` on Linux.
 
 ### Agent install / setup prompt
 
-Paste this into your coding agent to build t337 from source.
+Paste this into your coding agent to build A3Dock from source.
 
 ```text
-Clone t337, then check the prerequisites in CONTRIBUTING.md before building.
+Clone A3Dock, then check the prerequisites in CONTRIBUTING.md before building.
 
-git clone git@github.com:aravhawk/t337.git
-cd t337
+git clone git@github.com:aravhawk/a3dock.git
+cd a3dock
 
 bun install --frozen-lockfile
 (cd apps/desktop && bun run build)
@@ -83,25 +85,27 @@ bun run build:desktop
 Report each result and the path to the built app or installer.
 ```
 
+If you used a development build under the previous name, reconnect your accounts in A3Dock. It uses separate local storage and machine tags. Check your provider dashboard for older machines that may still be billing.
+
 ## Usage
 
-1. Click t337 in the menu bar. Choose a provider and connect your account. Returning Agent37 users keep their existing machines and base env.
+1. Click A3Dock in the menu bar. Choose a provider and connect your account.
 2. Open **Templates** or **Base env** to customize an image. Install tools, sign in, close the terminal and save. You can also start with the provider default.
 3. Choose **New machine**, select your projects and accept the new backend in T3 Code. Review the selected files and destination before handing off a project.
 4. In **Settings**, add more accounts, provision developer settings and set sleep and spending limits. Switching accounts keeps the other machines connected.
 
 <img src="apps/desktop/docs/screenshots/picker-dark.png" alt="Provider picker showing memory, disk and session limits" width="304"> <img src="apps/desktop/docs/screenshots/list-light.png" alt="Machines with an unconfirmed sleep warning and estimated costs" width="304">
 
-To let Claude Code or Codex on your computer manage machines, click "Add" next to them in t337's settings.
+To let Claude Code or Codex on your computer manage machines, click "Add" next to them in A3Dock's settings.
 
 ## Development
 
 ```sh
 bun run dev           # menu bar app (Tauri)
-bun --filter @t337/desktop dev   # the panel alone in a browser, on mock data
+bun --filter @a3dock/desktop dev   # the panel alone in a browser, on mock data
 ```
 
-See the [release and rename guide](apps/desktop/docs/releases.md), [architecture](apps/desktop/docs/architecture.md), [provider guide](apps/desktop/docs/providers.md) and [local checks](CONTRIBUTING.md).
+See the [release guide](apps/desktop/docs/releases.md), [architecture](apps/desktop/docs/architecture.md), [provider guide](apps/desktop/docs/providers.md) and [local checks](CONTRIBUTING.md).
 
 ## License
 

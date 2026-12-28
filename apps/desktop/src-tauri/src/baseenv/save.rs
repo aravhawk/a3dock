@@ -5,7 +5,7 @@ use super::{now_ms, random, BaseEnv, EnvState, TemplateRecord};
 use crate::agent37::{self, bash, shell_quote, TemplateStatus};
 use anyhow::{anyhow, bail, Context, Result};
 
-/// Removes what t337 and T3 keep on a VM, and shell histories, then fails if any T3 file is
+/// Removes what A3Dock and T3 keep on a VM, and shell histories, then fails if any T3 file is
 /// left. Sign-ins, the SSH key and the `~/.profile` PATH line stay. `home` is the VM's `$HOME`;
 /// `root` prefixes the system paths ("" on a VM).
 pub(super) fn cleanup_script(home: &str, root: &str) -> String {
@@ -14,21 +14,21 @@ pub(super) fn cleanup_script(home: &str, root: &str) -> String {
 H={home}
 R={root}
 [ -n "$H" ] || exit 2
-rm -rf "$H/.t337" "$H/.t3" "$H/.local/bin/t3" "$R/usr/local/bin/t3" "$R"/tmp/t337-*
+rm -rf "$H/.a3dock" "$H/.t3" "$H/.local/bin/t3" "$R/usr/local/bin/t3" "$R"/tmp/a3dock-*
 rm -f "$H/.bash_history" "$H/.zsh_history" "$H/.sh_history" "$H/.ash_history" "$H/.python_history" \
   "$H/.node_repl_history" "$H/.psql_history" "$H/.mysql_history" "$H/.sqlite_history" \
   "$H/.lesshst" "$H/.viminfo" "$H/.wget-hsts" "$H/.local/share/fish/fish_history"
 e="$R/usr/local/bin/agent37-entrypoint.sh"
-if [ -f "$e" ] && grep -qF '# t337-boot' "$e"; then
-  t=$(mktemp) && {{ grep -vF '# t337-boot' "$e" >"$t"; cat "$t" >"$e"; rm -f "$t"; }}
+if [ -f "$e" ] && grep -qF '# a3dock-boot' "$e"; then
+  t=$(mktemp) && {{ grep -vF '# a3dock-boot' "$e" >"$t"; cat "$t" >"$e"; rm -f "$t"; }}
 fi
 m="$R/etc/machine-info"
 if [ -f "$m" ] && ! grep -qv '^PRETTY_HOSTNAME=' "$m"; then rm -f "$m"; fi
 left=""
-for p in "$H/.t337" "$H/.t3" "$H/.local/bin/t3" "$R/usr/local/bin/t3"; do
+for p in "$H/.a3dock" "$H/.t3" "$H/.local/bin/t3" "$R/usr/local/bin/t3"; do
   if [ -e "$p" ] || [ -L "$p" ]; then left="$left $p"; fi
 done
-if [ -f "$e" ] && grep -qF '# t337-boot' "$e"; then left="$left $e"; fi
+if [ -f "$e" ] && grep -qF '# a3dock-boot' "$e"; then left="$left $e"; fi
 if [ -n "$left" ]; then echo "could not remove:$left" >&2; exit 1; fi
 "##,
         home = shell_quote(home),

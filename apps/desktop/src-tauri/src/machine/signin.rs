@@ -56,7 +56,7 @@ impl Agent {
     }
 }
 
-/// No agent there is signed in, and t337 can sign one in: one is enough to work there, and one
+/// No agent there is signed in, and A3Dock can sign one in: one is enough to work there, and one
 /// whose status T3 can't tell may well be.
 pub fn needs_sign_in(agents: &[AgentProvider]) -> bool {
     agents.iter().all(|a| a.status == "unauthenticated")
@@ -122,7 +122,7 @@ impl MachineRuntime {
 
     /// A machine made from plain Ubuntu has none of the CLIs: installed first, quickly when there.
     async fn install(&self, tool: &str) -> Result<()> {
-        self.shared.cloud.exec_ok(&self.id(), &format!("/root/.t337/tools.sh install {tool}")).await.map(drop)
+        self.shared.cloud.exec_ok(&self.id(), &format!("/root/.a3dock/tools.sh install {tool}")).await.map(drop)
     }
 
     /// Reads whether gh is signed in there. Only while it runs: an exec would wake it.
@@ -130,7 +130,7 @@ impl MachineRuntime {
         if self.power() != Power::Running {
             return;
         }
-        let status = self.shared.cloud.exec_ok(&self.id(), "/root/.t337/tools.sh status").await;
+        let status = self.shared.cloud.exec_ok(&self.id(), "/root/.a3dock/tools.sh status").await;
         let tools = status.and_then(|out| {
             let line = out.lines().rev().find(|l| l.starts_with('{')).ok_or_else(|| anyhow!("no status"))?;
             Ok(serde_json::from_str::<Tools>(line)?)
@@ -162,14 +162,14 @@ mod tests {
         let needs = |list: &[(&str, &str)]| needs_sign_in(&agents(list));
         // Claude alone is enough: Codex is no nag.
         assert!(!needs(&[("claudeAgent", "authenticated"), ("codex", "unauthenticated")]));
-        // An agent t337 can't sign in counts as signed in, and one T3 can't tell may be.
+        // An agent A3Dock can't sign in counts as signed in, and one T3 can't tell may be.
         assert!(!needs(&[("opencode", "authenticated"), ("codex", "unauthenticated")]));
         assert!(!needs(&[("claudeAgent", "unknown"), ("codex", "unauthenticated")]));
-        // None signed in, and only an agent t337 can't sign in: nothing to offer.
+        // None signed in, and only an agent A3Dock can't sign in: nothing to offer.
         assert!(!needs(&[("claude_work", "unauthenticated")]));
         assert!(needs(&[("claudeAgent", "unauthenticated"), ("claude_work", "unauthenticated"), ("codex", "unauthenticated")]));
         assert!(!needs(&[]));
-        // Only the default instances t337 signs in.
+        // Only the default instances A3Dock signs in.
         assert_eq!(Agent::from_instance("claudeAgent"), Some(Agent::Claude));
         assert_eq!(Agent::from_instance("claude_work"), None);
     }

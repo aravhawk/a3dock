@@ -1,5 +1,5 @@
 //! SSH to Agent37 instances with the system `ssh`. There is no port to dial: `ssh` runs this app
-//! as its ProxyCommand (`t337 tunnel %h`), which carries the byte stream over a WebSocket to
+//! as its ProxyCommand (`a3dock tunnel %h`), which carries the byte stream over a WebSocket to
 //! `wss://<id>-22022.agent37.app` with the workspace key, and the instance's sshd checks this
 //! computer's own keypair, kept in the app data dir and registered with Agent37 once. A newly
 //! registered key reaches running instances after about 2 minutes; new ones have it at boot.
@@ -509,11 +509,11 @@ pub async fn tunnel(url: &str, key: &str, input: impl AsyncRead + Unpin, output:
     }
 }
 
-/// `t337 tunnel <host>`, as ssh's ProxyCommand: no GUI, just stdin and stdout piped to the
-/// instance. The key comes from `T337_AGENT37_KEY`, else the keychain. Returns the exit code.
+/// `a3dock tunnel <host>`, as ssh's ProxyCommand: no GUI, just stdin and stdout piped to the
+/// instance. The key comes from `A3DOCK_AGENT37_KEY`, else the keychain. Returns the exit code.
 pub fn tunnel_main(args: &[std::ffi::OsString]) -> i32 {
     let run = || -> Result<()> {
-        let host = args.first().and_then(|h| h.to_str()).ok_or_else(|| anyhow!("usage: t337 tunnel <instance-id>.agent37.app"))?;
+        let host = args.first().and_then(|h| h.to_str()).ok_or_else(|| anyhow!("usage: a3dock tunnel <instance-id>.agent37.app"))?;
         let id = instance_id_from_host(host).ok_or_else(|| anyhow!("{host} is not an Agent37 instance host"))?;
         let mut profile = crate::cloud::Profile::legacy();
         if let Some(account) = args.get(1).and_then(|a| a.to_str()) {
@@ -531,7 +531,7 @@ pub fn tunnel_main(args: &[std::ffi::OsString]) -> i32 {
     match run() {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("{} tunnel: {}", crate::branding::NAME, agent37::plain(&e));
+            eprintln!("a3dock tunnel: {}", agent37::plain(&e));
             1
         }
     }

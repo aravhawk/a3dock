@@ -84,8 +84,8 @@ pub fn plan(wanted: &pricing::Size, current: Resources, usage: Option<DiskUsage>
 /// boot) costs nobody anything. No agent work, CPU load, prompt waiting on a person, keep-awake,
 /// work due or SSH session, and no use within the idle window but its last `GROW_LEAD_SECS`.
 /// The watchdog's idle time counts every use it sees: a person's actions in T3 from any client,
-/// and what t337 tells it (each action through the proxy, terminal input, preview traffic while
-/// someone is around); `since_user_action` is t337's own count of the last.
+/// and what A3Dock tells it (each action through the proxy, terminal input, preview traffic while
+/// someone is around); `since_user_action` is A3Dock's own count of the last.
 pub fn unattended(s: &WatchdogStatus, since_user_action: Option<Duration>) -> bool {
     let quiet_for = |secs: u64| secs + GROW_LEAD_SECS >= s.sleep_after_secs;
     s.phase == WatchdogPhase::Active
@@ -371,7 +371,7 @@ mod tests {
         assert!(unattended(&st(idle(150)), None));
         assert!(unattended(&st(idle(150)), minutes(10)));
         assert!(!unattended(&st(idle(60)), None), "used a minute ago");
-        assert!(!unattended(&st(idle(150)), Some(Duration::from_secs(30))), "used through t337 just now");
+        assert!(!unattended(&st(idle(150)), Some(Duration::from_secs(30))), "used through A3Dock just now");
         assert!(!unattended(&with(idle(150), "sshSessions", 1.into()), None), "someone is in a shell there");
         assert!(!unattended(&with(idle(150), "sshSessions", serde_json::Value::Null), None), "an older watchdog can't tell");
         assert!(!unattended(&with(idle(150), "cpuBusy", true.into()), None), "a build runs");

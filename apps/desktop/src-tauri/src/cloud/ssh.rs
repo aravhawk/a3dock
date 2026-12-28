@@ -105,7 +105,7 @@ impl CloudProvider for Client {
 
     async fn create(&self, _: &Launch<'_>) -> Result<Instance> {
         self.validate().await?;
-        let preflight = self.run("test ! -e /root/.t337 && test ! -e /root/.t3").await?;
+        let preflight = self.run("test ! -e /root/.a3dock && test ! -e /root/.t3").await?;
         ensure!(preflight.success(), "This host already has a T3 installation. Choose an unused dedicated host.");
         machine(&self.host, Status::Running, &Value::Null)
     }

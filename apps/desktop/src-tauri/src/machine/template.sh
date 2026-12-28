@@ -3,20 +3,20 @@
 # terminal gateway before taking a snapshot, including memory-preserving forks.
 set -euo pipefail
 export HOME=/root
-dir=/root/.t337
+dir=/root/.a3dock
 cd "$dir"
 export PATH="$dir/node/bin:/root/.local/bin:$PATH"
 
 stop_gateway() {
   local pid
   pid="$(cat template.pid 2>/dev/null || true)"
-  if [[ "$pid" =~ ^[0-9]+$ ]] && grep -aFq '/root/.t337/template.mjs' "/proc/$pid/cmdline" 2>/dev/null; then
+  if [[ "$pid" =~ ^[0-9]+$ ]] && grep -aFq '/root/.a3dock/template.mjs' "/proc/$pid/cmdline" 2>/dev/null; then
     kill "$pid"
     for _ in {1..100}; do
-      grep -aFq '/root/.t337/template.mjs' "/proc/$pid/cmdline" 2>/dev/null || break
+      grep -aFq '/root/.a3dock/template.mjs' "/proc/$pid/cmdline" 2>/dev/null || break
       sleep .05
     done
-    if grep -aFq '/root/.t337/template.mjs' "/proc/$pid/cmdline" 2>/dev/null; then
+    if grep -aFq '/root/.a3dock/template.mjs' "/proc/$pid/cmdline" 2>/dev/null; then
       echo 'The template terminal is still closing. Retry in a moment.' >&2
       return 1
     fi

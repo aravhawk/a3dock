@@ -3,10 +3,21 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { UpdateCard } from "../src/components/Updates";
 import { createUpdater, type UpdateState } from "../src/updates";
+import { Header } from "../src/components/SubHeader";
+import config from "../src-tauri/tauri.conf.json";
 
 const render = (state: UpdateState) => renderToStaticMarkup(<UpdateCard state={state} />);
 const done = async () => {};
 const release = { version: "1.2.3", body: "Fix <script>\nSecond line", close: done, downloadAndInstall: done };
+
+test("the panel and signed update feed use the A3Dock release identity", () => {
+  expect(renderToStaticMarkup(<Header />)).toContain(">A3Dock<");
+  expect(config.identifier).toBe("dev.aravjain.a3dock");
+  expect(config.plugins.updater.requireSignedVersion).toBe(true);
+  expect(config.plugins.updater.endpoints).toEqual([
+    "https://github.com/aravhawk/a3dock/releases/latest/download/latest.json",
+  ]);
+});
 
 test("offline and unpublished releases are quiet on startup and actionable on manual checks", async () => {
   for (const reason of ["offline", "Could not fetch a valid release JSON from the remote"]) {

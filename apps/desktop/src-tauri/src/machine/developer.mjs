@@ -18,7 +18,7 @@ function addLine(path, line) {
 
 export function apply(home, config, invoke = run) {
   const { claudeKey, codexKey, githubToken, gitName, gitEmail, publicKey, signCommits } = config;
-  const dir = join(home, ".t337");
+  const dir = join(home, ".a3dock");
   const ssh = join(home, ".ssh");
   const environment = {};
   if (claudeKey) environment.ANTHROPIC_API_KEY = claudeKey;
@@ -31,7 +31,7 @@ export function apply(home, config, invoke = run) {
     const text = entries.map(([name, value]) => "export " + name + "='" + value.replaceAll("'", "'\\''") + "'\n").join("");
     writeFileSync(file + ".new", text, { mode: 0o600, flag: "wx" });
     renameSync(file + ".new", file);
-    const line = '[ ! -r "$HOME/.t337/developer.env" ] || . "$HOME/.t337/developer.env" # t337';
+    const line = '[ ! -r "$HOME/.a3dock/developer.env" ] || . "$HOME/.a3dock/developer.env" # a3dock';
     addLine(join(home, ".profile"), line);
     addLine(join(home, ".bashrc"), line);
   }
@@ -53,8 +53,8 @@ export function apply(home, config, invoke = run) {
     chmodSync(authorized, 0o600);
   }
   if (signCommits) {
-    const key = join(ssh, "t337_signing");
-    invoke("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "t337 signing", "-f", key]);
+    const key = join(ssh, "a3dock_signing");
+    invoke("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "A3Dock signing", "-f", key]);
     chmodSync(key, 0o600);
     git("gpg.format", "ssh");
     git("user.signingkey", key);

@@ -8,8 +8,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 async function guest(t, canSleep = true, prepare) {
-  const home = mkdtempSync(join(tmpdir(), "t337-watchdog-"));
-  const dir = join(home, ".t337");
+  const home = mkdtempSync(join(tmpdir(), "a3dock-watchdog-"));
+  const dir = join(home, ".a3dock");
   const file = join(dir, "config.json");
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(dir, { mode: 0o700 });
@@ -26,7 +26,7 @@ async function guest(t, canSleep = true, prepare) {
   db.close();
   prepare?.(dir);
   const child = fork(new URL("../src-tauri/src/machine/watchdog.mjs", import.meta.url), [], {
-    env: { HOME: home, T337_WATCHDOG_PORT: "0" }, silent: true,
+    env: { HOME: home, A3DOCK_WATCHDOG_PORT: "0" }, silent: true,
     execArgv: ["--import", new URL("./watchdog-fixture.mjs", import.meta.url).href],
   });
   t.after(async () => {

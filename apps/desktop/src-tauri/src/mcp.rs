@@ -1,4 +1,4 @@
-//! MCP server so coding agents on this computer (Claude Code, Codex) can drive t337:
+//! MCP server so coding agents on this computer (Claude Code, Codex) can drive A3Dock:
 //! streamable HTTP on loopback, one JSON response per request. Local processes are trusted
 //! (they run as the user, who controls the connected accounts); Host and Origin checks keep web
 //! pages out.
@@ -682,7 +682,7 @@ mod tests {
                 desktop(&data, "1.0"),
                 data,
                 tokio::sync::mpsc::unbounded_channel().0,
-                "t337-test",
+                "a3dock-test",
                 None,
             )
             .unwrap();
@@ -726,7 +726,7 @@ mod tests {
         let r = rpc("initialize", json!({ "protocolVersion": "2025-03-26" })).await;
         assert_eq!(r["id"], 7);
         assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(r["result"]["serverInfo"]["name"], "t337");
+        assert_eq!(r["result"]["serverInfo"]["name"], "A3Dock");
         assert_eq!(r["result"]["capabilities"], json!({ "tools": {} }));
         let r = rpc("initialize", json!({ "protocolVersion": "1999-01-01" })).await;
         assert_eq!(r["result"]["protocolVersion"], DEFAULT_PROTOCOL_VERSION);
@@ -754,7 +754,7 @@ mod tests {
         let r = rpc("tools/call", json!({ "name": "sleep_machine", "arguments": { "machine": "dev" } })).await;
         assert_eq!(r["result"], content("an agent is working".into(), true));
         let r = rpc("tools/call", json!({ "name": "resize_machine", "arguments": { "machine": "dev", "size": "huge" } })).await;
-        assert_eq!(r["result"], content("unknown size huge; t337 offers small and large".into(), true));
+        assert_eq!(r["result"], content("unknown size huge; A3Dock offers small and large".into(), true));
         let r = rpc("tools/call", json!({ "name": "resize_machine", "arguments": { "machine": "dev", "size": "large" } })).await;
         assert_eq!(r["result"], content("large".into(), false));
         for bad in [

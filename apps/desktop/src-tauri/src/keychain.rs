@@ -1,5 +1,5 @@
 //! Provider credentials, kept in the macOS Keychain (Windows: the Credential Manager) under the
-//! service `dev.t337.app`. Elsewhere, as on a Linux dev box with no secret service, a 0600 file
+//! service `dev.aravjain.a3dock`. Elsewhere, as on a Linux dev box with no secret service, a 0600 file
 //! in the app data dir. The key is never logged, and errors never carry it.
 
 use anyhow::{Context, Result};
@@ -36,7 +36,7 @@ impl KeyStore {
         Self { dir: dir.to_owned(), account: format!("{}-{account}", crate::branding::DEVELOPER_KEYS) }
     }
 
-    /// The key `T337_AGENT37_KEY` holds, else the stored one; None when there is neither.
+    /// The key `A3DOCK_AGENT37_KEY` holds, else the stored one; None when there is neither.
     pub fn key(&self) -> Result<Option<String>> {
         if self.account != FILE {
             return self.load();
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn keeps_the_key_in_a_private_file() {
-        let dir = std::env::temp_dir().join(format!("t337-keychain-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("a3dock-keychain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = KeyStore::new(&dir);
         assert_eq!(store.load().unwrap(), None);

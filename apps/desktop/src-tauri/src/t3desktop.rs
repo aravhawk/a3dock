@@ -31,15 +31,15 @@ fn home() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("no home directory"))
 }
 
-/// What t337 may do on the desktop app's server: read its projects and their files.
+/// What A3Dock may do on the desktop app's server: read its projects and their files.
 const LOCAL_SCOPES: &[&str] = &["orchestration:read", "filesystem:read"];
 
 #[derive(Clone, Debug)]
 pub struct T3Desktop {
     /// The `t3` launcher the desktop app writes into `~/.t3/bin`; it runs the app's bundled CLI.
     cli: PathBuf,
-    /// Where t337 keeps its session on the desktop app's server (T3 Code lists it under
-    /// Settings → Connections as "t337"). Set by the app before any API call.
+    /// Where A3Dock keeps its session on the desktop app's server (T3 Code lists it under
+    /// Settings → Connections as "A3Dock"). Set by the app before any API call.
     token_file: Option<PathBuf>,
     /// Held across read-or-issue so overlapping calls share one session.
     token: Arc<tokio::sync::Mutex<Option<String>>>,
@@ -204,7 +204,7 @@ impl T3Desktop {
         .await
     }
 
-    /// Runs `f` against the running desktop server with t337's session, issuing a new one
+    /// Runs `f` against the running desktop server with A3Dock's session, issuing a new one
     /// when there is none or the server no longer knows it (the user revoked it).
     async fn authorized<T, F: Future<Output = Result<T>>>(&self, f: impl Fn(String, String) -> F) -> Result<T> {
         let origin = local_origin()?;
@@ -273,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn a_hung_cli_times_out() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("t337-hung-t3-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("a3dock-hung-t3-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cli = dir.join("t3");
         std::fs::write(&cli, "#!/bin/sh\nexec sleep 30\n").unwrap();
@@ -285,12 +285,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Against the running desktop app, with t337's own session file:
+    /// Against the running desktop app, with A3Dock's own session file:
     /// `cargo test reads_the_desktop_projects -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
     async fn reads_the_desktop_projects() {
-        let dir = dirs::data_dir().unwrap().join("dev.t337.app");
+        let dir = dirs::data_dir().unwrap().join(crate::branding::SERVICE);
         let t3 = T3Desktop::locate().unwrap().with_token_file(dir.join("t3-token"));
         let projects = t3.projects().await.unwrap();
         assert!(!projects.is_empty());

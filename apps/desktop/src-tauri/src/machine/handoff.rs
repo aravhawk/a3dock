@@ -141,7 +141,7 @@ test "$(git rev-parse HEAD)" = "$target""#,
         let bundle = if present == "absent" {
             let bytes = self.bundle(remote).await?;
             let nonce = random_token();
-            let path = format!("/root/.t337/handoff-{nonce}.bundle");
+            let path = format!("/root/.a3dock/handoff-{nonce}.bundle");
             if let Err(e) = Self::upload(m, bytes, &nonce).await {
                 let _ = provider.exec(&id, &format!("rm -f {}", shell_quote(&path))).await;
                 return Err(e);

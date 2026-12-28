@@ -9,11 +9,11 @@ This document covers the Agent37-specific modules.
 - `agent37`: an async client for Agent37's control plane, exec plane and instance URLs, plus a fake
   Agent37 server for tests.
 - `keychain`: the user's Agent37 API key.
-- `ssh`: this computer's SSH key, the `t337 tunnel` ProxyCommand, ssh commands, port forwards and a
+- `ssh`: this computer's SSH key, the `a3dock tunnel` ProxyCommand, ssh commands, port forwards and a
   terminal window.
 
-Verified facts about the platform are in `/home/user/t337-spike/FINDINGS.md`. Everything listed
-under "Verified live" below ran against the real API.
+The “Verified live” results below come from real API runs before the rename.
+Commands and examples use the current A3Dock names.
 
 ## Where the app uses what
 
@@ -36,7 +36,7 @@ under "Verified live" below ran against the real API.
 ## Client
 
 ```rust
-use t337_lib::agent37::{self, Client, NewInstance, Resources, pricing};
+use a3dock_lib::agent37::{self, Client, NewInstance, Resources, pricing};
 let a37 = Client::new(&key)?;                         // or Client::with_endpoints(&key, Endpoints{..})
 ```
 
@@ -160,7 +160,7 @@ job.kill().await?;                                        // SIGTERM to the grou
 job.remove().await?;                                      // delete its files (they can hold sign-in URLs)
 ```
 
-**Files on the VM.** `$HOME/.t337/jobs/<job-id>.log` (stdout), `.err` (stderr), `.exit` (the
+**Files on the VM.** `$HOME/.a3dock/jobs/<job-id>.log` (stdout), `.err` (stderr), `.exit` (the
 exit code, written by rename as the job ends) and `.boot` (the kernel's boot id as it started).
 After a cold boot the job's pid may be any process's: a poll counts it alive, and `kill` (or
 `Job::on_its_boot` before any other signal) touches it, only in the boot it started in.
@@ -209,12 +209,12 @@ let store = KeyStore::new(&app_data_dir);   // tray: handle.path().app_data_dir(
 store.save(&pasted)?;  store.key()?;  store.delete()?;
 ```
 
-- **Where the key lives.** On macOS it's a Keychain item (service `dev.t337.app`, account
+- **Where the key lives.** On macOS it's a Keychain item (service `dev.aravjain.a3dock`, account
   `agent37-api-key`) via the `keyring` crate. Windows uses the Credential Manager. Elsewhere it's
   `<app data dir>/agent37-api-key`, mode 0600 (this Linux box has no secret service).
-- **`key()`.** Checks `T337_AGENT37_KEY` first, for tests and dev, then the store. `load()` reads
+- **`key()`.** Checks `A3DOCK_AGENT37_KEY` first, for tests and dev, then the store. `load()` reads
   the store only.
-- **`keychain::app_data_dir()`** equals Tauri's `app_data_dir()` (`dirs::data_dir()/dev.t337.app`),
+- **`keychain::app_data_dir()`** equals Tauri's `app_data_dir()` (`dirs::data_dir()/dev.aravjain.a3dock`),
   for code that runs without Tauri.
 
 ## SSH
@@ -225,11 +225,11 @@ ssh.ensure_key().await?;                           // at setup; idempotent
 ssh.wait_until_reachable(id, Duration::from_secs(300)).await?;
 ssh.run_ok(id, "echo ok").await?;                  // or ssh.command(id).arg("--").arg(cmd)
 let fwd = ssh.forward_port(id, port, port).await?; // OAuth callback; drop closes it
-ssh.open_terminal(id, "t337 · my machine")?;
+ssh.open_terminal(id, "A3Dock · my machine")?;
 ```
 
 - **Keypair.** `<app data dir>/ssh/id_ed25519` is created on first use with the system
-  `ssh-keygen`. It's registered as `"<hostname> (t337)"`, and an existing registration with the same
+  `ssh-keygen`. It's registered as `"<hostname> (A3Dock)"`, and an existing registration with the same
   fingerprint is reused. **A new key reached an already-running VM 31–66 s after registering**
   (the spike saw about 2 min); new VMs have it at boot. So call `ensure_key()` at setup, before
   creating machines.
@@ -240,16 +240,16 @@ ssh.open_terminal(id, "t337 · my machine")?;
   - `ServerAliveInterval 30`, `LogLevel ERROR`
   - host `<id>.agent37.app`
 
-  It hands the tunnel the key in `T337_AGENT37_KEY` (in the environment, never in argv), so the
+  It hands the tunnel the key in `A3DOCK_AGENT37_KEY` (in the environment, never in argv), so the
   tunnel never touches the Keychain, which would prompt unsigned dev builds. `command_line(id)` is
   the same for a person to paste. It carries no key and lets the tunnel read the keychain.
-- **`t337 tunnel <host>`** (`main.rs`, before Tauri starts, no GUI) follows FINDINGS §11:
+- **`a3dock tunnel <host>`** (`main.rs`, before Tauri starts, no GUI) follows FINDINGS §11:
   - TLS with webpki roots, SNI and ALPN `http/1.1`.
   - A WebSocket upgrade with `X-Agent37-Key`.
   - Each stdin read goes out as a masked binary frame, and incoming data frames go to stdout.
   - Pings are answered and close ends it. stdin EOF sends a close.
   - Backpressure holds both ways.
-  - Errors print `t337 tunnel: <plain words>` to stderr (ssh shows them) and exit 1.
+  - Errors print `a3dock tunnel: <plain words>` to stderr (ssh shows them) and exit 1.
   - Connecting wakes a sleeping VM, unless `auto_wake` is off.
 - **`forward` / `forward_port`.**
   - Runs `ssh -N -L 127.0.0.1:L:127.0.0.1:R -o ExitOnForwardFailure=yes` in its own process group.
@@ -273,7 +273,7 @@ and behind the `test-util` feature, so it's never in release builds.
 ```rust
 let fake = FakeAgent37::start().await;
 let a37 = fake.client();                                   // key FAKE_KEY; others get 401
-let vm = fake.add_instance("agent37-ubuntu", Resources{cpu:2,memory:4,disk:10}, json!({"app":"t337"}));
+let vm = fake.add_instance("agent37-ubuntu", Resources{cpu:2,memory:4,disk:10}, json!({"app":"a3dock"}));
 fake.set_status(&vm.id, Status::Sleeping);
 fake.fail_next(Method::POST, "/sleep", 409, "try_again");  // or fail(method, path_part, status, body, times)
 fake.on_exec(|instance, cmd, background| cmd.contains("t3 --version").then(|| ExecReply::Done(…)));
@@ -304,7 +304,7 @@ fake.calls();                                              // ["POST /v1/instanc
   `insufficient_balance` under one day of running rate, and 409 `instance_limit_reached` past
   `memory_limit_gb`.
 - **`ExecReply::Run(command)`** runs another command in the local shell, sync or background as the
-  call asked: for commands that name VM paths (`/root/.t337/tools.sh login gh` → a stand-in script).
+  call asked: for commands that name VM paths (`/root/.a3dock/tools.sh login gh` → a stand-in script).
 - **Not faked.** The fake's `edge` endpoint is a placeholder (`http://<addr>/edge/{id}/{port}`).
   For proxy tests, build a `Client::with_endpoints` whose `edge` pattern points at your own local
   T3 stand-in, for example `http://127.0.0.1:<port>`, with `{id}`/`{port}` in a path if you need
@@ -312,11 +312,11 @@ fake.calls();                                              // ["POST /v1/instanc
 
 ## Verified live
 
-`cargo run --example a37_smoke` with `T337_AGENT37_KEY` set. It creates `t337-dev-p1-*` with
-metadata `app: t337-dev` and deletes only what it created, even on failure. Set
-`A37_SMOKE_TUNNEL_EXE=target/debug/t337` to tunnel through the app binary.
+`cargo run --example a37_smoke` with `A3DOCK_AGENT37_KEY` set. It creates `a3dock-dev-p1-*` with
+metadata `app: a3dock-dev` and deletes only what it created, even on failure. Set
+`A37_SMOKE_TUNNEL_EXE=target/debug/a3dock` to tunnel through the app binary.
 
-On 2026-12-25 it passed twice, the second time through `target/debug/t337 tunnel`. Times are wall
+On 2026-12-25 it passed twice, the second time through the app's tunnel command. Times are wall
 clock from this Linux box:
 
 | Step | Time |
@@ -339,9 +339,9 @@ keys were checked afterwards.
 
 ### The app, end to end
 
-`cargo run --example live_e2e` with `T337_AGENT37_KEY` set drives `App` itself (no tray, a
-stand-in `t3` for the desktop app's version) on one small VM `t337-dev-p3-*` with metadata
-`app: t337-dev`, and deletes only what it made. It passed twice in full on 2026-12-25 (three
+`cargo run --example live_e2e` with `A3DOCK_AGENT37_KEY` set drives `App` itself (no tray, a
+stand-in `t3` for the desktop app's version) on one small VM `a3dock-dev-p3-*` with metadata
+`app: a3dock-dev`, and deletes only what it made. It passed twice in full on 2026-12-25 (three
 earlier runs found the bugs fixed in the commit that added it):
 
 | Step | Time |
@@ -358,4 +358,4 @@ earlier runs found the bugs fixed in the commit that added it):
 | delete: refused while the boot's CPU still counted as busy, then deleted and confirmed gone | 21.7 s |
 
 All five runs together spent $0.0037 by the wallet (compute settles within 2 h). Nothing was left:
-`instances_of("t337-dev")` held none of the run's instances after each.
+`instances_of("a3dock-dev")` held none of the run's instances after each.

@@ -55,7 +55,7 @@ pub struct Provisioned {
     pub upstream_token: Option<String>,
 }
 
-/// A size t337 offers, as the UI lists it.
+/// A size A3Dock offers, as the UI lists it.
 #[derive(Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SizeInfo {
@@ -72,7 +72,7 @@ pub fn size(id: &str) -> Result<&'static pricing::Size> {
     pricing::size(id).ok_or_else(|| anyhow!("unknown size {id}; {} offers small and large", crate::branding::NAME))
 }
 
-/// How long a machine stays up after the last agent turn and the last action through t337.
+/// How long a machine stays up after the last agent turn and the last action through A3Dock.
 /// Long enough to read a result and type a follow-up without waiting for a wake, though a wake
 /// takes about a second.
 pub const SLEEP_AFTER_SECS: u64 = 180;
@@ -104,7 +104,7 @@ fn script(s: &Setup) -> Result<String> {
          echo {b} | base64 -d > \"$d/boot.sh\"\n\
          echo {w} | base64 -d > \"$d/watchdog.mjs\"\n\
          echo {t} | base64 -d > \"$d/tools.sh\"\n\
-         T337_SECRET={secret} T337_KEEPALIVE_URL={keepalive} bash \"$d/provision.sh\" {v} {sleep} {mint} {name} {instance} {idle}\n",
+         A3DOCK_SECRET={secret} A3DOCK_KEEPALIVE_URL={keepalive} bash \"$d/provision.sh\" {v} {sleep} {mint} {name} {instance} {idle}\n",
         p = b64(PROVISION_SH),
         b = b64(BOOT_SH),
         w = b64(WATCHDOG_MJS),
@@ -123,19 +123,19 @@ fn script(s: &Setup) -> Result<String> {
 /// Uploads the scripts as a file (the watchdog secret must not appear in any command line) and
 /// runs `provision.sh`, once: a retried exec returns the first run's result.
 pub async fn run(cloud: &Provider, s: &Setup<'_>) -> Result<Provisioned> {
-    let run = format!("t337-provision-{}", random_token());
+    let run = format!("a3dock-provision-{}", random_token());
     let remote = format!("/tmp/{run}.sh");
     let mut content = script(s)?;
     if cloud.agent37().is_none() {
         let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
         let extra = format!(
-            "echo {} | base64 -d > \"$d/portable.sh\"\necho {} | base64 -d > \"$d/gateway.mjs\"\nexport T337_PROVIDER={} T337_CAN_SLEEP={}\n",
+            "echo {} | base64 -d > \"$d/portable.sh\"\necho {} | base64 -d > \"$d/gateway.mjs\"\nexport A3DOCK_PROVIDER={} A3DOCK_CAN_SLEEP={}\n",
             b64(PORTABLE_SH),
             b64(GATEWAY_MJS),
             cloud.id().as_str(),
             u8::from(cloud.capabilities().auto_sleep)
         );
-        content = content.replacen("T337_SECRET=", &(extra + "T337_SECRET="), 1);
+        content = content.replacen("A3DOCK_SECRET=", &(extra + "A3DOCK_SECRET="), 1);
     }
     cloud.upload(s.instance, content.as_bytes(), &remote, 0o600).await?;
     let out = tokio::time::timeout(
@@ -155,7 +155,7 @@ pub async fn run(cloud: &Provider, s: &Setup<'_>) -> Result<Provisioned> {
 /// Downloads T3 `t3_version` beside the running one, so the wake that moves the machine there
 /// only switches and restarts T3. One per wake: T3 prunes old versions only as it starts.
 pub async fn stage(cloud: &Provider, instance: &str, t3_version: &str) -> Result<()> {
-    cloud.exec_ok(instance, &format!("/root/.t337/tools.sh stage-t3 {}", shell_word(t3_version)?)).await.map(drop)
+    cloud.exec_ok(instance, &format!("/root/.a3dock/tools.sh stage-t3 {}", shell_word(t3_version)?)).await.map(drop)
 }
 
 /// Only `[A-Za-z0-9._-]` reaches the remote shell.
@@ -190,7 +190,7 @@ pub struct NewMachine<'a> {
     pub template: Option<&'a TemplateRecord>,
     pub t3_version: &'a str,
     pub local_port: u16,
-    /// `metadata.app`: how t337 knows its instances among the workspace's.
+    /// `metadata.app`: how A3Dock knows its instances among the workspace's.
     pub app_tag: &'a str,
     /// `metadata.machine`, and the create's idempotency key: finds the instance of a create
     /// whose answer never came.
@@ -271,7 +271,7 @@ mod tests {
     use super::*;
 
     fn template() -> TemplateRecord {
-        TemplateRecord { name: "t337-base-2".into(), snapshot_id: "snap".into(), disk_gb: 12, saved_at_ms: 0, size_bytes: 1 }
+        TemplateRecord { name: "a3dock-base-2".into(), snapshot_id: "snap".into(), disk_gb: 12, saved_at_ms: 0, size_bytes: 1 }
     }
 
     #[test]
@@ -282,20 +282,20 @@ mod tests {
             template: None,
             t3_version: "0.1.17",
             local_port: 1,
-            app_tag: "t337",
+            app_tag: "a3dock",
             machine_tag: "tag1",
         };
         let v = serde_json::to_value(new_instance(&m).unwrap()).unwrap();
         assert_eq!(
             v,
             serde_json::json!({"template":"agent37-ubuntu","type":"vm","resources":{"cpu":4,"memory":8,"disk":10},
-                "region":"us","name":"t337: dev","metadata":{"app":"t337","machine":"tag1"},
+                "region":"us","name":"A3Dock: dev","metadata":{"app":"a3dock","machine":"tag1"},
                 "auto_sleep":true,"idle_timeout_seconds":300,"auto_wake":true})
         );
         // From the template: its disk floor, and no type (the snapshot has one).
         let t = template();
         let v = serde_json::to_value(new_instance(&NewMachine { template: Some(&t), size: "small", ..m }).unwrap()).unwrap();
-        assert_eq!(v["template"], "t337-base-2");
+        assert_eq!(v["template"], "a3dock-base-2");
         assert_eq!(v["resources"], serde_json::json!({"cpu":2,"memory":4,"disk":12}));
         assert!(v.get("type").is_none());
         assert!(new_instance(&NewMachine { size: "default", ..m }).is_err());
@@ -307,12 +307,12 @@ mod tests {
     #[test]
     fn stages_each_new_version_once() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("t337-stage-{}", random_token()));
-        let (dir, bin) = (root.join("t337"), root.join("bin"));
+        let root = std::env::temp_dir().join(format!("a3dock-stage-{}", random_token()));
+        let (dir, bin) = (root.join("a3dock"), root.join("bin"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         let tools = TOOLS_SH
-            .replace("DIR=/root/.t337\n", &format!("DIR={}\n", dir.display()))
+            .replace("DIR=/root/.a3dock\n", &format!("DIR={}\n", dir.display()))
             .replace("export PATH=\"/root/.local/bin:", &format!("export PATH=\"{}:", bin.display()));
         std::fs::write(root.join("tools.sh"), tools).unwrap();
         // The installer: counts its runs, and writes the launcher where it is told.
@@ -352,7 +352,7 @@ mod tests {
         let last = text.lines().last().unwrap();
         assert_eq!(
             last,
-            "T337_SECRET=s3cret T337_KEEPALIVE_URL=https://slug.agent37.app bash \"$d/provision.sh\" - 180 0 dev abc123 300"
+            "A3DOCK_SECRET=s3cret A3DOCK_KEEPALIVE_URL=https://slug.agent37.app bash \"$d/provision.sh\" - 180 0 dev abc123 300"
         );
         assert_eq!(text.matches("base64 -d").count(), 4);
         assert!(script(&Setup { name: "a b", ..s }).is_err());

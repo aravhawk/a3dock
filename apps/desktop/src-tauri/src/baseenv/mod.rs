@@ -192,7 +192,7 @@ struct Inner {
     /// Signalled when the exclusive operation ends.
     idle: Notify,
     /// Held while something writes to the VM in the background (`refresh`), and by a save, so
-    /// nothing puts t337's files back between its cleanup and its snapshot.
+    /// nothing puts A3Dock's files back between its cleanup and its snapshot.
     vm: tokio::sync::Mutex<()>,
 }
 
@@ -483,14 +483,14 @@ impl BaseEnv {
     }
 
     fn tools_path(&self) -> String {
-        format!("{}/.t337/tools.sh", self.inner.options.home)
+        format!("{}/.a3dock/tools.sh", self.inner.options.home)
     }
 
     /// In one exec: the script is small, and `Client::upload`'s borrowing stream can't be shown
     /// `Send` from inside a spawned task.
     async fn upload_tools(&self, id: &str) -> Result<()> {
         let path = self.tools_path();
-        let dir = shell_quote(&format!("{}/.t337", self.inner.options.home));
+        let dir = shell_quote(&format!("{}/.a3dock", self.inner.options.home));
         let (path, part) = (shell_quote(&path), shell_quote(&format!("{path}.{}", random(8))));
         let script = base64::engine::general_purpose::STANDARD.encode(&self.inner.options.tools);
         let command = format!(

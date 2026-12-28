@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn quotes_for_sh() {
-        assert_eq!(shell_quote("/root/.t337/x.log"), "/root/.t337/x.log");
+        assert_eq!(shell_quote("/root/.a3dock/x.log"), "/root/.a3dock/x.log");
         assert_eq!(shell_quote(""), "''");
         assert_eq!(shell_quote("it's $HOME"), r"'it'\''s $HOME'");
         assert_eq!(bash("echo ${x:0:2}"), "bash -c 'echo ${x:0:2}'");

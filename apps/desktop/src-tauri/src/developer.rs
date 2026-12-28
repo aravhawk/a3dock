@@ -103,7 +103,7 @@ impl Settings {
         let cloud = m.provider();
         let tools = self.tools();
         if !tools.is_empty() {
-            let result = cloud.exec(&id, &format!("/root/.t337/tools.sh install {}", tools.join(" "))).await?;
+            let result = cloud.exec(&id, &format!("/root/.a3dock/tools.sh install {}", tools.join(" "))).await?;
             ensure!(result.success(), "Could not install the selected developer tools on this image.");
         }
         // Redirection is disabled by Shared::edge_http. Only an authenticated edge
@@ -115,7 +115,7 @@ impl Settings {
                 || (cloud.id() == crate::cloud::ProviderId::Ssh && origin.host_str() == Some("127.0.0.1")),
             "Developer settings require HTTPS or the private SSH tunnel."
         );
-        cloud.upload(&id, INSTALLER.as_bytes(), "/root/.t337/developer.mjs", 0o600).await?;
+        cloud.upload(&id, INSTALLER.as_bytes(), "/root/.a3dock/developer.mjs", 0o600).await?;
         let request = m
             .edge(reqwest::Method::POST, provision::WATCHDOG_PORT, "/developer")?
             .header(m.auth_header(), format!("Bearer {}", m.record().watchdog_secret))
@@ -127,7 +127,7 @@ impl Settings {
         );
         if !self.claude_key.is_empty() || !self.codex_key.is_empty() || !self.github_token.is_empty() {
             ensure!(
-                cloud.exec(&id, "/root/.t337/boot.sh restart-t3").await?.success(),
+                cloud.exec(&id, "/root/.a3dock/boot.sh restart-t3").await?.success(),
                 "T3 could not load the new developer settings."
             );
         }

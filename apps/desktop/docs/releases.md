@@ -1,10 +1,10 @@
 # Apple Silicon releases
 
-## Before the rename
+## A3Dock release identity
 
-Hold the first public tag until the product name is final. Edit [tauri.conf.json](../src-tauri/tauri.conf.json) for the visible `productName`, bundle `identifier` and `plugins.updater.endpoints`. The panel, tray, Rust branding and package names use this configuration. Change the feed URL if the repository moves. The workflow checks it against the publishing repository. Update README links and screenshots at the same time.
+[tauri.conf.json](../src-tauri/tauri.conf.json) sets the display name (`A3Dock`), bundle identifier (`dev.aravjain.a3dock`) and updater feed. The release workflow checks the feed against the publishing repository, [aravhawk/a3dock](https://github.com/aravhawk/a3dock). Keep the updater public key stable across releases.
 
-Keep the updater public key stable. Changing the bundle ID also changes the Keychain service and app data directory. Plan migration for existing development installs before switching IDs. Leave storage tags, protocol names and environment variables stable. Tauri warns about identifiers ending in `.app`, so choose a different suffix at rename time.
+Development builds from before the rename use a separate Keychain service, app data directory and VM namespace. A3Dock leaves them untouched. Reconnect accounts and review older resources with the original build or the provider dashboard before provisioning replacements.
 
 ## Repository secrets
 

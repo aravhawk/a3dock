@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Deletes every instance and template these tests made, and only those: instances named with
-# $PREFIX and tagged {app: "t337-dev"}, templates named with $PREFIX. Then checks none is left.
+# $PREFIX and tagged {app: "a3dock-dev"}, templates named with $PREFIX. Then checks none is left.
 source "$(dirname "$0")/lib.sh"
 
-ours='.data[] | select((.name // "") | startswith($p)) | select(.metadata.app == "t337-dev") | .id'
+ours='.data[] | select((.name // "") | startswith($p)) | select(.metadata.app == "a3dock-dev") | .id'
 for id in $(a37 GET /instances | jq -r --arg p "$PREFIX" "$ours"); do
   log "deleting instance $id: $(A37_OK_ANY=1 a37 DELETE "/instances/$id" | jq -c .)"
 done

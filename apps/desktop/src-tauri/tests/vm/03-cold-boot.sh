@@ -30,7 +30,7 @@ cold() {
   local t3 wd; t3="$(until_up "$t0" 3773 /.well-known/t3/environment)"; wd="$(until_up "$t0" 3774 /status)"
   log "$what: API call ${api}s, T3 through the edge at ${t3}s, watchdog at ${wd}s after the call"
   [ "$(ax "$id" 'cat /proc/sys/kernel/random/boot_id')" != "$boot" ] || die "$what was no cold boot"
-  log "  $(ax "$id" '/root/.t337/boot.sh status; nproc; free -g | awk "/Mem/ {print \$2}"' | tr '\n' ' ')"
+  log "  $(ax "$id" '/root/.a3dock/boot.sh status; nproc; free -g | awk "/Mem/ {print \$2}"' | tr '\n' ' ')"
   log "  $(wd_ok "$id" GET /status | jq -c '{phase, keepAwakeSecs, keepalive: .keepalive.lastOkAt}')"
 }
 
@@ -38,4 +38,4 @@ wd_ok "$id" POST /keep-awake '{"minutes":30}' | jq -c '{keepAwakeSecs}'
 cold restart POST "/instances/$id/restart"
 cold "resize to 4/8" POST "/instances/$id/resize" '{"cpu":4,"memory":8}'
 cold "resize to 2/4" POST "/instances/$id/resize" '{"cpu":2,"memory":4}'
-ax "$id" 'tail -n 12 /root/.t337/boot.log'
+ax "$id" 'tail -n 12 /root/.a3dock/boot.log'

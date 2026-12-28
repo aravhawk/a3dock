@@ -1,26 +1,26 @@
 //! Live end-to-end run of the app's own code against the real Agent37. Costs about a cent.
 //!
-//!   T337_AGENT37_KEY=sk_live_... cargo run --example live_e2e
+//!   A3DOCK_AGENT37_KEY=sk_live_... cargo run --example live_e2e
 //!
-//! Drives `App` as the tray does: creates a small machine (`t337-dev-p3-*`, metadata
-//! `app: t337-dev`), checks T3 through the proxy on localhost over HTTP and a WebSocket, lets it
+//! Drives `App` as the tray does: creates a small machine (`a3dock-dev-p3-*`, metadata
+//! `app: a3dock-dev`), checks T3 through the proxy on localhost over HTTP and a WebSocket, lets it
 //! drain and sleep with a T3 Code socket open, wakes it with a request through the proxy (T3
 //! keeps its pid), follows a GitHub sign-in to its device code, resizes it, fills its disk past
 //! 80% so it grows 10 → 15 GB, then deletes it and checks nothing of this run is left. Deletes
 //! only what it made, even when a step fails. T3 Code's desktop app isn't needed: a stand-in
 //! `t3` says its version; pairing is simulated with the proxy's own pairing code.
 //!
-//!   T337_AGENT37_KEY=sk_live_... cargo run --example live_e2e -- --fixes
+//!   A3DOCK_AGENT37_KEY=sk_live_... cargo run --example live_e2e -- --fixes
 //!
-//! Checks review fixes instead, on one small machine (`t337-dev-fix-*`): its keepalive port
+//! Checks review fixes instead, on one small machine (`a3dock-dev-fix-*`): its keepalive port
 //! deleted on Agent37 is made again and the watchdog given the new URL (M3); then its sleep call
 //! fails (a local stand-in for Agent37's API refuses `POST .../sleep`, everything else goes
 //! through): nothing more goes through the edge, T3 Code's socket stays open on the proxy, and
 //! Agent37's own auto-sleep puts it to sleep (M1). About half a cent.
 //!
-//!   T337_AGENT37_KEY=sk_live_... cargo run --example live_e2e -- --template-flow
+//!   A3DOCK_AGENT37_KEY=sk_live_... cargo run --example live_e2e -- --template-flow
 //!
-//! The base env and template through the app (`t337-dev-p5-*`): starts a base env, which
+//! The base env and template through the app (`a3dock-dev-p5-*`): starts a base env, which
 //! installs the tools, runs the GitHub step to its device code and cancels it, writes a marker
 //! file in /root (the user's own setup) and some files a save must drop, saves the template,
 //! makes a small machine from it with the app's create, finds the marker there and none of the
@@ -36,16 +36,16 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use t337_lib::agent37::Client;
-use t337_lib::app::App;
-use t337_lib::keychain::KEY_ENV;
-use t337_lib::machine::{Event, Power};
-use t337_lib::t3desktop::T3Desktop;
+use a3dock_lib::agent37::Client;
+use a3dock_lib::app::App;
+use a3dock_lib::keychain::KEY_ENV;
+use a3dock_lib::machine::{Event, Power};
+use a3dock_lib::t3desktop::T3Desktop;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
-const TAG: &str = "t337-dev";
-const PREFIX: &str = "t337-dev-fix-";
+const TAG: &str = "a3dock-dev";
+const PREFIX: &str = "a3dock-dev-fix-";
 /// The T3 version the machine gets, as T3 Code's desktop app would say.
 const T3_VERSION: &str = "0.1.17";
 
@@ -62,17 +62,17 @@ fn random(n: usize) -> String {
 fn main() -> Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "tunnel") {
-        std::process::exit(t337_lib::ssh::tunnel_main(&args[1..]));
+        std::process::exit(a3dock_lib::ssh::tunnel_main(&args[1..]));
     }
     // Sign-in pages aren't opened: nobody is at this browser.
     // SAFETY: before any thread starts.
-    unsafe { std::env::set_var("T337_NO_BROWSER", "1") };
-    tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "warn,t337_lib=info".into())).init();
+    unsafe { std::env::set_var("A3DOCK_NO_BROWSER", "1") };
+    tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "warn,a3dock_lib=info".into())).init();
     tokio::runtime::Runtime::new()?.block_on(run_all())
 }
 
 async fn run_all() -> Result<()> {
-    let key = std::env::var(KEY_ENV).context("set T337_AGENT37_KEY")?;
+    let key = std::env::var(KEY_ENV).context("set A3DOCK_AGENT37_KEY")?;
     let a37 = Client::new(&key)?;
     let fixes = std::env::args().any(|a| a == "--fixes");
     let idempotency = std::env::args().any(|a| a == "--idempotency");
@@ -80,7 +80,7 @@ async fn run_all() -> Result<()> {
         return template::run_all(&a37).await;
     }
     a37.billing().await?;
-    let data = std::env::temp_dir().join(format!("t337-live-e2e-{}", random(6)));
+    let data = std::env::temp_dir().join(format!("a3dock-live-e2e-{}", random(6)));
     std::fs::create_dir_all(&data)?;
     let mut made: Option<String> = None;
     let result = if idempotency {
@@ -157,7 +157,7 @@ async fn steps(app: &Arc<App>, a37: &Client, made: &mut Option<String>) -> Resul
     let id = m.id();
     *made = Some(id.clone());
     // Named for this test run on the dashboard.
-    a37.patch_instance(&id, &t337_lib::agent37::InstancePatch { name: Some(name.clone()), ..Default::default() }).await?;
+    a37.patch_instance(&id, &a3dock_lib::agent37::InstancePatch { name: Some(name.clone()), ..Default::default() }).await?;
     step(&format!("create {id}: VM, keepalive port, provision, T3 answers"), t);
     let instance = a37.instance(&id).await?.context("gone")?;
     ensure!(instance.auto_sleep && instance.idle_timeout_seconds == Some(300), "auto sleep not set");
@@ -192,7 +192,7 @@ async fn steps(app: &Arc<App>, a37: &Client, made: &mut Option<String>) -> Resul
     m.sleep_now().await?;
     wait_for("asleep", Duration::from_secs(180), async || m.power() == Power::Stopped).await?;
     let slept = a37.instance(&id).await?.context("gone")?;
-    ensure!(slept.status == t337_lib::agent37::Status::Sleeping, "Agent37 says {}", slept.status);
+    ensure!(slept.status == a3dock_lib::agent37::Status::Sleeping, "Agent37 says {}", slept.status);
     step("Sleep now: drain, capture, ack, sleep-check, sleep API", t);
     let capture = m.cache.lock().unwrap().capture.as_ref().map(|c| (c.sequence, c.confirmed, c.at));
     println!("      slept_at {:?}, capture (sequence, confirmed, at ms) {capture:?}, now {}", m.slept_at().map(|t| t.timestamp_millis()), chrono::Utc::now().timestamp_millis());
@@ -200,18 +200,18 @@ async fn steps(app: &Arc<App>, a37: &Client, made: &mut Option<String>) -> Resul
     let t = Instant::now();
     let served = http.get(format!("{base}/api/orchestration/shell")).bearer_auth(&token).header("x-t3-orchestration-protocol", "2").send().await?;
     ensure!(served.status().is_success(), "shell while asleep: {}", served.status());
-    ensure!(a37.instance(&id).await?.context("gone")?.status == t337_lib::agent37::Status::Sleeping, "the shell woke it");
+    ensure!(a37.instance(&id).await?.context("gone")?.status == a3dock_lib::agent37::Status::Sleeping, "the shell woke it");
     step("asleep: the shell is served from the capture, no wake", t);
     let t = Instant::now();
     tokio::time::sleep(Duration::from_secs(40)).await;
     let still = a37.instance(&id).await?.context("gone")?;
-    ensure!(still.status == t337_lib::agent37::Status::Sleeping, "woke by itself: {}", still.status);
+    ensure!(still.status == a3dock_lib::agent37::Status::Sleeping, "woke by itself: {}", still.status);
     step("still asleep 40 s on, with T3 Code's socket open", t);
     drop(ws);
 
     // A request through the proxy wakes it; T3 kept its pid.
     let t = Instant::now();
-    let woke = http.post(format!("{base}/api/t337-e2e-wake")).bearer_auth(&token).body("{}").send().await?;
+    let woke = http.post(format!("{base}/api/a3dock-e2e-wake")).bearer_auth(&token).body("{}").send().await?;
     let wake_secs = t.elapsed().as_secs_f64();
     println!("      the request answered {} after the wake", woke.status());
     ensure!(m.power() == Power::Running, "power {:?}", m.power());
@@ -263,7 +263,7 @@ async fn steps(app: &Arc<App>, a37: &Client, made: &mut Option<String>) -> Resul
 
     // Fill /root past 80% while idle: the disk grows 10 -> 15 GB.
     let t = Instant::now();
-    let fill = "/root/t337-e2e-fill";
+    let fill = "/root/a3dock-e2e-fill";
     let df = a37.exec_ok(&id, "df -B1 --output=used,avail /root | tail -1").await?;
     let nums: Vec<u64> = df.split_whitespace().filter_map(|n| n.parse().ok()).collect();
     ensure!(nums.len() == 2, "df said {df}");
@@ -301,13 +301,13 @@ async fn steps(app: &Arc<App>, a37: &Client, made: &mut Option<String>) -> Resul
     Ok(())
 }
 
-/// `--idempotency`: the same create sent twice with one `Idempotency-Key` makes one VM, as t337
+/// `--idempotency`: the same create sent twice with one `Idempotency-Key` makes one VM, as A3Dock
 /// relies on when it retries a create whose answer was lost.
 async fn check_idempotency(a37: &Client, made: &mut Option<String>) -> Result<()> {
     let t = Instant::now();
     let name = format!("{PREFIX}{}", random(6));
     let key = format!("{PREFIX}key-{}", random(12));
-    let mut new = t337_lib::agent37::NewInstance::vm("agent37-ubuntu", t337_lib::agent37::Resources { cpu: 2, memory: 4, disk: 10 });
+    let mut new = a3dock_lib::agent37::NewInstance::vm("agent37-ubuntu", a3dock_lib::agent37::Resources { cpu: 2, memory: 4, disk: 10 });
     new.name = Some(name.clone());
     new.metadata = Some(json!({"app": TAG, "machine": key}));
     new.auto_sleep = true;
@@ -393,7 +393,7 @@ async fn interpose() -> Result<Interposer> {
 async fn run_fixes(a37: &Client, key: &str, data: &std::path::Path, made: &mut Option<String>) -> Result<()> {
     use std::sync::atomic::Ordering;
     let interposer = interpose().await?;
-    let endpoints = t337_lib::agent37::Endpoints { api: interposer.api.clone(), ..Default::default() };
+    let endpoints = a3dock_lib::agent37::Endpoints { api: interposer.api.clone(), ..Default::default() };
     let app_a37 = Client::with_endpoints(key, endpoints)?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let app = App::new(app_a37, stand_in_t3(data)?, data.to_owned(), tx, TAG)?;
@@ -418,7 +418,7 @@ async fn run_fixes(a37: &Client, key: &str, data: &std::path::Path, made: &mut O
         let m = app.create_machine(&name, "small", false, Vec::new()).await?;
         let id = m.id();
         *made = Some(id.clone());
-        a37.patch_instance(&id, &t337_lib::agent37::InstancePatch { name: Some(name.clone()), ..Default::default() }).await?;
+        a37.patch_instance(&id, &a3dock_lib::agent37::InstancePatch { name: Some(name.clone()), ..Default::default() }).await?;
         step(&format!("create {id}"), t);
 
         // M3: the keepalive port deleted on Agent37 while the machine must stay up.
@@ -491,7 +491,7 @@ async fn run_fixes(a37: &Client, key: &str, data: &std::path::Path, made: &mut O
         step("M1: drain, sleep call refused", t);
         let t = Instant::now();
         wait_for("Agent37's own sleep", Duration::from_secs(540), async || {
-            a37.instance(&id).await.ok().flatten().is_some_and(|i| i.status == t337_lib::agent37::Status::Sleeping)
+            a37.instance(&id).await.ok().flatten().is_some_and(|i| i.status == a3dock_lib::agent37::Status::Sleeping)
         })
         .await?;
         println!("      Agent37 put it to sleep {:.0} s after the failed call", drained_at.elapsed().as_secs_f64());
@@ -546,7 +546,7 @@ async fn rpc(
 }
 
 async fn t3_pid(a37: &Client, id: &str) -> Result<String> {
-    Ok(a37.exec_ok(id, "cat /root/.t337/t3.pid").await?.trim().to_owned())
+    Ok(a37.exec_ok(id, "cat /root/.a3dock/t3.pid").await?.trim().to_owned())
 }
 
 /// Deletes what this run made, and checks nothing of it is left.
@@ -574,14 +574,14 @@ mod template {
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use t337_lib::agent37::{self, Client, InstancePatch};
-    use t337_lib::app::{App, BaseEnvSetup};
-    use t337_lib::baseenv::{EnvState, LoginPhase, Options, StepId};
-    use t337_lib::machine::{Event, Power, WatchdogPhase};
-    use t337_lib::ssh::Ssh;
+    use a3dock_lib::agent37::{self, Client, InstancePatch};
+    use a3dock_lib::app::{App, BaseEnvSetup};
+    use a3dock_lib::baseenv::{EnvState, LoginPhase, Options, StepId};
+    use a3dock_lib::machine::{Event, Power, WatchdogPhase};
+    use a3dock_lib::ssh::Ssh;
 
-    const TAG: &str = "t337-dev";
-    const PREFIX: &str = "t337-dev-p5-";
+    const TAG: &str = "a3dock-dev";
+    const PREFIX: &str = "a3dock-dev-p5-";
 
     /// What this run made, by id and name, for the cleanup.
     #[derive(Default)]
@@ -596,7 +596,7 @@ mod template {
         // Discovery adopts any base env with this tag: one left by another run isn't ours.
         let stray: Vec<String> = a37.instances_of(TAG).await?.into_iter().filter(|i| i.meta("role") == Some("baseenv")).map(|i| i.id).collect();
         ensure!(stray.is_empty(), "a base env with metadata.app {TAG} exists already ({stray:?}); not starting");
-        let data = std::env::temp_dir().join(format!("t337-live-template-{}", random(6)));
+        let data = std::env::temp_dir().join(format!("a3dock-live-template-{}", random(6)));
         std::fs::create_dir_all(&data)?;
         let ssh = Ssh::new(a37.clone(), &data)?.with_tunnel_exe(std::env::current_exe()?);
         let made = Arc::new(Mutex::new(Made::default()));
@@ -635,7 +635,7 @@ mod template {
                 }
             }
         });
-        let result = steps(&app, a37, made, &data.join(t337_lib::app::BASE_ENV_FILE)).await;
+        let result = steps(&app, a37, made, &data.join(a3dock_lib::app::BASE_ENV_FILE)).await;
         app.shutdown();
         result
     }
@@ -707,12 +707,12 @@ mod template {
         step("cancel_base_env_login: step resolves false, gh gone", t);
 
         // The user's setup, and what a save must drop.
-        let marker = format!("t337-p5-{}", random(10));
+        let marker = format!("a3dock-p5-{}", random(10));
         a37.exec_ok(
             &id,
             &format!(
-                "echo {marker} > /root/t337-p5-marker && mkdir -p /root/.t3 /root/.t337/jobs && echo x > /root/.t3/p5-marker && \
-                 echo x > /root/.t337/jobs/p5-old.log && echo secret > /root/.bash_history"
+                "echo {marker} > /root/a3dock-p5-marker && mkdir -p /root/.t3 /root/.a3dock/jobs && echo x > /root/.t3/p5-marker && \
+                 echo x > /root/.a3dock/jobs/p5-old.log && echo secret > /root/.bash_history"
             ),
         )
         .await?;
@@ -761,7 +761,7 @@ mod template {
             let (app, name) = (app.clone(), name.clone());
             async move { app.create_machine(&name, "small", true, Vec::new()).await }
         });
-        let label = t337_lib::machine::provision::instance_name(&name);
+        let label = a3dock_lib::machine::provision::instance_name(&name);
         wait_for("the VM", Duration::from_secs(60), async || {
             let listed = a37.instances_of(TAG).await.unwrap_or_default();
             if let Some(i) = listed.iter().find(|i| i.name.as_deref() == Some(label.as_str()))
@@ -786,8 +786,8 @@ mod template {
         let found = a37
             .exec_ok(
                 &mid,
-                "cat /root/t337-p5-marker; for p in /root/.t3/p5-marker /root/.t337/jobs/p5-old.log /root/.bash_history; do [ -e $p ] && echo LEFT $p; done; \
-                 ls /root/.t337/jobs 2>/dev/null | grep -c . ; bash -lc 'command -v gh claude codex' | wc -l; true",
+                "cat /root/a3dock-p5-marker; for p in /root/.t3/p5-marker /root/.a3dock/jobs/p5-old.log /root/.bash_history; do [ -e $p ] && echo LEFT $p; done; \
+                 ls /root/.a3dock/jobs 2>/dev/null | grep -c . ; bash -lc 'command -v gh claude codex' | wc -l; true",
             )
             .await?;
         let lines: Vec<&str> = found.lines().map(str::trim).collect();
@@ -822,7 +822,7 @@ mod template {
         ensure!(a37.instance(&mid).await?.context("gone")?.status == agent37::Status::Sleeping, "not sleeping on Agent37");
         step("sleep_machine: drained, captured, slept", t);
         let t = Instant::now();
-        let woke = http.post(format!("{base}/api/t337-e2e-wake")).bearer_auth(&token).body("{}").send().await?;
+        let woke = http.post(format!("{base}/api/a3dock-e2e-wake")).bearer_auth(&token).body("{}").send().await?;
         let wake_secs = t.elapsed().as_secs_f64();
         ensure!(m.power() == Power::Running, "power {:?} after the request ({})", m.power(), woke.status());
         let after = t3_pid(a37, &mid).await?;
@@ -832,7 +832,7 @@ mod template {
         // Work due while it sleeps: the wake cron brings it back.
         let t = Instant::now();
         let due = chrono::Utc::now().timestamp_millis() + 8 * 60 * 1000;
-        a37.exec_ok(&mid, &format!("echo {due} > /root/.t337/test-next-due-at")).await?;
+        a37.exec_ok(&mid, &format!("echo {due} > /root/.a3dock/test-next-due-at")).await?;
         wait_for("the watchdog to see the work", Duration::from_secs(60), async || {
             m.watchdog_status().is_some_and(|w| w.next_due_at == Some(due))
         })
@@ -862,7 +862,7 @@ mod template {
         .await?;
         println!("      running again {late:.0} s into the cron's minute, {:.0} s after it slept", asleep_at.elapsed().as_secs_f64());
         step("work due while asleep: the wake cron woke it, the watchdog waits for the work", t);
-        a37.exec_ok(&mid, "rm -f /root/.t337/test-next-due-at").await?;
+        a37.exec_ok(&mid, "rm -f /root/.a3dock/test-next-due-at").await?;
 
         // Delete the machine, then the template.
         let t = Instant::now();
@@ -885,7 +885,7 @@ mod template {
             let made = made.lock().unwrap();
             (made.instances.clone(), made.templates.clone())
         };
-        let named = |n: Option<&str>| n.is_some_and(|n| n.starts_with(PREFIX) || n.starts_with(&format!("t337: {PREFIX}")));
+        let named = |n: Option<&str>| n.is_some_and(|n| n.starts_with(PREFIX) || n.starts_with(&format!("A3Dock: {PREFIX}")));
         for i in a37.instances_of(TAG).await? {
             if named(i.name.as_deref()) && i.created >= started - 60 && !instances.contains(&i.id) {
                 instances.push(i.id);
@@ -915,7 +915,7 @@ mod template {
         }
         // The key pair was made for this run, so its registration is this run's.
         if ssh.key_path().is_file() {
-            let fp = t337_lib::ssh::fingerprint(&ssh.public_key().await?).context("unreadable key")?;
+            let fp = a3dock_lib::ssh::fingerprint(&ssh.public_key().await?).context("unreadable key")?;
             if let Some(key) = a37.ssh_key_by_fingerprint(&fp).await? {
                 a37.delete_ssh_key(&key.id).await?;
             }

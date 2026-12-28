@@ -7,7 +7,7 @@ import type { AccountView, Catalog, Choice, Developer, LaunchOptions, Profile, P
  */
 export type Setup = "starting" | "ready" | "apiKey" | "installT3";
 
-/** set_api_key rejects with a message starting so when the key reaches none of the machines t337 tracks (another Agent37 workspace's); `confirm: true` takes it anyway. */
+/** set_api_key rejects with a message starting so when the key reaches none of the machines A3Dock tracks (another Agent37 workspace's); `confirm: true` takes it anyway. */
 export const OTHER_WORKSPACE = `None of your ${APP_NAME} machines are in this key's Agent37 workspace`;
 
 export type MachineState =
@@ -20,7 +20,7 @@ export type MachineState =
   | "missing"
   | "unknown";
 
-/** The two VM sizes t337 offers. */
+/** The two VM sizes A3Dock offers. */
 export type SizeId = "small" | "large";
 
 export interface MachineView {
@@ -39,7 +39,7 @@ export interface MachineView {
   paired: boolean;
   agents: AgentLogin[]; // its agents whose sign-in is known
   needsSignIn: boolean; // no agent there is signed in: offer a sign-in for those it `canSignIn`
-  login: MachineLogin | null; // a browser sign-in t337 runs there
+  login: MachineLogin | null; // a browser sign-in A3Dock runs there
   t3Version: string; // "" while unknown
   projects: MachineProject[]; // its T3 projects as last seen (never wakes it), then those being added
   keepAwakeUntil: number | null; // when a "keep awake" runs out (unix ms); null when off or until stopped
@@ -52,7 +52,7 @@ export interface MachineView {
 }
 
 /**
- * The machine's billed disk (its home folder). t337 grows it on its own, only while the machine
+ * The machine's billed disk (its home folder). A3Dock grows it on its own, only while the machine
  * is idle, by DISK_STEP_GB up to maxGb, once it is over 80% full.
  */
 export interface DiskView {
@@ -60,7 +60,7 @@ export interface DiskView {
   sizeGb: number;
   maxGb: number; // 30
   /**
-   * nearlyFull: over 95% while it's in use: t337 grows it (a reboot) only once nobody is using it.
+   * nearlyFull: over 95% while it's in use: A3Dock grows it (a reboot) only once nobody is using it.
    * atMax: at maxGb and over 80% full: it can't grow any further.
    * growing: being grown right now (the VM reboots).
    * null: fine, or a grow is queued for the next idle moment.
@@ -76,10 +76,10 @@ export interface AgentRef {
 
 export interface AgentLogin extends AgentRef {
   signedIn: boolean;
-  canSignIn: boolean; // t337 can sign it in there (T3's default Claude and Codex)
+  canSignIn: boolean; // A3Dock can sign it in there (T3's default Claude and Codex)
 }
 
-/** A sign-in t337 runs on a machine: an agent's (`instanceId` as in `agents`), or T3 Connect's (`instanceId` null). */
+/** A sign-in A3Dock runs on a machine: an agent's (`instanceId` as in `agents`), or T3 Connect's (`instanceId` null). */
 export interface MachineLogin {
   instanceId: string | null;
   name: string; // the agent's display name, or "T3 Connect"
@@ -90,10 +90,10 @@ export interface MachineLogin {
 }
 
 export interface MachineProject {
-  id: string; // T3's project id on the machine; while t337 adds it, the local project's id
+  id: string; // T3's project id on the machine; while A3Dock adds it, the local project's id
   title: string;
   repoKey: string | null; // T3's repository key: the same repo has it on every machine
-  status: string | null; // set while t337 adds it: clone progress as T3 Code words it
+  status: string | null; // set while A3Dock adds it: clone progress as T3 Code words it
 }
 
 /** A T3 Code project on this computer that can go to a machine (it has a git remote). */
@@ -182,7 +182,7 @@ export interface UiState {
   setupBusy: boolean;
   account: Account | null;
   machines: MachineView[];
-  /** dollars, all of this workspace's t337 machines and the template; deleted machines included in their period */
+  /** dollars, all of this workspace's A3Dock machines and the template; deleted machines included in their period */
   costs: { today: number; month: number; current: boolean; source: "billed" | "estimated" | null };
   settings: Settings;
   sizes: Size[];

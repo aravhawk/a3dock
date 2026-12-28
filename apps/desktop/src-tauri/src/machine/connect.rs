@@ -2,7 +2,7 @@
 //! user's T3 account, through a tunnel the machine dials out. With no systemd on the VM, T3's
 //! own pieces do it: `t3 connect link` signs in and marks T3 Connect wanted (`tools.sh login
 //! connect`, whose page opens here), then a restart of T3 under the supervisor starts the tunnel.
-//! Once it is on, t337 turns on the one setting a sleeping machine needs.
+//! Once it is on, A3Dock turns on the one setting a sleeping machine needs.
 
 use super::login::{LoginStep, Timeouts};
 use super::MachineRuntime;
@@ -49,7 +49,7 @@ impl MachineRuntime {
         // A turn may have started while the user was in the browser; a retry then needs no
         // browser, the sign-in is saved.
         self.ensure_no_turn().await?;
-        self.shared.cloud.exec_ok(&self.id(), "/root/.t337/boot.sh restart-t3").await?;
+        self.shared.cloud.exec_ok(&self.id(), "/root/.a3dock/boot.sh restart-t3").await?;
         let state = self.until_tunnel().await?;
         // A webhook sent while the machine sleeps is then held by T3 Connect's relay and run as
         // it wakes, instead of failing.

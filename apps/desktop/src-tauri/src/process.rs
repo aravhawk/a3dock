@@ -1,4 +1,4 @@
-//! Child processes. On Windows t337 is a windowed app, so each console program it runs (ssh,
+//! Child processes. On Windows A3Dock is a windowed app, so each console program it runs (ssh,
 //! the `t3` launcher, the coding agents' CLIs) would open a console window of its own; they start without one.
 
 use std::ffi::OsStr;

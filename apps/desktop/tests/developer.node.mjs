@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { apply } from "../src-tauri/src/machine/developer.mjs";
 
 function home(t) {
-  const dir = mkdtempSync(join(tmpdir(), "t337-onboard-"));
+  const dir = mkdtempSync(join(tmpdir(), "a3dock-onboard-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  mkdirSync(join(dir, ".t337"), { mode: 0o700 });
+  mkdirSync(join(dir, ".a3dock"), { mode: 0o700 });
   return dir;
 }
 
@@ -24,7 +24,7 @@ test("API keys stay out of command arguments, shell history and Git settings", (
   assert.equal(calls.find((c) => c.program === "gh").env.GH_TOKEN, "token-gh");
   for (const { args } of calls) assert.doesNotMatch(args.join(" "), /token-/);
   for (const file of [".profile", ".bashrc"]) assert.doesNotMatch(readFileSync(join(root, file), "utf8"), /token-/);
-  const env = join(root, ".t337/developer.env");
+  const env = join(root, ".a3dock/developer.env");
   assert.match(readFileSync(env, "utf8"), /export ANTHROPIC_API_KEY='token-anthropic'/);
   assert.equal(statSync(env).mode & 0o777, 0o600);
   assert.ok(calls.some((c) => c.args.includes("user.name") && c.args.includes("A. Name")));
@@ -43,6 +43,6 @@ test("keep existing authorizations, protect SSH files and generate a new machine
   assert.deepEqual(readFileSync(file, "utf8").split("\n").filter(Boolean), ["ssh-ed25519 EXISTING", publicKey]);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(statSync(join(root, ".ssh")).mode & 0o777, 0o700);
-  assert.equal(statSync(join(root, ".ssh/t337_signing")).mode & 0o777, 0o600);
+  assert.equal(statSync(join(root, ".ssh/a3dock_signing")).mode & 0o777, 0o600);
   assert.throws(() => apply(root, { publicKey: "ssh-ed25519 TEST\nbad" }));
 });

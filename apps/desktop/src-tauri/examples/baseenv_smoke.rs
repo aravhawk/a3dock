@@ -1,10 +1,10 @@
 //! Live check of the base env manager against the real Agent37 API. Costs a few cents.
 //!
-//!   T337_AGENT37_KEY=sk_live_... cargo run --example baseenv_smoke
+//!   A3DOCK_AGENT37_KEY=sk_live_... cargo run --example baseenv_smoke
 //!
 //! Sets up a base env, runs each sign-in up to its page and cancels it, saves it as a template,
 //! edits it from that template, saves again, discards one mid-setup and deletes the template. No
-//! account is signed in to. Its VMs are `t337-dev-p4-*` with `metadata.app: t337-dev`. It deletes
+//! account is signed in to. Its VMs are `a3dock-dev-p4-*` with `metadata.app: a3dock-dev`. It deletes
 //! everything it created, and only that, even when a step fails. It serves as its own SSH
 //! ProxyCommand (`baseenv_smoke tunnel <host>`). Port 1455 (Codex's callback) must be free here.
 
@@ -14,13 +14,13 @@ use futures_util::FutureExt;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use t337_lib::agent37::{self, Client, TemplateStatus};
-use t337_lib::baseenv::*;
-use t337_lib::keychain::KEY_ENV;
-use t337_lib::ssh::Ssh;
+use a3dock_lib::agent37::{self, Client, TemplateStatus};
+use a3dock_lib::baseenv::*;
+use a3dock_lib::keychain::KEY_ENV;
+use a3dock_lib::ssh::Ssh;
 
-const APP: &str = "t337-dev";
-const PREFIX: &str = "t337-dev-p4-";
+const APP: &str = "a3dock-dev";
+const PREFIX: &str = "a3dock-dev-p4-";
 
 /// Everything this run made, by exact name, for cleanup.
 #[derive(Default)]
@@ -120,16 +120,16 @@ fn random(n: usize) -> String {
 fn main() -> Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "tunnel") {
-        std::process::exit(t337_lib::ssh::tunnel_main(&args[1..]));
+        std::process::exit(a3dock_lib::ssh::tunnel_main(&args[1..]));
     }
     tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into())).init();
     tokio::runtime::Runtime::new()?.block_on(run_all())
 }
 
 async fn run_all() -> Result<()> {
-    let key = std::env::var(KEY_ENV).context("set T337_AGENT37_KEY")?;
+    let key = std::env::var(KEY_ENV).context("set A3DOCK_AGENT37_KEY")?;
     let a37 = Client::new(&key)?;
-    let data = std::env::temp_dir().join(format!("t337-baseenv-smoke-{}", random(6)));
+    let data = std::env::temp_dir().join(format!("a3dock-baseenv-smoke-{}", random(6)));
     std::fs::create_dir_all(&data)?;
     let ssh = Ssh::new(a37.clone(), &data)?.with_tunnel_exe(std::env::current_exe()?);
     a37.billing().await?;
@@ -209,7 +209,7 @@ async fn sign_in_and_cancel(h: &Harness, env: &BaseEnv, id: &str, which: StepId)
         // nothing).
         let t = Instant::now();
         let answer = reqwest::Client::new()
-            .get(format!("http://127.0.0.1:{}/t337-probe", ports[0]))
+            .get(format!("http://127.0.0.1:{}/a3dock-probe", ports[0]))
             .timeout(Duration::from_secs(20))
             .send()
             .await
@@ -247,7 +247,7 @@ async fn no_leftovers(h: &Harness, id: &str) -> Result<()> {
         .exec_ok(
             id,
             "ps -A -o args= | grep -E 'gh auth|claude auth|codex login|tools\\.sh login|script -qfec|net\\.createServer' | grep -v grep; \
-             ls -A /root/.t337/jobs 2>/dev/null; true",
+             ls -A /root/.a3dock/jobs 2>/dev/null; true",
         )
         .await?;
     ensure!(left.trim().is_empty(), "left on the VM:\n{left}");
@@ -383,8 +383,8 @@ async fn run(h: &Harness) -> Result<()> {
     h.a37
         .exec_ok(
             &id,
-            "mkdir -p /root/.t3 /root/.t337/jobs /root/bin && echo x > /root/.t3/marker && echo x > /root/.t337/jobs/old.log && \
-             echo secret > /root/.bash_history && echo secret > /root/.python_history && echo x > /tmp/t337-marker && \
+            "mkdir -p /root/.t3 /root/.a3dock/jobs /root/bin && echo x > /root/.t3/marker && echo x > /root/.a3dock/jobs/old.log && \
+             echo secret > /root/.bash_history && echo secret > /root/.python_history && echo x > /tmp/a3dock-marker && \
              echo keep > /root/keep.txt && echo keep > /root/bin/mine",
         )
         .await?;
@@ -402,8 +402,8 @@ async fn run(h: &Harness) -> Result<()> {
         .a37
         .exec_ok(
             &edit,
-            "for p in /root/keep.txt /root/bin/mine /root/.t3 /root/.t337/jobs/old.log /root/.bash_history /root/.python_history /tmp/t337-marker; \
-             do [ -e $p ] && echo $p; done; grep -l t337-boot /usr/local/bin/agent37-entrypoint.sh 2>/dev/null; \
+            "for p in /root/keep.txt /root/bin/mine /root/.t3 /root/.a3dock/jobs/old.log /root/.bash_history /root/.python_history /tmp/a3dock-marker; \
+             do [ -e $p ] && echo $p; done; grep -l a3dock-boot /usr/local/bin/agent37-entrypoint.sh 2>/dev/null; \
              bash -lc 'command -v gh claude codex ssh-keygen' | wc -l",
         )
         .await?;
@@ -468,7 +468,7 @@ async fn cleanup(h: &Harness) -> Result<()> {
     }
     // The key pair was made for this run, so its registration is this run's.
     if h.ssh.key_path().is_file() {
-        let fp = t337_lib::ssh::fingerprint(&h.ssh.public_key().await?).context("unreadable key")?;
+        let fp = a3dock_lib::ssh::fingerprint(&h.ssh.public_key().await?).context("unreadable key")?;
         if let Some(key) = h.a37.ssh_key_by_fingerprint(&fp).await? {
             h.a37.delete_ssh_key(&key.id).await?;
         }

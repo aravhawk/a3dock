@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# t337 supervisor, installed as /root/.t337/boot.sh. Agent37 VMs have no systemd: the image's
+# A3Dock supervisor, installed as /root/.a3dock/boot.sh. Agent37 VMs have no systemd: the image's
 # entrypoint starts this at every boot (provision.sh patches it in) and provision.sh starts it
 # once after installing. It keeps two programs up, each in a respawn loop with backoff:
 #   T3:       /root/.local/bin/t3 serve --no-browser --host 0.0.0.0 --port 3773
-#   watchdog: node --no-warnings /root/.t337/watchdog.mjs (once config.json exists)
+#   watchdog: node --no-warnings /root/.a3dock/watchdog.mjs (once config.json exists)
 # 0.0.0.0, as Agent37's edge reaches the VM on its eth0 address, never loopback.
 #
 #   boot.sh start              start the supervisor in the background, unless it runs
@@ -17,13 +17,13 @@
 # upgrade of this file) takes over the running ones by their pidfiles instead of restarting them.
 set -euo pipefail
 
-DIR=/root/.t337
+DIR=/root/.a3dock
 T3=/root/.local/bin/t3
 T3_PORT=3773
 LOCK="$DIR/boot.lock"
 export HOME=/root
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-[ ! -x /root/.t337/node/bin/node ] || export PATH="/root/.t337/node/bin:$PATH"
+[ ! -x /root/.a3dock/node/bin/node ] || export PATH="/root/.a3dock/node/bin:$PATH"
 # Programs' own logs are capped here, checked as they run; T3 keeps its real logs in its userdata.
 LOG_CAP_BYTES=$((20 * 1024 * 1024))
 
@@ -158,7 +158,7 @@ start() {
     supervisor_pid >/dev/null && return 0
     sleep 0.1
   done
-  echo "the t337 supervisor did not start; see $DIR/boot.log" >&2
+  echo "the A3Dock supervisor did not start; see $DIR/boot.log" >&2
   return 1
 }
 
@@ -180,7 +180,7 @@ stop_supervisor() {
     flock -n "$LOCK" true 2>/dev/null && return 0
     sleep 0.1
   done
-  echo "the t337 supervisor did not stop" >&2
+  echo "the A3Dock supervisor did not stop" >&2
   return 1
 }
 

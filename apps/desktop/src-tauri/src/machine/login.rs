@@ -1,4 +1,4 @@
-//! A browser sign-in t337 runs on a machine (an agent's, GitHub's, or T3 Connect's): one at a
+//! A browser sign-in A3Dock runs on a machine (an agent's, GitHub's, or T3 Connect's): one at a
 //! time, shown on the machine while it runs, kept awake meanwhile, and cancellable. Each is
 //! `tools.sh login <what>` run as a job there (docs/vm-protocol.md); the job is stopped when it
 //! ends any other way than done, and its files removed either way: they hold the sign-in page.
@@ -77,11 +77,11 @@ pub fn parse(line: &str) -> Option<Said> {
     let (word, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
     let rest = rest.trim();
     Some(match word {
-        "T337_URL" if rest.starts_with("https://") => Said::Url(rest.to_owned()),
-        "T337_CODE" if !rest.is_empty() => Said::Code(rest.to_owned()),
-        "T337_CALLBACK" => Said::Callback(rest.parse().ok()?),
-        "T337_RELAY" => Said::Relay(rest.parse().ok()?),
-        "T337_DONE" => Said::Done,
+        "A3DOCK_URL" if rest.starts_with("https://") => Said::Url(rest.to_owned()),
+        "A3DOCK_CODE" if !rest.is_empty() => Said::Code(rest.to_owned()),
+        "A3DOCK_CALLBACK" => Said::Callback(rest.parse().ok()?),
+        "A3DOCK_RELAY" => Said::Relay(rest.parse().ok()?),
+        "A3DOCK_DONE" => Said::Done,
         _ => return None,
     })
 }
@@ -143,7 +143,7 @@ impl MachineRuntime {
     ) -> Result<()> {
         self.cancellable(prepare).await?;
         let (a37, id) = (&self.shared.cloud, self.id());
-        let mut job = a37.start_job(&id, &format!("exec /root/.t337/tools.sh login {what}")).await?;
+        let mut job = a37.start_job(&id, &format!("exec /root/.a3dock/tools.sh login {what}")).await?;
         let followed = self.cancellable(self.follow_login(&mut job, name, &timeouts)).await;
         // Not after a cold boot meanwhile: its pid may be any process's by then.
         if followed.is_err()
@@ -156,7 +156,7 @@ impl MachineRuntime {
         }
         // What the vendor's CLI printed (its sign-in address among it), and the browser hook:
         // `tools.sh` removes them as it ends, not when stopped.
-        let leftovers = format!("rm -f $HOME/.t337/jobs/{what}.raw $HOME/.t337/jobs/{what}.url $HOME/.t337/jobs/{what}.browser $HOME/.t337/jobs/{what}.in");
+        let leftovers = format!("rm -f $HOME/.a3dock/jobs/{what}.raw $HOME/.a3dock/jobs/{what}.url $HOME/.a3dock/jobs/{what}.browser $HOME/.a3dock/jobs/{what}.in");
         if crate::agent37::shell_quote(what) == what
             && let Err(e) = a37.exec(&id, &leftovers).await
         {
@@ -286,13 +286,13 @@ mod tests {
 
     #[test]
     fn reads_what_a_sign_in_job_says() {
-        assert_eq!(parse("T337_URL https://github.com/login/device"), Some(Said::Url("https://github.com/login/device".into())));
-        assert_eq!(parse("T337_CODE ABCD-1234\r"), Some(Said::Code("ABCD-1234".into())));
-        assert_eq!(parse("T337_CALLBACK 1455"), Some(Said::Callback(1455)));
-        assert_eq!(parse("T337_RELAY 3776"), Some(Said::Relay(3776)));
-        assert_eq!(parse("T337_DONE"), Some(Said::Done));
-        assert_eq!(parse("T337_URL http://insecure.example"), None);
-        assert_eq!(parse("T337_CALLBACK later"), None);
+        assert_eq!(parse("A3DOCK_URL https://github.com/login/device"), Some(Said::Url("https://github.com/login/device".into())));
+        assert_eq!(parse("A3DOCK_CODE ABCD-1234\r"), Some(Said::Code("ABCD-1234".into())));
+        assert_eq!(parse("A3DOCK_CALLBACK 1455"), Some(Said::Callback(1455)));
+        assert_eq!(parse("A3DOCK_RELAY 3776"), Some(Said::Relay(3776)));
+        assert_eq!(parse("A3DOCK_DONE"), Some(Said::Done));
+        assert_eq!(parse("A3DOCK_URL http://insecure.example"), None);
+        assert_eq!(parse("A3DOCK_CALLBACK later"), None);
         assert_eq!(parse("! First copy your one-time code: ABCD-1234"), None);
         assert_eq!(parse(""), None);
     }

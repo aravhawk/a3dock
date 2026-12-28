@@ -1,6 +1,6 @@
-# Contributing to t337
+# Contributing to A3Dock
 
-The [Code of Conduct](CODE_OF_CONDUCT.md) covers all participation. Use [GitHub issues](https://github.com/aravhawk/t337/issues) for bugs and feature requests. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Never open a public issue or pull request for a vulnerability.
+The [Code of Conduct](CODE_OF_CONDUCT.md) covers all participation. Use [GitHub issues](https://github.com/aravhawk/a3dock/issues) for bugs and feature requests. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Never open a public issue or pull request for a vulnerability.
 
 ## Set up
 

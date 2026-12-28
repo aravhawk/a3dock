@@ -3,14 +3,14 @@
 # only: it is never printed, and every response is scrubbed of anything shaped like a key.
 set -euo pipefail
 
-A37_KEY_FILE="${A37_KEY_FILE:-$HOME/.config/t337-dev/agent37_key}"
+A37_KEY_FILE="${A37_KEY_FILE:-$HOME/.config/a3dock-dev/agent37_key}"
 A37_KEY="$(tr -d '\n\r ' <"$A37_KEY_FILE")"
 A37_API=https://api.agent37.com/v1
 A37_EXEC=https://sandbox.agent37.app/v1/instances
 VM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS="$(cd "$VM_DIR/../../src/machine" && pwd)"
 # Every resource a test makes carries this prefix and metadata, so cleanup finds only ours.
-PREFIX="${PREFIX:-t337-dev-p2-}"
+PREFIX="${PREFIX:-a3dock-dev-p2-}"
 STATE="${STATE:-$VM_DIR/.state}"
 mkdir -p "$STATE"
 
@@ -87,7 +87,7 @@ wait_status() {
 create_vm() {
   local name="$PREFIX$1" extra="${2:-{\}}" body id
   body="$(jq -cn --arg n "$name" --argjson x "$extra" '{template: "agent37-ubuntu", type: "vm",
-    resources: {cpu: 2, memory: 4, disk: 10}, region: "us", name: $n, metadata: {app: "t337-dev"},
+    resources: {cpu: 2, memory: 4, disk: 10}, region: "us", name: $n, metadata: {app: "a3dock-dev"},
     auto_sleep: true, idle_timeout_seconds: 300} + $x')"
   id="$(a37 POST /instances "$body" | jq -er .id)"
   echo "$id" >>"$STATE/instances"
@@ -114,9 +114,9 @@ provision() {
     for s in provision.sh boot.sh watchdog.mjs tools.sh; do
       echo "echo $(base64 -w0 <"$SCRIPTS/$s") | base64 -d > \"\$d/$s\""
     done
-    echo "T337_SECRET='$(secret_for "$id")' T337_KEEPALIVE_URL='$keepalive' bash \"\$d/provision.sh\" '$version' ${SLEEP_AFTER:-180} $mint '$name' '$id' ${IDLE_TIMEOUT:-300}"
+    echo "A3DOCK_SECRET='$(secret_for "$id")' A3DOCK_KEEPALIVE_URL='$keepalive' bash \"\$d/provision.sh\" '$version' ${SLEEP_AFTER:-180} $mint '$name' '$id' ${IDLE_TIMEOUT:-300}"
   } >"$f"
-  remote="/tmp/t337-provision-$RANDOM$RANDOM.sh"
+  remote="/tmp/a3dock-provision-$RANDOM$RANDOM.sh"
   upload "$id" "$f" "$remote"
   rm -f "$f"
   ax "$id" "bash $remote"
@@ -125,7 +125,7 @@ provision() {
 # keepalive_port ID: the public port the watchdog pings (POST /instances/{id}/public-ports).
 keepalive_port() {
   local id="$1" url
-  url="$(a37 POST "/instances/$id/public-ports" '{"port":3775,"label":"t337 keepalive"}' | jq -er .url)"
+  url="$(a37 POST "/instances/$id/public-ports" '{"port":3775,"label":"A3Dock keepalive"}' | jq -er .url)"
   echo "$url" >"$STATE/keepalive-$id"
   echo "$url"
 }
