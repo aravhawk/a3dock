@@ -31,7 +31,7 @@ Providers differ in how they preserve a session, allocate resources and report c
 
 ### From GitHub Releases
 
-Download the Apple Silicon `.dmg` from [A3Dock v0.1.0 on GitHub Releases](https://github.com/aravhawk/a3dock/releases/tag/v0.1.0), open it, and drag the signed and notarized app into Applications. Open it from there and look for the menu bar icon.
+Download the Apple Silicon `.dmg` from [A3Dock on GitHub Releases](https://github.com/aravhawk/a3dock/releases/latest), open it, and drag the signed and notarized app into Applications. Open it from there and look for the menu bar icon.
 
 The app checks for updates automatically at startup. Choose **Settings → Check for updates** to check manually. Review the version and release notes, then choose **Install & Relaunch** when ready.
 

@@ -3,6 +3,9 @@
 
 #[path = "tray_accounts.rs"]
 mod accounts;
+#[cfg(any(target_os = "macos", test))]
+#[path = "tray_click.rs"]
+mod tray_click;
 use accounts::init;
 use crate::cloud::{LaunchOptions, ProviderInfo, ProviderRegistry, Profile};
 use crate::fleet::{AccountView, Fleet};
@@ -37,6 +40,8 @@ const TRAY_ICON: &[u8] = if cfg!(target_os = "macos") {
 
 #[derive(Default)]
 struct Ui {
+    #[cfg(target_os = "macos")]
+    tray_click: Mutex<tray_click::TrayClick>,
     fleet: Arc<Fleet>,
     /// The app's MCP server: stopped with the app when the key is forgotten.
     mcp_server: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -256,12 +261,30 @@ struct Anchor {
     cursor: PhysicalPosition<f64>,
 }
 
-fn toggle_panel(handle: &AppHandle, anchor: Option<Anchor>) {
+fn click_panel(handle: &AppHandle, button: MouseButtonState, anchor: Anchor) {
     let Some(panel) = handle.get_webview_window(PANEL) else { return };
-    if panel.is_visible().unwrap_or(false) {
+    #[cfg(target_os = "macos")]
+    let close = {
+        let visible = panel.is_visible().unwrap_or(false);
+        let ui = handle.state::<Ui>();
+        let mut click = ui.tray_click.lock().unwrap();
+        if button == MouseButtonState::Down {
+            click.press(visible, std::time::Instant::now());
+            return;
+        }
+        click.release(visible)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let close = {
+        if button != MouseButtonState::Up {
+            return;
+        }
+        panel.is_visible().unwrap_or(false)
+    };
+    if close {
         let _ = panel.hide();
     } else {
-        open_panel(handle, anchor);
+        open_panel(handle, Some(anchor));
     }
 }
 
@@ -785,20 +808,20 @@ pub fn run() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => toggle_panel(app, None),
+                    "open" => open_panel(app, None),
                     "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
+                        button_state,
                         rect,
                         position,
                         ..
                     } = event
                     {
-                        toggle_panel(tray.app_handle(), Some(Anchor { icon: rect, cursor: position }));
+                        click_panel(tray.app_handle(), button_state, Anchor { icon: rect, cursor: position });
                     }
                 })
                 .build(app)?;
@@ -811,6 +834,10 @@ pub fn run() {
                 let keep_open = std::env::var_os("A3DOCK_KEEP_PANEL_OPEN").is_some();
                 panel.on_window_event(move |e| match e {
                     WindowEvent::Focused(false) if !keep_open && !windowed(&handle) => {
+                        #[cfg(target_os = "macos")]
+                        if hide.is_visible().unwrap_or(false) {
+                            handle.state::<Ui>().tray_click.lock().unwrap().dismissed(std::time::Instant::now());
+                        }
                         let _ = hide.hide();
                     }
                     // The panel lives as long as the app: a close (Alt+F4, Cmd+W) only hides it.
