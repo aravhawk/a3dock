@@ -208,3 +208,44 @@ async fn all_providers_share_setup_login_pause_save_and_cleanup_recovery() -> Re
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn agent37_reconciles_external_deletions_without_losing_other_templates() {
+    use crate::agent37::{Resources, fake::FakeAgent37};
+    let root = Temp(temp_dir("external-delete"));
+    let templates = Templates::load(&root.0).unwrap();
+    let fake = FakeAgent37::start().await;
+    let client = fake.client();
+    let id = fake.add_instance("agent37-ubuntu", Resources { cpu: 2, memory: 4, disk: 10 }, json!({})).id;
+    let mut data = Catalog::default();
+    for name in ["t337-base", "a3dock-base", "portable:tools"] {
+        let portable = name.starts_with("portable:");
+        if !portable {
+            client.snapshot(&id, name, None).await.unwrap();
+        }
+        data.images.push(Image {
+            name: name.into(),
+            reference: name.into(),
+            saved_at: 0,
+            source: None,
+            meter: None,
+            recipe: None,
+            portable,
+        });
+    }
+    data.select("a3dock-base".into()).unwrap();
+    templates.commit(&data).unwrap();
+    client.delete_template("t337-base").await.unwrap();
+    fake.fail_next(axum::http::Method::GET, "/templates/t337-base", 403, "forbidden");
+    assert!(templates.reconcile_agent37(&client).await.is_err());
+    assert!(templates.view() == data);
+    assert!(templates.reconcile_agent37(&client).await.unwrap());
+    data.images.remove(0);
+    assert!(Templates::load(&root.0).unwrap().view() == data);
+    client.delete_template("a3dock-base").await.unwrap();
+    assert!(templates.reconcile_agent37(&client).await.unwrap());
+    let saved = Templates::load(&root.0).unwrap().view();
+    assert!(saved.active.is_empty());
+    assert_eq!(saved.images.len(), 1);
+    assert!(saved.images[0].portable);
+}

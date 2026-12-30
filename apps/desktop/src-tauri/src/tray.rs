@@ -198,7 +198,24 @@ fn update_tray(handle: &AppHandle, state: &UiState) {
     let _ = tray.set_tooltip(Some(tip));
 }
 
+fn refresh_templates(handle: &AppHandle, app: &Arc<App>) {
+    if !app.shared.key_vouched() || app.provider().agent37().is_none() {
+        return;
+    }
+    let handle = handle.clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(client) = app.provider().agent37() else { return };
+        match app.templates.reconcile_agent37(client).await {
+            Ok(true) => emit_state(&handle),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("checking Agent37 templates: {e:#}"),
+        }
+    });
+}
+
 async fn refresh_account(handle: &AppHandle, app: &Arc<App>) {
+    refresh_templates(handle, app);
     let ui = handle.state::<Ui>();
     match app.provider().wallet().await {
         Ok(wallet) if ui.app().is_ok_and(|current| Arc::ptr_eq(&current, app)) => {
@@ -302,6 +319,7 @@ fn open_panel(handle: &AppHandle, anchor: Option<Anchor>) {
     send_state(handle, true);
     if let Ok(app) = handle.state::<Ui>().app() {
         app.want_fresh_costs();
+        refresh_templates(handle, &app);
     }
     let handle = handle.clone();
     tauri::async_runtime::spawn(async move { refresh_mcp(&handle).await });

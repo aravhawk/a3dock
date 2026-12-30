@@ -152,6 +152,7 @@ pub struct Templates {
     cancel: watch::Sender<()>,
     path: PathBuf,
     catalog: Mutex<Catalog>,
+    reconciling: tokio::sync::Mutex<()>,
     working: tokio::sync::Mutex<()>,
     terminal: watch::Sender<()>,
 }
@@ -167,6 +168,7 @@ impl Templates {
         Ok(Self {
             path,
             catalog: Mutex::new(catalog),
+            reconciling: tokio::sync::Mutex::new(()),
             working: tokio::sync::Mutex::new(()),
             terminal: watch::channel(()).0,
             cancel: watch::channel(()).0,
@@ -176,6 +178,36 @@ impl Templates {
 
     pub fn view(&self) -> Catalog {
         self.catalog.lock().unwrap().clone()
+    }
+
+    /// A list can be incomplete. Confirm each omission by name before changing
+    /// the local catalog, and never hold the editor lock across network calls.
+    pub async fn reconcile_agent37(&self, client: &crate::agent37::Client) -> Result<bool> {
+        let Ok(_refresh) = self.reconciling.try_lock() else { return Ok(false) };
+        let before = self.view();
+        if before.images.iter().all(|image| image.portable) {
+            return Ok(false);
+        }
+        let listed = client.templates().await?;
+        let mut missing = Vec::new();
+        for image in &before.images {
+            if !image.portable && !listed.iter().any(|t| t.name == image.reference) && client.template(&image.reference).await?.is_none() {
+                missing.push(image);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        let Ok(_edit) = self.working.try_lock() else { return Ok(false) };
+        let mut current = self.view();
+        current.images.retain(|image| !missing.contains(&image));
+        if missing.iter().any(|image| image.reference == current.active)
+            && !current.images.iter().any(|image| image.reference == current.active)
+        {
+            current.active.clear();
+        }
+        self.commit(&current)?;
+        Ok(true)
     }
 
     pub fn checklist(&self) -> Checklist {
