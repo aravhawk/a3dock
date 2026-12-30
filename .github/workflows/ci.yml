@@ -49,6 +49,9 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
+      - name: Check updater verifier
+        run: cargo check --locked --manifest-path tools/verify-update/Cargo.toml
+
       - name: Check frontend and guest services
         working-directory: apps/desktop
         run: |
