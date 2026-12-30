@@ -62,12 +62,9 @@ keyring = { version = "3", features = ["windows-native"] }
 gdkx11 = "0.19"
 gtk = "0.19"
 
-[dev-dependencies]
-minisign-verify = "0.3"
-
 [profile.release]
-codegen-units = 1
-lto = true
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true

@@ -34,6 +34,16 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
+      # Prime on main so later tags can restore dependencies. Never reuse
+      # the app, signed bundles or credentials from a previous release.
+      - name: Cache release dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: macos-arm64-release-thin-v1
+          workspaces: apps/desktop/src-tauri
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Check release metadata
         run: |
           config=apps/desktop/src-tauri/tauri.conf.json
@@ -93,6 +103,13 @@ jobs:
           args: --target aarch64-apple-darwin --bundles app,dmg
           retryAttempts: 0
 
+      - name: Verify updater signature and version
+        run: |
+          archive="$BUNDLE/macos/A3Dock.app.tar.gz"
+          test -s "$archive"
+          test -s "$archive.sig"
+          cargo run --locked --manifest-path tools/verify-update/Cargo.toml -- "$archive"
+
       - name: Verify the app and notarize the signed disk image
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
@@ -104,10 +121,6 @@ jobs:
           [[ -x "$app/Contents/MacOS/a3dock" ]]
           [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == dev.aravjain.a3dock ]]
           dmg=(dmg/*.dmg)
-          test -s "$app.tar.gz"
-          test -s "$app.tar.gz.sig"
-          cargo run --locked --release --manifest-path "$GITHUB_WORKSPACE/apps/desktop/src-tauri/Cargo.toml" \
-            --target aarch64-apple-darwin --features tauri/custom-protocol --example verify_update -- "$app.tar.gz"
           codesign --verify --deep --strict "$app"
           codesign --verify --strict "$app/Contents/Resources/helpers/modal-client"
           spctl --assess --type execute --verbose "$app"
@@ -125,7 +138,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/signing"
 
       - name: Publish verified assets and updater manifest together
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
