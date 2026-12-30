@@ -18,10 +18,11 @@ export function TemplatesView({ state, onBack, onSync }: { state: UiState; onBac
   const provider = currentProvider(state);
   const { images, active, draft } = state.catalog;
   const [name, setName] = useState("");
-  const [source, setSource] = useState(active);
+  const [selection, setSource] = useState(active);
   const [tools, setTools] = useState(true);
   const [portable, setPortable] = useState(!provider.capabilities.templateBuilder);
   const choices = images.filter((image) => !portable || image.recipe);
+  const source = choices.some((image) => image.reference === selection) ? selection : "";
   const [packages, setPackages] = useState("");
   const [sync, setSync] = useState(false);
   const [forget, setForget] = useState("");

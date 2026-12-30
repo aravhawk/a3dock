@@ -28,9 +28,11 @@ interface Props {
 export function NewMachine({ state, onCreate, onBack }: Props) {
   const provider = currentProvider(state);
   const caps = provider.capabilities;
-  const [source, setSource] = useState(state.catalog.active || (state.template ? "@legacy" : ""));
+  const [selection, setSource] = useState(state.catalog.active || (state.template ? "@legacy" : ""));
   const [custom, setCustom] = useState("");
   const [base, setBase] = useState("");
+  const source = selection === "@custom" || (selection === "@legacy" && state.template)
+    || state.catalog.images.some((i) => i.reference === selection) ? selection : "";
   const portable = state.catalog.images.some((i) => i.reference === source && i.portable);
   const [secrets, setSecrets] = useState("");
   const [gpu, setGpu] = useState("");
