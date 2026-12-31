@@ -264,6 +264,7 @@ pub async fn create(
         created_at: chrono::Utc::now().timestamp(),
         next_due_at: None,
         connect: false,
+        public_url: None,
         from_template: m.template.is_some() || !options.template.is_empty(),
         github: None,
     })

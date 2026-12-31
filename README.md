@@ -10,7 +10,8 @@ A3Dock manages remote [T3 Code](https://t3.codes) machines from the macOS menu b
 - **Reusable setups.** Sign in to Claude, Codex and GitHub, configure SSH and save a private template. Sync the selected tools, packages and optional developer profile to other accounts without changing their defaults.
 - **Credential sync.** Apply a saved profile to selected templates, account defaults or existing machines in one action. Choose API keys, a GitHub token, Git identity, SSH public access and per-machine signing keys.
 - **Terminals and previews.** Open a shell, attach to a named tmux session, run a command, inspect service logs and diagnostics, or open a private dev server in the browser.
-- **Project handoff.** Send a local project, its committed branch and matching `.env` files. Use T3 Connect to reach the machine from a phone or browser.
+- **Project handoff.** Send a local project, its committed branch and matching `.env` files.
+- **Phone and browser access.** On Agent37, pair T3 Code on your phone by QR code at the machine's own public address, with no T3 account. It wakes a sleeping machine. On every provider, T3 Connect works too: A3Dock checks that devices really reach the machine, repairs a tunnel that didn't come back after a wake, and lists devices waiting for approval.
 - **Sleep and capacity.** Choose a work profile, monitor storage, set idle and rate-limit sleep rules, and get a warning if the provider doesn’t confirm a pause. A message in T3 Code wakes a sleeping machine.
 - **Spending controls.** Track daily and monthly costs, check the remaining budget and set limits for each account or machine. The panel distinguishes provider charges, estimates and prepaid balances.
 - **Agent access.** Let local coding agents manage machines through the built-in MCP server. Each request can target a specific provider account.

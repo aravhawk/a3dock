@@ -253,6 +253,16 @@ pub trait CloudProvider: Send + Sync {
     async fn keepalive_url(&self, _id: &str) -> Result<String> {
         Ok(String::new())
     }
+    /// A permanent HTTPS address that reaches `port` on the machine with no provider credential,
+    /// asleep or not, for another device (a phone): made on the first call, the same one after.
+    /// None: the provider has no such address. What listens there must authenticate by itself.
+    async fn public_url(&self, _id: &str, _port: u16) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// Takes that address down. One that is already gone is no error.
+    async fn close_public_url(&self, _id: &str, _port: u16) -> Result<()> {
+        Ok(())
+    }
 
     async fn exec_read(&self, id: &str, command: &str) -> Result<ExecResult> {
         self.exec(id, command).await

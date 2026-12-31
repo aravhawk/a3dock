@@ -667,6 +667,46 @@ async fn turn_on_connect(ui: State<'_, Ui>, connection: String, id: String) -> R
     finished(ui.connected(&connection)?.machine(&id).map_err(err)?.turn_on_connect().await)
 }
 
+/// Restarts T3 there to bring T3 Connect's tunnel back; resolves once other devices reach it.
+#[tauri::command]
+async fn repair_connect(ui: State<'_, Ui>, connection: String, id: String) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.repair_connect().await.map_err(err)
+}
+
+/// Turns T3 Connect off there, keeping its sign-in.
+#[tauri::command]
+async fn turn_off_connect(ui: State<'_, Ui>, connection: String, id: String) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.turn_off_connect().await.map_err(err)
+}
+
+/// T3 Connect there, checked now, with the devices waiting for approval. Never wakes it.
+#[tauri::command]
+async fn connect_status(
+    ui: State<'_, Ui>,
+    connection: String,
+    id: String,
+) -> Res<crate::machine::connect::ConnectStatus> {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.connect_status().await.map_err(err)
+}
+
+#[tauri::command]
+async fn approve_connect_device(ui: State<'_, Ui>, connection: String, id: String, code: String) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.approve_connect_device(&code).await.map_err(err)
+}
+
+/// Opens the machine's direct link if needed and makes a one-time pairing code for another
+/// device. Wakes the machine.
+#[tauri::command]
+async fn pair_device(ui: State<'_, Ui>, connection: String, id: String) -> Res<crate::machine::direct::DevicePairing> {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.pair_device().await.map_err(err)
+}
+
+/// Takes the machine's public address down.
+#[tauri::command]
+async fn close_direct_link(ui: State<'_, Ui>, connection: String, id: String) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.close_direct_link().await.map_err(err)
+}
+
 /// Ends the sign-in running there: its command resolves false.
 #[tauri::command]
 fn cancel_login(ui: State<'_, Ui>, connection: String, id: String) -> Res {
@@ -804,6 +844,12 @@ pub fn run() {
             discard_base_env,
             delete_template,
             turn_on_connect,
+            repair_connect,
+            turn_off_connect,
+            connect_status,
+            approve_connect_device,
+            pair_device,
+            close_direct_link,
             cancel_login,
             get_machine_details,
             latest_thread,
