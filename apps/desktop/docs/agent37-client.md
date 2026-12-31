@@ -131,7 +131,8 @@ All calls are cancellation-safe: dropping one mid-flight changes nothing on this
     and $22.00 for large, awake around the clock.
   - Storage: `disk_monthly(gb)` and `disk_hourly(gb)` at $0.08/GB-month, and
     `snapshot_monthly(bytes)` at the same rate.
-  - `usd(micros)` converts usage figures to dollars. `DEFAULT_DISK_GB = 10`.
+  - `usd(micros)` converts usage figures to dollars. Each size has `disk_gb` (small 10, large 20) and
+    `max_disk_gb` (30, 60). `DEFAULT_DISK_GB = 10`, the small size's.
 
 ### Errors
 

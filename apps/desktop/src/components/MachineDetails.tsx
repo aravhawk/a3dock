@@ -179,6 +179,8 @@ function Glance({ m, state, d }: { m: MachineView; state: UiState; d: Details | 
         {!currentProvider(state).capabilities.estimatedCost && <Stat label="Awake today" value={m.monthCost == null ? "—" : d && duration(d.awakeSecsToday)} />}
       </div>}
       {m.state !== "missing" && <DiskMeter m={m} perGb={state.diskMonthlyPerGb} />}
+      {m.disk?.resizable && m.disk.sizeGb < m.disk.maxGb && m.state !== "missing" ?
+        <AddDisk key={m.id} m={m} size={m.disk.sizeGb} max={m.disk.maxGb} perGb={state.diskMonthlyPerGb} /> : null}
       <p className="hint glance-charge">{currentProvider(state).idleCost}</p>
       {m.dataDiskGib && m.state !== "missing" ?
         <DataDisk key={m.id} m={m} current={m.dataDiskGib} /> : null}
@@ -216,6 +218,55 @@ function DataDisk({ m, current }: { m: MachineView; current: number }) {
           placeholder="New size (GiB)" value={size} disabled={busy} onChange={(e) => setSize(e.target.value)} />
         <Button variant="outline" size="compact" disabled={busy || !valid}>{busy ? "Growing…" : "Grow disk"}</Button>
       </form> : <p className="hint">A running machine with no billing warnings is required.</p>)}
+      {error && <p role="alert" className="hint is-error">{error}</p>}
+    </details>
+  );
+}
+
+function addDiskHint(m: MachineView): string {
+  if (m.state === "asleep") return "Wakes the machine and restarts it to apply.";
+  if (m.state === "working" || m.waiting) return "Restarts the machine once agents finish, never mid-turn.";
+  return "Restarts the machine to apply.";
+}
+
+/** More space on the home disk, in GB on top of what it has. It reboots once idle. */
+function AddDisk({ m, size, max, perGb }: { m: MachineView; size: number; max: number; perGb: number | null }) {
+  const call = useAccountCall();
+  const [add, setAdd] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const room = max - size;
+  const gbToAdd = Number(add);
+  const valid = Number.isInteger(gbToAdd) && gbToAdd >= 1 && gbToAdd <= room;
+  const enabled = (m.state === "idle" || m.state === "working" || m.state === "asleep") && !m.budgetWarning && !m.sleepWarning;
+  const wanted = m.disk?.wantedGb;
+
+  return (
+    <details className="glance-charge data-disk">
+      <summary>Add disk space</summary>
+      <p className="hint">
+        Up to {gb(max)} GB in all for a {m.size} machine. {addDiskHint(m)} Disks can’t shrink.
+        {perGb != null && valid && ` Adds ${money(gbToAdd * perGb)} a month, including sleep.`}
+      </p>
+      {wanted ? <p className="hint" role="status">Growing to {gb(wanted)} GB once the machine is idle.</p> : null}
+      {enabled ? <form className="foot-row" onSubmit={async (event) => {
+        event.preventDefault();
+        if (!valid || busy) return;
+        setBusy(true);
+        setError("");
+        try {
+          await call("resize_disk", { id: m.id, gb: size + gbToAdd });
+          setAdd("");
+        } catch (e) {
+          setError(errorText(e));
+        } finally {
+          setBusy(false);
+        }
+      }}>
+        <Input nativeInput size="compact" type="number" min={1} max={room} required step={1} aria-label="GB to add"
+          placeholder={`GB to add (up to ${room})`} value={add} disabled={busy} onChange={(e) => setAdd(e.target.value)} />
+        <Button variant="outline" size="compact" disabled={busy || !valid}>{busy ? "Adding…" : valid ? `Add ${gbToAdd} GB` : "Add space"}</Button>
+      </form> : <p className="hint">{m.budgetWarning || m.sleepWarning ? "Resolve the billing warning first." : "Available once the machine is awake or asleep."}</p>}
       {error && <p role="alert" className="hint is-error">{error}</p>}
     </details>
   );

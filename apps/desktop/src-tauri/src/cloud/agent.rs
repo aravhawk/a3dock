@@ -222,7 +222,7 @@ mod tests {
         let v = serde_json::to_value(new_instance(&m).unwrap()).unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"template":"agent37-ubuntu","type":"vm","resources":{"cpu":4,"memory":8,"disk":10},
+            serde_json::json!({"template":"agent37-ubuntu","type":"vm","resources":{"cpu":4,"memory":8,"disk":20},
                 "region":"us","name":"A3Dock: dev","metadata":{"app":"a3dock","machine":"tag1"},
                 "auto_sleep":true,"idle_timeout_seconds":300,"auto_wake":true})
         );
@@ -233,6 +233,8 @@ mod tests {
         assert_eq!(v["template"], "a3dock-base-2");
         assert_eq!(v["resources"], serde_json::json!({"cpu":2,"memory":4,"disk":12}));
         assert!(v.get("type").is_none());
+        let v = serde_json::to_value(new_instance(&NewMachine { template: Some(&t), ..m }).unwrap()).unwrap();
+        assert_eq!(v["resources"], serde_json::json!({"cpu":4,"memory":8,"disk":20}), "a large machine's disk is bigger");
         assert!(new_instance(&NewMachine { size: "default", ..m }).is_err());
     }
 }

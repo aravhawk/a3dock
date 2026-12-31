@@ -1,8 +1,8 @@
 //! Launch profiles and usage units shared by the provider adapters.
 use super::Resources;
 
-/// The disk A3Dock gives a new machine, in GB.
-pub const DEFAULT_DISK_GB: u32 = 10;
+/// The disk A3Dock gives a new small machine, in GB.
+pub const DEFAULT_DISK_GB: u32 = SMALL.disk_gb;
 
 /// A machine size A3Dock offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -11,11 +11,16 @@ pub struct Size {
     pub id: &'static str,
     pub cpu: u32,
     pub memory_gb: u32,
+    /// The disk a new machine of this size gets, in GB.
+    pub disk_gb: u32,
+    /// The most its disk grows to, on its own or when the user adds space, in GB.
+    pub max_disk_gb: u32,
     pub spec: &'static str,
 }
 
-pub const SMALL: Size = Size { id: "small", cpu: 2, memory_gb: 4, spec: "2 vCPU · 4 GB" };
-pub const LARGE: Size = Size { id: "large", cpu: 4, memory_gb: 8, spec: "4 vCPU · 8 GB" };
+pub const SMALL: Size = Size { id: "small", cpu: 2, memory_gb: 4, disk_gb: 10, max_disk_gb: 30, spec: "2 vCPU · 4 GB" };
+/// Twice the small size in every dimension.
+pub const LARGE: Size = Size { id: "large", cpu: 4, memory_gb: 8, disk_gb: 20, max_disk_gb: 60, spec: "4 vCPU · 8 GB" };
 pub const SIZES: &[Size] = &[SMALL, LARGE];
 
 impl Size {

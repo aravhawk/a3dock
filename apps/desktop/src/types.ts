@@ -58,12 +58,15 @@ export interface MachineView {
 
 /**
  * The machine's billed disk (its home folder). A3Dock grows it on its own, only while the machine
- * is idle, by DISK_STEP_GB up to maxGb, once it is over 80% full.
+ * is idle, by DISK_STEP_GB up to maxGb, once it is over 80% full. The user can add space too
+ * (resize_disk), and a machine moved onto a larger size gets at least that size's disk.
  */
 export interface DiskView {
   usedGb: number;
   sizeGb: number;
-  maxGb: number; // 30
+  maxGb: number; // 30 small, 60 large, or sizeGb if more
+  resizable: boolean; // A3Dock sizes this disk: the user can add space up to maxGb
+  wantedGb: number | null; // the size the user asked for, until the machine is idle long enough to grow onto it
   /**
    * nearlyFull: over 95% while it's in use: A3Dock grows it (a reboot) only once nobody is using it.
    * atMax: at maxGb and over 80% full: it can't grow any further.
@@ -147,6 +150,7 @@ export interface Size {
   id: SizeId;
   spec: string; // "2 vCPU · 4 GB"
   hourly: number | null; // published compute price, when the adapter has one
+  diskGb: number | null; // the disk a new machine of this size gets, where the provider makes the disk asked for
 }
 
 export type McpClient = "claudeCode" | "codex";
@@ -252,6 +256,7 @@ export interface Commands {
   delete_machine: [{ id: string; discard?: boolean }, void];
   resize_machine: [{ id: string; size: SizeId }, void];
   grow_disk: [{ id: string; gib: number }, void];
+  resize_disk: [{ id: string; gb: number }, void]; // the home disk, gb in all: grows once idle, waking it first if asleep; never shrinks
   keep_awake: [{ id: string; minutes: number | null }, void]; // null: until stopped; 0: stop
   sign_in_agent: [{ id: string; instanceId: string }, boolean]; // false: cancelled
   sign_in_github: [{ id: string }, boolean]; // `gh auth login` on that machine; false: cancelled

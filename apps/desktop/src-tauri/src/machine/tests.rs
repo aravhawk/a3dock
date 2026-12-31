@@ -272,6 +272,7 @@ pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str,
         from_template: false,
         size_selected: true,
         github: None,
+        wanted_disk_gb: None,
     };
     let machine = Arc::new(MachineRuntime::new(shared, record, dir.join("machine")));
     machine.observe(fake.instance(&instance.id).as_ref());
@@ -597,7 +598,7 @@ async fn resizing_wakes_a_sleeping_machine_first() {
     let id = h.machine.id();
     assert!(at(&format!("{id}/start")) < at(&format!("{id}/resize")));
     let resources = h.fake.instance(&id).unwrap().resources;
-    assert_eq!((resources.cpu, resources.memory), (4, 8));
+    assert_eq!((resources.cpu, resources.memory, resources.disk), (4, 8, 20), "with a large machine's disk");
     assert_eq!(h.machine.record().size, "large");
     assert_eq!(h.machine.power(), Power::Running);
     assert!(h.machine.resizing().is_none());
@@ -636,6 +637,40 @@ async fn a_resize_waits_for_an_idle_machine() {
     h.machine.maintain(&serde_json::from_value(status("active", false)).unwrap()).await;
     assert!(h.called("resize"));
     assert_eq!(h.fake.instance(&h.machine.id()).unwrap().resources.cpu, 4);
+}
+
+/// The user adds disk space: a working machine is moved onto it once idle, even with someone
+/// around, and never past its size's maximum or below its disk now.
+#[tokio::test]
+async fn added_disk_space_waits_for_an_idle_machine() {
+    let h = harness("resize-disk", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let id = h.machine.id();
+    let shrink = h.machine.resize_disk(10).await.unwrap_err().to_string();
+    assert_eq!(shrink, "Choose more than the current 10 GB. Disks can't shrink.");
+    let past = h.machine.resize_disk(31).await.unwrap_err().to_string();
+    assert_eq!(past, "A small machine's disk goes up to 30 GB.");
+    assert!(h.machine.record().wanted_disk_gb.is_none());
+
+    h.set_status(status("active", true));
+    h.machine.resize_disk(22).await.unwrap();
+    assert!(!h.called("resize"), "not mid-turn");
+    assert_eq!(h.machine.record().wanted_disk_gb, Some(22));
+    h.machine.disk.lock().unwrap().usage = serde_json::from_value::<WatchdogStatus>(with_disk(status("active", true), 3, 10)).unwrap().disk;
+    let view = h.machine.disk_view().unwrap();
+    assert_eq!((view.size_gb, view.max_gb, view.resizable, view.wanted_gb), (10, 30, true, Some(22)));
+
+    // Idle, though someone was just around: it grows anyway, as the user asked.
+    h.set_status(status("active", false));
+    h.machine.maintain(&serde_json::from_value(status("active", false)).unwrap()).await;
+    assert_eq!(h.fake.instance(&id).unwrap().resources.disk, 22);
+    assert_eq!(h.machine.power(), Power::Running);
+    assert!(h.machine.disk_view().is_none_or(|v| v.wanted_gb.is_none()));
+
+    // Large: twice the cap.
+    h.machine.resize("large").await.unwrap();
+    assert_eq!(h.fake.instance(&id).unwrap().resources.disk, 22, "already more than a large machine's 20 GB");
+    h.machine.resize_disk(60).await.unwrap();
+    assert_eq!(h.fake.instance(&id).unwrap().resources.disk, 60);
 }
 
 /// Agent37 refuses the resize (the workspace's memory limit): the machine stays as it is, the
