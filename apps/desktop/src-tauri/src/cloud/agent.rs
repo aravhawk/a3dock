@@ -99,6 +99,25 @@ impl CloudProvider for Native {
             Err(e) => Err(e.context("opening the machine's keepalive port")),
         }
     }
+    /// A public port with a random slug: unguessable, unlike a prefix. Agent37's edge wakes a
+    /// sleeping instance for a request to it.
+    async fn public_url(&self, id: &str, port: u16) -> Result<Option<String>> {
+        let label = format!("{} other devices", crate::branding::NAME);
+        match self.create_public_port(id, port, Some(&label)).await {
+            Ok(p) => Ok(Some(p.url)),
+            Err(e) if agent37::is_code(&e, "public_port_exists") => self
+                .public_ports(id)
+                .await?
+                .into_iter()
+                .find(|p| p.port == port)
+                .map(|p| Some(p.url))
+                .context("The provider did not return the existing public port."),
+            Err(e) => Err(e.context("opening the machine's public address")),
+        }
+    }
+    async fn close_public_url(&self, id: &str, port: u16) -> Result<()> {
+        self.delete_public_port(id, port).await
+    }
 
     async fn restore_access(&self) -> Result<()> {
         if let KeyCheck::Rejected(why) = self.check_key().await {

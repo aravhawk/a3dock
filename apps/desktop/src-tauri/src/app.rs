@@ -148,6 +148,10 @@ pub struct MachineView {
     pub waiting: bool,
     /// T3 Connect is on: other devices reach it with the user's T3 account.
     pub connect: bool,
+    /// Why other devices can't reach it through T3 Connect, as last checked while it ran.
+    pub connect_problem: Option<String>,
+    /// Its direct link is open: other devices pair with it at its public address.
+    pub direct_link: bool,
     pub disk: Option<DiskView>,
     /// gh is signed in there; none while unknown.
     pub github: Option<bool>,
@@ -1104,6 +1108,8 @@ impl App {
                 keep_awake_forever: false,
                 waiting: false,
                 connect: false,
+                connect_problem: None,
+                direct_link: false,
                 disk: None,
                 github: None,
                 from_template: false,
@@ -1557,6 +1563,8 @@ fn view(m: &MachineRuntime) -> MachineView {
         keep_awake_forever: running_watchdog.is_some_and(|w| w.keep_awake_forever),
         waiting: running_watchdog.is_some_and(|w| w.waiting_threads > 0),
         connect: r.connect,
+        connect_problem: m.connect_problem().filter(|_| r.connect),
+        direct_link: r.public_url.is_some(),
         disk: m.disk_view(),
         github: r.github,
         from_template: r.from_template,

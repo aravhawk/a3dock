@@ -28,6 +28,9 @@ pub(crate) struct Stand {
     pub sockets_opened: u32,
     /// Created when the sign-in callback arrives.
     pub called: Option<PathBuf>,
+    /// T3 Connect's link state, and what its reachability check says.
+    pub connect: Value,
+    pub reach: Value,
 }
 
 pub(crate) type Stage = Arc<Mutex<Stand>>;
@@ -59,6 +62,8 @@ pub(crate) async fn serve_stand() -> (String, Stage) {
         sockets: 0,
         sockets_opened: 0,
         called: None,
+        connect: json!({}),
+        reach: json!({}),
     }));
     let (ws_stage, any_stage) = (stage.clone(), stage.clone());
     let app = axum::Router::new()
@@ -108,7 +113,8 @@ async fn answer(stage: Stage, req: Request) -> Response {
         "/.well-known/t3/environment" => json(json!({ "environmentId": "env" })),
         "/api/auth/session" => json(json!({})),
         "/api/orchestration/shell" => json(json!({ "snapshotSequence": s.sequence, "threads": [], "projects": [] })),
-        "/api/connect/link-state" => json(json!({})),
+        "/api/connect/link-state" => json(s.connect.clone()),
+        "/api/connect/reachability" => json(s.reach.clone()),
         "/callback" => {
             if let Some(path) = &s.called {
                 let _ = std::fs::write(path, "");
@@ -262,6 +268,7 @@ pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str,
         created_at: 0,
         next_due_at: None,
         connect: false,
+        public_url: None,
         from_template: false,
         size_selected: true,
         github: None,
@@ -930,4 +937,144 @@ async fn a_cancelled_sign_in_stops_its_job() {
     assert!(h.ran("/proc/sys/kernel/random/boot_id"), "only in the boot it started in");
     assert!(h.ran("rm -f $HOME/.a3dock/jobs/"), "its files went");
     assert!(h.ran("jobs/gh.raw"), "the CLI's output too");
+}
+
+/// What `t3 auth pairing create --json --base-url <origin>` prints on the machine.
+fn script_pairing(h: &Harness) {
+    h.fake.on_exec(|_, cmd, _| {
+        let origin = cmd.strip_prefix("HOME=/root /root/.local/bin/t3 auth pairing create ")?.rsplit(' ').next()?.to_owned();
+        let stdout = json!({"credential": "TOKEN", "expiresAt": "2030-01-01T00:00:00.000Z", "pairUrl": format!("{origin}/pair#token=TOKEN")});
+        Some(ExecReply::Done(ExecResult { exit_code: Some(0), stdout: stdout.to_string(), ..Default::default() }))
+    });
+}
+
+/// Another device pairs at the machine's own public address: made once, kept on the record,
+/// each pairing a new one-time code; turning it off takes the address down.
+#[tokio::test]
+async fn the_direct_link_pairs_another_device_at_a_public_address() {
+    let h = harness("direct", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    script_pairing(&h);
+    let id = h.machine.id();
+    let first = h.machine.pair_device().await.unwrap();
+    let ports = h.fake.instance(&id).unwrap().public_ports;
+    let t3: Vec<_> = ports.iter().filter(|p| p.port == provision::T3_PORT).collect();
+    assert_eq!(t3.len(), 1);
+    assert_eq!(h.machine.record().public_url.as_deref(), Some(t3[0].url.as_str()));
+    assert_eq!(first.pairing_url, format!("{}/pair#token=TOKEN", t3[0].url));
+    assert!(first.app_link.starts_with("t3code://pair?pairingUrl=https%3A%2F%2F"));
+    assert_eq!(first.qr.modules.len(), first.qr.size * first.qr.size);
+
+    let again = h.machine.pair_device().await.unwrap();
+    assert_eq!(again.pairing_url, first.pairing_url, "the same address");
+    assert_eq!(h.fake.instance(&id).unwrap().public_ports.iter().filter(|p| p.port == provision::T3_PORT).count(), 1);
+
+    h.machine.close_direct_link().await.unwrap();
+    assert!(h.fake.instance(&id).unwrap().public_ports.iter().all(|p| p.port != provision::T3_PORT));
+    assert_eq!(h.machine.record().public_url, None);
+    h.machine.close_direct_link().await.unwrap();
+}
+
+/// Removed in the provider's dashboard, the address is made again on the next pairing.
+#[tokio::test]
+async fn a_direct_link_removed_elsewhere_is_made_again() {
+    let h = harness("direct-gone", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    script_pairing(&h);
+    let id = h.machine.id();
+    h.machine.pair_device().await.unwrap();
+    let old = h.machine.record().public_url.unwrap();
+    h.machine.shared.cloud.agent37().unwrap().delete_public_port(&id, provision::T3_PORT).await.unwrap();
+    let pairing = h.machine.pair_device().await.unwrap();
+    let new = h.machine.record().public_url.unwrap();
+    assert_ne!(new, old);
+    assert!(pairing.pairing_url.starts_with(&new));
+}
+
+/// A sign-in page the browser didn't show stays on the sign-in, to open again.
+#[tokio::test]
+async fn a_sign_in_keeps_its_page() {
+    let h = harness("login-url", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let tools = fake_tools(
+        &h.dir,
+        "echo 'A3DOCK_URL https://github.com/login/device?t=keeps-page'; echo 'A3DOCK_CODE WXYZ-9876'; sleep 1; echo A3DOCK_DONE",
+    );
+    script_logins(&h, tools);
+    let m = h.machine.clone();
+    let seen = tokio::spawn(async move {
+        loop {
+            if let Some(url) = m.login_view().and_then(|l| l.url) {
+                return url;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    h.machine.sign_in_github().await.unwrap();
+    assert_eq!(seen.await.unwrap(), "https://github.com/login/device?t=keeps-page");
+}
+
+fn connect_on(h: &Harness, reach: Value) {
+    let mut s = h.stage.lock().unwrap();
+    s.connect = json!({"linked": true, "managedTunnelActive": true});
+    s.reach = reach;
+}
+
+fn script_t3_restart(h: &Harness, after: Value) {
+    let (stage, ran) = (h.stage.clone(), h.ran.clone());
+    h.fake.on_exec(move |_, cmd, _| {
+        (cmd == "/root/.a3dock/boot.sh restart-t3").then(|| {
+            ran.lock().unwrap().push(cmd.to_owned());
+            stage.lock().unwrap().reach = after.clone();
+            ExecReply::Done(ExecResult { exit_code: Some(0), ..Default::default() })
+        })
+    });
+}
+
+/// T3 Connect's tunnel didn't come back with the machine: T3 is restarted, which brings it back.
+#[tokio::test]
+async fn a_t3_connect_tunnel_down_after_a_wake_is_repaired() {
+    let h = harness("connect-repair", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    connect_on(&h, json!({"status": "unreachable", "cause": "connector_not_running", "reason": "The tunnel is offline"}));
+    script_t3_restart(&h, json!({"status": "reachable"}));
+    h.machine.refresh_connect().await;
+    assert!(h.ran("/root/.a3dock/boot.sh restart-t3"));
+    assert!(h.machine.record().connect);
+    assert_eq!(h.machine.connect_problem(), None);
+}
+
+/// Not while an agent works: the restart would stop it. The problem shows instead.
+#[tokio::test]
+async fn a_t3_connect_repair_waits_for_the_agent() {
+    let h = harness("connect-busy", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    connect_on(&h, json!({"status": "unreachable", "cause": "connector_not_running", "reason": "The tunnel is offline"}));
+    h.set_status(status("active", true));
+    h.machine.refresh_connect().await;
+    assert!(!h.ran("restart-t3"));
+    assert_eq!(h.machine.connect_problem().as_deref(), Some("The tunnel is offline"));
+}
+
+/// What a restart can't fix (DNS) is shown, with no restart; a device waiting for approval is
+/// listed with its code.
+#[tokio::test]
+async fn t3_connect_status_shows_what_is_wrong_and_who_waits() {
+    let h = harness("connect-status", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    connect_on(&h, json!({"status": "unreachable", "cause": "dns_failed", "reason": "The address does not resolve"}));
+    h.fake.on_exec(|_, cmd, _| {
+        (cmd == "HOME=/root /root/.local/bin/t3 auth connect-device list --json").then(|| {
+            let stdout = json!({"waiting": [{"verificationCode": "K7QM-2XFD", "client": {"os": "iOS"}}], "trusted": []});
+            ExecReply::Done(ExecResult { exit_code: Some(0), stdout: stdout.to_string(), ..Default::default() })
+        })
+    });
+    h.machine.refresh_connect().await;
+    assert!(!h.ran("restart-t3"));
+    h.machine.refresh_power().await.unwrap();
+    let status = h.machine.connect_status().await.unwrap();
+    assert!(status.on);
+    assert_eq!(status.reachable, Some(false));
+    assert_eq!(status.problem.as_deref(), Some("The address does not resolve"));
+    assert_eq!(status.waiting.len(), 1);
+    assert_eq!(status.waiting[0].code, "K7QM-2XFD");
+
+    // Turned off on the machine: read as off, nothing to show.
+    h.stage.lock().unwrap().connect = json!({"linked": false});
+    assert_eq!(h.machine.connect_status().await.unwrap(), connect::ConnectStatus::default());
+    assert!(!h.machine.record().connect);
 }

@@ -43,6 +43,10 @@ pub struct Machine {
     /// T3 Connect is on there: other devices reach it with the user's T3 account.
     #[serde(default)]
     pub connect: bool,
+    /// The machine's permanent public address for T3, while its direct link is on: other
+    /// devices pair with it there. The provider's, made on demand (`CloudProvider::public_url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     /// Made from the user's base env template.
     #[serde(default)]
     pub from_template: bool,

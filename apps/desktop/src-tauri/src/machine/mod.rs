@@ -2,7 +2,8 @@
 //! capturing its final state as it drains, and putting it to sleep once drained.
 
 mod capture;
-mod connect;
+pub mod connect;
+pub mod direct;
 mod link;
 pub mod login;
 mod handoff;
@@ -376,6 +377,8 @@ pub struct MachineRuntime {
     adding: Mutex<Vec<projects::MachineProject>>,
     /// The browser sign-in A3Dock runs there.
     login: Mutex<Option<login::Login>>,
+    /// Why other devices can't reach it through T3 Connect, as last checked.
+    connect_problem: Mutex<Option<String>>,
 }
 
 impl MachineRuntime {
@@ -413,6 +416,7 @@ impl MachineRuntime {
             projects: Mutex::new(Vec::new()),
             adding: Mutex::new(Vec::new()),
             login: Mutex::new(None),
+            connect_problem: Mutex::new(None),
         };
         if let Some(shell) = shell {
             this.set_projects_from(&shell);
@@ -1571,8 +1575,9 @@ impl MachineRuntime {
                         }
                         if came_up {
                             this.refresh_projects().await;
-                            this.refresh_connect().await;
                             this.refresh_github().await;
+                            // Last: it gives the tunnel time to come back, and may restart T3.
+                            this.refresh_connect().await;
                         }
                     });
                 }

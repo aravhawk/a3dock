@@ -26,6 +26,9 @@ pub struct LoginView {
     pub step: LoginStep,
     /// The device code to type into the page, when the tool shows one.
     pub code: Option<String>,
+    /// The sign-in page, once it is open: to open it again when the browser tab was missed or
+    /// closed.
+    pub url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -113,6 +116,7 @@ impl MachineRuntime {
                     name: name.to_owned(),
                     step: LoginStep::Waking,
                     code: None,
+                    url: None,
                 },
                 cancel: Arc::new(Notify::new()),
             });
@@ -266,9 +270,15 @@ impl MachineRuntime {
         }
     }
 
-    /// Opens the sign-in's page here: the user takes it from there.
+    /// Opens the sign-in's page here: the user takes it from there. Kept on the sign-in, so a
+    /// page the browser didn't show (or a tab closed too soon) can be opened again.
     fn open_login_page(&self, url: &str) -> Result<()> {
-        crate::app::open_web_page(url)?;
+        if let Some(login) = self.login.lock().unwrap().as_mut() {
+            login.view.url = Some(url.to_owned());
+        }
+        if let Err(e) = crate::app::open_web_page(url) {
+            tracing::warn!("opening the sign-in page: {e:#}");
+        }
         self.set_login_step(LoginStep::Browser);
         Ok(())
     }

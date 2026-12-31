@@ -49,6 +49,8 @@ export interface MachineView {
   keepAwakeForever: boolean; // kept awake until someone stops it: no auto sleep
   waiting: boolean; // an agent there waits on the user: a resize waits until it next goes idle
   connect: boolean; // T3 Connect is on: the user's other devices reach it with their T3 account
+  connectProblem: string | null; // why other devices can't reach it through T3 Connect, as last checked; null when fine or unknown
+  directLink: boolean; // its direct link is open: other devices pair with it at its public address (providers with `publicUrl`)
   disk: DiskView | null; // null while unknown
   github: boolean | null; // `gh` is signed in there; null while unknown
   fromTemplate: boolean; // created from the user's base env template
@@ -90,6 +92,24 @@ export interface MachineLogin {
   step: "waking" | "starting" | "browser" | "finishing";
   /** the device code to type into the page, when the tool shows one (`gh auth login` does) */
   code?: string | null;
+  /** the sign-in page once it is open, to open again when the browser tab was missed */
+  url?: string | null;
+}
+
+/** T3 Connect on a running machine, checked now (`connect_status`). */
+export interface ConnectStatus {
+  on: boolean;
+  reachable: boolean | null; // other devices reach it now; null while off or when its T3 can't tell
+  problem: string | null; // why they don't, in T3's words
+  waiting: { code: string; client: string }[]; // devices T3 Connect holds until approved here
+}
+
+/** A one-time pairing for another device at the machine's public address (`pair_device`). */
+export interface DevicePairing {
+  pairingUrl: string; // https://…/pair#token=…: what the phone scans or opens
+  appLink: string; // t3code://pair?pairingUrl=…
+  expiresAt: string; // ISO 8601; the code works once, until then
+  qr: { size: number; modules: string }; // size × size modules, row by row, "1" dark
 }
 
 export interface MachineProject {
@@ -236,6 +256,12 @@ export interface Commands {
   sign_in_agent: [{ id: string; instanceId: string }, boolean]; // false: cancelled
   sign_in_github: [{ id: string }, boolean]; // `gh auth login` on that machine; false: cancelled
   turn_on_connect: [{ id: string }, boolean]; // resolves once reachable, after the browser sign-in; false: cancelled
+  repair_connect: [{ id: string }, void]; // restarts T3 there to bring the tunnel back; resolves once reachable
+  turn_off_connect: [{ id: string }, void]; // keeps the sign-in: turning it on again needs no browser
+  connect_status: [{ id: string }, ConnectStatus]; // never wakes it: rejects while it isn't running
+  approve_connect_device: [{ id: string; code: string }, void];
+  pair_device: [{ id: string }, DevicePairing]; // wakes it; opens the direct link if needed
+  close_direct_link: [{ id: string }, void]; // takes the public address down; needs no wake
   cancel_login: [{ id: string }, void];
   /** Opens an authenticated browser terminal. */
   open_terminal: [{ id: string; request?: TerminalRequest }, void];

@@ -4,11 +4,11 @@ import { Badge } from "./ui/badge";
 import { Switch } from "./ui/switch";
 import { SizePicker } from "./SizePicker";
 import { TerminalPanel } from "./TerminalPanel";
-import { costSource, currentProvider, sizeSpec, sizingHint } from "../cloud";
+import { capabilities, costSource, currentProvider, sizeSpec, sizingHint } from "../cloud";
 import { PortPreviews } from "./PortPreviews";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useAccountCall, errorText, useMachineDetails, useLatestThread } from "../api";
-import type { MachineDetails as Details, LocalProject, MachineLogin, MachineView, UiState } from "../types";
+import type { ConnectStatus, DevicePairing, MachineDetails as Details, LocalProject, MachineLogin, MachineView, UiState } from "../types";
 import {
   ACTIONS,
   autoSleep,
@@ -95,7 +95,7 @@ export function MachineDetails({
         {gone ? null : (
           <>
             <SignIns m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
-            <Connect m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
+            <OtherDevices m={m} busy={busy} onLogin={onLogin} onCancelLogin={onCancelLogin} />
           </>
         )}
         <Projects m={m} pickProject={pickProject} onAddProject={onAddProject} />
@@ -471,31 +471,191 @@ function SignIns({ m, busy, onLogin, onCancelLogin }: LoginProps) {
   );
 }
 
-/** T3 Connect: the user's phone or a browser reach the machine with their T3 account. */
-function Connect({ m, busy, onLogin, onCancelLogin }: LoginProps) {
+/** The user's phone or a browser: a direct link where the provider gives a public address, and T3 Connect. */
+function OtherDevices(props: LoginProps) {
   return (
     <Section title="Other devices">
-      <div className="line">
+      {capabilities(props.m).publicUrl ? <DirectLink m={props.m} busy={props.busy} /> : null}
+      <Connect {...props} />
+    </Section>
+  );
+}
+
+/**
+ * Another device pairs with T3 on the machine at its permanent public address: no T3 account, and
+ * a request there wakes the machine. Each pairing is a new one-time code.
+ */
+function DirectLink({ m, busy }: { m: MachineView; busy: boolean }) {
+  const call = useAccountCall();
+  const [pairing, setPairing] = useState<DevicePairing | null>(null);
+  const [working, setWorking] = useState<"pair" | "close" | null>(null);
+  const [error, setError] = useState("");
+  const [closeArmed, armClose] = useArmed();
+  const left = useSecsLeft(pairing ? Date.parse(pairing.expiresAt) : null);
+  const run = async (what: "pair" | "close") => {
+    setWorking(what);
+    setError("");
+    try {
+      if (what === "pair") setPairing(await call("pair_device", { id: m.id }));
+      else {
+        await call("close_direct_link", { id: m.id });
+        setPairing(null);
+      }
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setWorking(null);
+    }
+  };
+  const disabled = busy || working !== null;
+  return (
+    <div className="line is-stacked direct-link">
+      <div className="summary-line">
+        <span className="line-text">
+          <span className="line-title">Direct link</span>
+          <span className="hint">
+            {m.directLink ? "On · works while it sleeps: opening it wakes the machine" : "Pair T3 Code on your phone with a QR code. No T3 account needed."}
+          </span>
+        </span>
+        <Button variant="outline" size="compact" disabled={disabled} onClick={() => void run("pair")}>
+          {working === "pair" && <Spinner />}
+          {working === "pair" ? (m.state === "asleep" ? "Waking…" : "Making a code…") : pairing ? "New code" : "Pair a device"}
+        </Button>
+      </div>
+      {pairing && left > 0 ? <PairingCode pairing={pairing} secsLeft={left} /> : null}
+      {pairing && left <= 0 ? <p className="hint">That code expired. Make a new one.</p> : null}
+      {error ? <p className="hint is-error" role="alert">{error}</p> : null}
+      {m.directLink ? (
+        <span className="hint direct-link-off">
+          Anyone with the address reaches T3&apos;s sign-in, not your machine.{" "}
+          <InlineButton disabled={disabled} onClick={() => armClose(() => void run("close"))}>
+            {working === "close" ? "Turning off…" : closeArmed ? "Click again to turn off" : "Turn off"}
+          </InlineButton>
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function PairingCode({ pairing, secsLeft }: { pairing: DevicePairing; secsLeft: number }) {
+  return (
+    <div className="pairing">
+      <QrCode qr={pairing.qr} label="Pairing QR code" />
+      <div className="pairing-text">
+        <span className="hint">
+          Scan it with your phone&apos;s camera or in T3 Code. Works once, for {timeLeft(secsLeft)}.
+        </span>
+        <DeviceCode code={pairing.pairingUrl} />
+      </div>
+    </div>
+  );
+}
+
+function QrCode({ qr, label }: { qr: DevicePairing["qr"]; label: string }) {
+  const quiet = 4;
+  let path = "";
+  for (let y = 0; y < qr.size; y++)
+    for (let x = 0; x < qr.size; x++) if (qr.modules[y * qr.size + x] === "1") path += `M${x + quiet} ${y + quiet}h1v1h-1z`;
+  const box = qr.size + quiet * 2;
+  return (
+    <svg className="qr" role="img" aria-label={label} viewBox={`0 0 ${box} ${box}`} shapeRendering="crispEdges">
+      <rect width={box} height={box} fill="#fff" />
+      <path d={path} fill="#000" />
+    </svg>
+  );
+}
+
+/** T3 Connect: the user's phone or a browser reach the machine with their T3 account. */
+function Connect({ m, busy, onLogin, onCancelLogin }: LoginProps) {
+  const call = useAccountCall();
+  const login = m.login && m.login.instanceId === null ? m.login : null;
+  const awake = m.state === "idle" || m.state === "working";
+  const [status, setStatus] = useState<ConnectStatus | null>(null);
+  const [working, setWorking] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [offArmed, armOff] = useArmed();
+
+  const check = useCallback(async () => {
+    try {
+      setStatus(await call("connect_status", { id: m.id }));
+    } catch {
+      setStatus(null);
+    }
+  }, [call, m.id]);
+  // Checked as the details open, and again whenever it comes up or T3 Connect changes.
+  useEffect(() => {
+    if (awake && m.connect) void check();
+    else setStatus(null);
+  }, [awake, m.connect, m.connectProblem, check]);
+
+  const run = async (what: string, f: () => Promise<unknown>) => {
+    setWorking(what);
+    setError("");
+    try {
+      await f();
+      if (awake) await check();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setWorking(null);
+    }
+  };
+  const problem = status?.problem ?? m.connectProblem;
+  const disabled = busy || !!m.login || working !== null;
+
+  return (
+    <div className="line is-stacked">
+      <div className="summary-line">
         <span className="line-text">
           <span className="line-title">T3 Connect</span>
-          {m.connect ? null : <span className="hint">T3 Code on your phone or in a browser</span>}
+          <span className={`hint${m.connect && problem ? " is-error" : ""}`}>
+            {!m.connect ? "With your T3 account, through T3's relay" : problem ? problem : status?.reachable ? "Other devices reach it now" : "With your T3 account"}
+          </span>
         </span>
-        {m.connect ? (
-          <SignedIn text="On" />
-        ) : m.login && m.login.instanceId === null ? (
-          <LoginRunning login={m.login} onCancel={onCancelLogin} />
-        ) : (
-          <Button
-            variant="outline" size="compact"
-            disabled={busy || !!m.login}
-            onClick={() => onLogin(TURN_ON_CONNECT)}
-          >
+        {login ? (
+          <LoginRunning login={login} onCancel={onCancelLogin} />
+        ) : !m.connect ? (
+          <Button variant="outline" size="compact" disabled={disabled} onClick={() => onLogin(TURN_ON_CONNECT)}>
             Turn on
           </Button>
+        ) : problem ? (
+          <Button variant="outline" size="compact" disabled={disabled} onClick={() => void run("repair", () => call("repair_connect", { id: m.id }))}>
+            {working === "repair" && <Spinner />}
+            {working === "repair" ? "Repairing…" : "Repair"}
+          </Button>
+        ) : (
+          <SignedIn text="On" />
         )}
-        {m.login && m.login.instanceId === null && m.login.code ? <DeviceCode code={m.login.code} /> : null}
       </div>
-    </Section>
+      {login?.url && login.step === "browser" ? (
+        <span className="hint">
+          Didn&apos;t see the page?{" "}
+          <InlineButton onClick={() => void call("open_url", { url: login.url! })}>Open it again</InlineButton>
+        </span>
+      ) : null}
+      {login?.code ? <DeviceCode code={login.code} /> : null}
+      {status?.waiting.map((d) => (
+        <div key={d.code} className="summary-line">
+          <span className="line-text">
+            <span className="mono">{d.code}</span>
+            <span className="hint">{d.client || "A device"} is waiting for approval</span>
+          </span>
+          <Button variant="outline" size="compact" disabled={disabled}
+            onClick={() => void run(d.code, () => call("approve_connect_device", { id: m.id, code: d.code }))}>
+            {working === d.code && <Spinner />}Approve
+          </Button>
+        </div>
+      ))}
+      {error ? <p className="hint is-error" role="alert">{error}</p> : null}
+      {m.connect && !login ? (
+        <span className="hint">
+          {!awake ? "Phones can't wake it through T3 Connect. " : null}
+          <InlineButton disabled={disabled} onClick={() => armOff(() => void run("off", () => call("turn_off_connect", { id: m.id })))}>
+            {working === "off" ? "Turning off…" : offArmed ? "Click again to turn off" : "Turn off"}
+          </InlineButton>
+        </span>
+      ) : null}
+    </div>
   );
 }
 

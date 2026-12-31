@@ -70,6 +70,9 @@ pub struct ProviderCapabilities {
     pub previews: bool,
     pub secret_proxy: bool,
     pub gpu: bool,
+    /// A permanent, credential-free HTTPS address for T3 on a machine, which wakes it: another
+    /// device pairs with it directly (`CloudProvider::public_url`).
+    pub public_url: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

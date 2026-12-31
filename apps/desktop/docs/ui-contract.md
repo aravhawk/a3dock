@@ -56,9 +56,10 @@ interface MachineView {
   needsSignIn: boolean; // no agent there is signed in (one T3 can't tell counts as maybe signed in), and
                        // A3Dock can sign one in: the row offers those with canSignIn
   login: { instanceId: string | null; name: string; step: "waking" | "starting" | "browser" | "finishing";
-           code?: string | null } | null;
+           code?: string | null; url?: string | null } | null;
                        // code: the device code to type into the page, when the tool shows one
                        // (`gh auth login` does): shown big with Copy. May be left out
+                       // url: the sign-in page once open: "Open it again" (open_url) for a missed tab
                        // a sign-in A3Dock runs there (sign_in_agent, sign_in_github, turn_on_connect):
                        // instanceId = the agent's (match rows by it), "github", or null for T3 Connect;
                        // name = the agent's display name, "GitHub" or "T3 Connect", only for showing; step: "Waking…", "Opening sign-in…", then
@@ -74,6 +75,8 @@ interface MachineView {
   keepAwakeForever: boolean; // kept awake until stopped: no auto sleep
   waiting: boolean; // an agent there waits on the user: a resize waits until it next goes idle
   connect: boolean; // T3 Connect is on: the user's phone or a browser reach it with their T3 account
+  connectProblem: string | null; // why other devices can't reach it through T3 Connect, as last checked while it ran
+  directLink: boolean; // its direct link is open: other devices pair at its public address (capability publicUrl)
   disk: {              // its billed disk (the home folder); null while unknown
     usedGb: number; sizeGb: number; maxGb: number; // maxGb = 30
     warning: "nearlyFull" | "atMax" | "growing" | null;
@@ -192,7 +195,13 @@ Use `invoke(name, args)`. Failures reject with a message. The table omits the `c
 | `save_base_env` | – | snapshot as the template, delete the previous template once saved, delete the VM |
 | `discard_base_env` | – | deletes the VM without saving, stopping a setup or sign-in first; rejects during a save |
 | `delete_template` | – | machines made from it keep running |
-| `turn_on_connect` | `{ id }` | turns on T3 Connect with T3's own `t3 connect link` on the machine, then restarts T3 there under A3Dock's supervisor, which starts the tunnel: T3's sign-in page opens in the browser (its code in `login.code`), the user approves it, T3 restarts (no longer cancellable); resolves `true` once other devices can reach it (up to ~15 min), `false` when cancelled; not a tracked action, the machine's `login` shows it. Rejects while an agent works or waits on the user there, before the sign-in and again before the restart (the restart would stop it, or expire the approval it waits on). Details shows "other devices · T3 Connect" with Turn on, or "on" |
+| `turn_on_connect` | `{ id }` | turns on T3 Connect with T3's own `t3 connect link` on the machine, then restarts T3 there under A3Dock's supervisor, which starts the tunnel: T3's sign-in page opens in the browser (its code in `login.code`), the user approves it, T3 restarts (no longer cancellable); resolves `true` once other devices can reach it (up to ~15 min), `false` when cancelled; not a tracked action, the machine's `login` shows it. Rejects while an agent works or waits on the user there, before the sign-in and again before the restart (the restart would stop it, or expire the approval it waits on). A sign-in finished before (then an error or a sleep) is still saved there: it goes straight to the restart. "On" means T3 Connect's own reachability check passed, not only a configured tunnel. Details shows "Other devices" with the direct link (where the provider has `publicUrl`) and T3 Connect: Turn on, Repair while `connectProblem` is set, waiting devices with Approve, Turn off |
+| `repair_connect` | `{ id }` | restarts T3 there (`boot.sh restart-t3`), which brings T3 Connect's tunnel back, and resolves once T3 Connect's reachability check passes. Rejects while an agent works or waits on the user. Details shows it as Repair beside `connectProblem` |
+| `turn_off_connect` | `{ id }` | wakes it, unlinks T3 Connect there (`POST /api/connect/unlink`); the sign-in stays saved, so `turn_on_connect` later needs no browser |
+| `connect_status` | `{ id }` | → `{ on, reachable, problem, waiting: { code, client }[] }`: T3 Connect checked now through T3 Connect itself, with the devices it holds for approval. Never wakes it: rejects while it isn't running |
+| `approve_connect_device` | `{ id, code }` | lets in the waiting device showing `code` (`t3 auth connect-device approve`) |
+| `pair_device` | `{ id }` | → `{ pairingUrl, appLink, expiresAt, qr: { size, modules } }`. Wakes it, opens its direct link if needed (an Agent37 public port on T3's port, random slug, kept in the record) and makes a one-time T3 pairing code for it (`t3 auth pairing create --ttl 15m --base-url <address>`). `qr` is the pairing URL's QR code, `size`² modules row by row, "1" dark. Rejects for providers without `publicUrl` |
+| `close_direct_link` | `{ id }` | deletes the public address; devices paired through it lose access. Needs no wake |
 | `cancel_login` | `{ id }` | ends the sign-in running there (`login`): stops it on the machine, and its keeping the machine awake |
 | `keep_awake` | `{ id, minutes }` | keeps the machine up that long even unused (`null`: until stopped, i.e. no auto sleep; 0 ends it; "Sleep now" ends it too); wakes it if asleep; enforced on the machine, so it holds with the laptop closed. Details has an **Auto sleep** switch (on = `!keepAwakeForever`; off → `null`, on → `0`) and, while auto sleep is on, a one-time "Stay awake for…" (15m · 30m · 1h · 2h) that runs out by itself, with Stop (`0`) while `keepAwakeUntil` is set |
 | `resize_machine` | `{ id, size }` | Set a work profile. Wait for an idle guest before changing VM, container, session or workload limits |

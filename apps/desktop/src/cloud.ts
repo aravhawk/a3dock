@@ -6,7 +6,7 @@ export const APP_NAME = branding.productName;
 export type ProviderId = "agent37" | "boat" | "instabox" | "daytona" | "e2b" | "sprites" | "blaxel" | "modal" | "vercel" | "ssh";
 type Flag = "autoSleep" | "instantWake" | "snapshotsOrBaseEnv" | "templateBuilder" | "diskResize" |
   "resize" | "onlineDiskGrowth" | "billingAndCost" | "estimatedCost" | "nativeSpendLimit" | "wallet" | "oauthAuth" | "apiKeyAuth" |
-  "sshExecTransport" | "previews" | "secretProxy" | "gpu";
+  "sshExecTransport" | "previews" | "secretProxy" | "gpu" | "publicUrl";
 
 export interface Provider {
   id: ProviderId;

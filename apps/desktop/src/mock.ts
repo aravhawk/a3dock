@@ -57,6 +57,8 @@ const machine = (m: Seed): MachineView => ({
   keepAwakeForever: false,
   waiting: false,
   connect: false,
+  connectProblem: null,
+  directLink: false,
   disk: disk(4.1, 10),
   github: true,
   fromTemplate: false,
@@ -76,6 +78,28 @@ const LOCAL_PROJECTS: LocalProject[] = [
 
 /** An idle machine's detail: sleeps 3 minutes from now. */
 const idle = () => ({ detail: "Idle · sleeps in 3m", countdown: { template: "Idle · sleeps in {left}", endsAt: Date.now() + 3 * 60_000 } });
+
+/** Looks like a QR code, for the browser preview only: the app gets a real one from Rust. */
+const mockQr = (text: string) => {
+  const size = 29;
+  let h = 0;
+  for (const c of text) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const finder = (x: number, y: number) => {
+    const fx = x < 7 ? x : x >= size - 7 ? x - (size - 7) : -1;
+    const fy = y < 7 ? y : y >= size - 7 ? y - (size - 7) : -1;
+    if (fx < 0 || fy < 0 || (x >= size - 7 && y >= size - 7)) return null;
+    const ring = Math.max(Math.abs(fx - 3), Math.abs(fy - 3));
+    return ring !== 2;
+  };
+  let modules = "";
+  for (let y = 0; y < size; y++)
+    for (let x = 0; x < size; x++) {
+      const f = finder(x, y);
+      h = (h * 1103515245 + 12345) >>> 0;
+      modules += (f ?? (h >>> 16) % 2 === 0) ? "1" : "0";
+    }
+  return { size, modules };
+};
 
 const WAKING = { state: "waking", detail: "Waking up…", wakeError: null, countdown: null } as const;
 
@@ -332,6 +356,9 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
 
   /** Each machine's latest sign-in: a cancelled one's steps must not run on into the next. */
   const logins = new Map<string, symbol>();
+  /** Machines whose waiting T3 Connect device was approved. */
+  const approved = new Set<string>();
+  const capabilitiesOf = (id: string) => providerFor(find(id).provider).capabilities;
   /** A browser sign-in as the backend runs it: waking, its page opening, the user approving, putting it to use. False once cancelled. */
   const browserLogin = async (id: string, instanceId: string | null, name: string, code: string | null = null) => {
     const running = find(id).login;
@@ -339,7 +366,8 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
     const mine = Symbol();
     logins.set(id, mine);
     for (const [step, ms] of [["waking", 1200], ["starting", 800], ["browser", 5000], ["finishing", 1000]] as const) {
-      patch(id, { login: { instanceId, name, step, code: step === "browser" ? code : null } });
+      const url = step === "browser" ? "https://example.invalid/sign-in" : null;
+      patch(id, { login: { instanceId, name, step, code: step === "browser" ? code : null, url } });
       await wait(ms);
       if (!find(id).login || logins.get(id) !== mine) return false;
     }
@@ -600,6 +628,50 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
       if (!(await browserLogin(id, null, "T3 Connect"))) return false;
       patch(id, { connect: true });
       return true;
+    },
+
+    async repair_connect({ id }) {
+      await wait(2000);
+      patch(id, { connectProblem: null });
+    },
+
+    async turn_off_connect({ id }) {
+      await wait(800);
+      patch(id, { connect: false, connectProblem: null });
+    },
+
+    async connect_status({ id }) {
+      const m = find(id);
+      if (m.state !== "idle" && m.state !== "working") throw "Wake the machine to check T3 Connect.";
+      await wait(700);
+      if (!m.connect) return { on: false, reachable: null, problem: null, waiting: [] };
+      const waiting = approved.has(id) ? [] : [{ code: "K7QM-2XFD", client: "iPhone · iOS" }];
+      return { on: true, reachable: !m.connectProblem, problem: m.connectProblem, waiting };
+    },
+
+    async approve_connect_device({ id }) {
+      await wait(500);
+      approved.add(id);
+    },
+
+    async pair_device({ id }) {
+      if (!capabilitiesOf(id).publicUrl) throw "This provider gives machines no public address. Use T3 Connect for other devices.";
+      patch(id, WAKING);
+      await wait(1500);
+      patch(id, { state: "idle", ...idle(), directLink: true });
+      const token = Math.random().toString(36).slice(2, 14).toUpperCase();
+      const pairingUrl = `https://${id.replace(/[^a-z0-9]/g, "")}slug.agent37.app/pair#token=${token}`;
+      return {
+        pairingUrl,
+        appLink: "t3code://pair?pairingUrl=" + encodeURIComponent(pairingUrl),
+        expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+        qr: mockQr(pairingUrl),
+      };
+    },
+
+    async close_direct_link({ id }) {
+      await wait(500);
+      patch(id, { directLink: false });
     },
 
     async sign_in_agent({ id, instanceId }) {

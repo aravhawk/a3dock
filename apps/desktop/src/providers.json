@@ -4,7 +4,7 @@
     "billingUrl": "https://www.agent37.com/dashboard/cloud/billing",
     "sleep": "Memory", "idleCost": "Disk and snapshots $0.08/GB-month.", "sessionShort": "No cap", "session": "No fixed cap", "wake": "About 1 s",
     "transport": "Private edge and SSH", "template": "Workspace template name", "sizing": "vm",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"diskResize":true,"billingAndCost":true,"wallet":true,"apiKeyAuth":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"diskResize":true,"billingAndCost":true,"wallet":true,"apiKeyAuth":true,"publicUrl":true}
   },
   {
     "id": "boat", "name": "Boat", "keyUrl": "https://boat.dev/",
