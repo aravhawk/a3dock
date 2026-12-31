@@ -734,6 +734,12 @@ async fn grow_disk(ui: State<'_, Ui>, connection: String, id: String, gib: u32) 
     ui.connected(&connection)?.machine(&id).map_err(err)?.grow_disk(gib).await.map_err(err)
 }
 
+/// More disk for a machine whose disk A3Dock sizes, `gb` in all. It reboots once idle.
+#[tauri::command]
+async fn resize_disk(ui: State<'_, Ui>, connection: String, id: String, gb: u32) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.resize_disk(gb).await.map_err(err)
+}
+
 #[tauri::command]
 async fn resize_machine(ui: State<'_, Ui>, connection: String, id: String, size: String) -> Res {
     ui.connected(&connection)?.machine(&id).map_err(err)?.resize(&size).await.map_err(err)
@@ -825,6 +831,7 @@ pub fn run() {
             delete_machine,
             resize_machine,
             grow_disk,
+            resize_disk,
             keep_awake,
             sign_in_agent,
             sign_in_github,

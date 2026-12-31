@@ -20,7 +20,7 @@ A3Dock manages remote [T3 Code](https://t3.codes) machines from the macOS menu b
 
 You pay your providers directly. A3Dock defaults to three minutes of idle time before sleep. Disk, snapshot, plan and host charges can continue during sleep. Keep A3Dock running for wake requests, health checks, previews and spending controls. Local limits are best effort.
 
-Providers differ in how they preserve a session, allocate resources and report costs. Work profiles adjust the VM, container, session or guest workload. A3Dock grows resizable home disks automatically and warns when a fixed disk is nearly full. If a provider doesn’t report costs, enter an hourly rate for a local estimate. See the [provider matrix](apps/desktop/docs/providers.md#provider-matrix) before starting a machine.
+Providers differ in how they preserve a session, allocate resources and report costs. Work profiles adjust the VM, container, session or guest workload. A3Dock grows resizable home disks automatically, lets you add space to them, and warns when a fixed disk is nearly full. If a provider doesn’t report costs, enter an hourly rate for a local estimate. See the [provider matrix](apps/desktop/docs/providers.md#provider-matrix) before starting a machine.
 
 ## What you need
 

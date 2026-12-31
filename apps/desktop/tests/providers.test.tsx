@@ -37,6 +37,34 @@ test("data disk growth requires a running machine with a confirmed billing state
   expect(renderDetails()).toContain("Check billing");
 });
 
+test("a disk A3Dock sizes takes added space up to its size's maximum, and large machines start with twice the disk", async () => {
+  const state = preview("provider=agent37");
+  const machine = { ...state.machines[0], state: "idle" as const, size: "large" as const, disk: { usedGb: 4, sizeGb: 20, maxGb: 60, warning: null, resizable: true, wantedGb: null as number | null } };
+  const renderDetails = () => render(<MachineDetails state={state} machine={machine} pending={null} deleteError={null}
+    pickProject={false} onBack={noop} onAction={noop} onLogin={noop} onCancelLogin={noop}
+    onAddProject={noop} onDismissDeleteError={noop} onError={noop} />);
+  expect(renderDetails()).toContain("Add disk space");
+  expect(renderDetails()).toContain('max="40"');
+  expect(renderDetails()).toContain("Up to 60 GB in all for a large machine");
+  machine.disk = { ...machine.disk, wantedGb: 35 };
+  expect(renderDetails()).toContain("Growing to 35 GB once the machine is idle.");
+  machine.disk = { ...machine.disk, sizeGb: 60 };
+  expect(renderDetails()).not.toContain("Add disk space");
+  machine.disk = { ...machine.disk, sizeGb: 20, resizable: false };
+  expect(renderDetails()).not.toContain("Add disk space");
+
+  const html = render(<NewMachine state={state} onBack={noop} onCreate={noop} />);
+  expect(html).toContain("2 vCPU · 4 GB · 10 GB disk");
+  expect(html).toContain("4 vCPU · 8 GB · 20 GB disk");
+  expect(render(<NewMachine state={preview("provider=e2b")} onBack={noop} onCreate={noop} />)).not.toContain("GB disk");
+
+  const { call } = mockBackend(new URLSearchParams("provider=agent37"));
+  const first = (await call("get_state", undefined)).machines[0];
+  expect([first.size, first.disk?.sizeGb, first.disk?.maxGb]).toEqual(["small", 10, 30]);
+  await expect(call("resize_disk", { id: first.id, gb: 10 })).rejects.toContain("can't shrink");
+  await expect(call("resize_disk", { id: first.id, gb: 31 })).rejects.toContain("up to 30 GB");
+});
+
 test("onboarding and Add provider offer the same ten providers without accepting a credential yet", () => {
   const state = preview("setup=apiKey");
   for (const onBack of [undefined, noop]) {

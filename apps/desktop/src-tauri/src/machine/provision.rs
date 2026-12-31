@@ -24,9 +24,8 @@ pub const KEEPALIVE_PORT: u16 = 3775;
 pub const RELAY_PORT: u16 = 3776;
 /// Host keepalive window when the adapter installs a boot hook.
 pub const IDLE_TIMEOUT_SECS: u64 = 300;
-/// Disks grow by this, while idle, up to `MAX_DISK_GB`.
+/// Disks grow by this, while idle, up to their size's `max_disk_gb`.
 pub const DISK_STEP_GB: u32 = 5;
-pub const MAX_DISK_GB: u32 = 30;
 /// A fresh install takes ~25 s; T3's download may be slow.
 const PROVISION_TIMEOUT_SECS: u64 = 600;
 
@@ -61,6 +60,8 @@ pub struct SizeInfo {
     pub id: &'static str,
     pub spec: &'static str,
     pub hourly: Option<f64>,
+    /// The disk a new machine of this size gets, where the provider makes the disk A3Dock asks for.
+    pub disk_gb: Option<u32>,
 }
 
 pub fn sizes() -> Vec<SizeInfo> {
@@ -68,7 +69,17 @@ pub fn sizes() -> Vec<SizeInfo> {
 }
 
 pub fn sizes_for(provider: Option<&Provider>) -> Vec<SizeInfo> {
-    shape::SIZES.iter().map(|s| SizeInfo { id: s.id, spec: s.spec, hourly: provider.and_then(|p| p.hourly(s)) }).collect()
+    let caps = provider.map(|p| p.capabilities());
+    let sized_disk = caps.is_some_and(|c| c.disk_resize && !c.online_disk_growth);
+    shape::SIZES
+        .iter()
+        .map(|s| SizeInfo {
+            id: s.id,
+            spec: s.spec,
+            hourly: provider.and_then(|p| p.hourly(s)),
+            disk_gb: sized_disk.then_some(s.disk_gb),
+        })
+        .collect()
 }
 
 pub fn size(id: &str) -> Result<&'static shape::Size> {
@@ -202,7 +213,8 @@ pub struct NewMachine<'a> {
 /// environment, before handing the launch to the account's adapter.
 pub(crate) fn launch<'a>(m: &'a NewMachine<'_>, options: &LaunchOptions) -> Result<Launch<'a>> {
     let mut options = options.clone();
-    let mut disk = shape::DEFAULT_DISK_GB;
+    let size = size(m.size)?;
+    let mut disk = size.disk_gb;
     if let Some(legacy) = m.template {
         disk = disk.max(legacy.disk_gb);
         options.template.clone_from(&legacy.name);
@@ -212,7 +224,7 @@ pub(crate) fn launch<'a>(m: &'a NewMachine<'_>, options: &LaunchOptions) -> Resu
         tag: m.machine_tag,
         name: Some(m.name),
         size: m.size,
-        resources: size(m.size)?.resources(disk),
+        resources: size.resources(disk),
         options,
     })
 }
@@ -267,6 +279,7 @@ pub async fn create(
         public_url: None,
         from_template: m.template.is_some() || !options.template.is_empty(),
         github: None,
+        wanted_disk_gb: None,
     })
 }
 

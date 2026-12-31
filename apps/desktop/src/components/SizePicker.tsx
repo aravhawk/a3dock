@@ -17,7 +17,7 @@ export function SizePicker({ state, value, onChange, disabled, workload }: {
       {state.sizes.map((s) => (
         <label key={s.id} className="card size">
           <span className="size-name capitalize"><Radio value={s.id} />{s.id}</span>
-          <span className="size-spec">{sizeSpec(provider, s, workload)}</span>
+          <span className="size-spec">{sizeSpec(provider, s, workload)}{!workload && s.diskGb ? ` · ${s.diskGb} GB disk` : ""}</span>
           {hourlyLabel(s, state.settings.hourlyRate) && <span className="size-price">{hourlyLabel(s, state.settings.hourlyRate)} awake</span>}
         </label>
       ))}

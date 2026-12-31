@@ -156,6 +156,7 @@ fn record(id: &str, port: u16) -> crate::store::Machine {
         from_template: false,
         size_selected: true,
         github: None,
+        wanted_disk_gb: None,
     }
 }
 

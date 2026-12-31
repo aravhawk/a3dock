@@ -139,7 +139,7 @@ another forwarder and `Options` (tests, the live check); `Options::app` is alway
 | - | - |
 | `App::base_env()` | The handle the commands use |
 | `App::template()` | `BaseEnv::template_record()`: `baseenv.json` is the only record of the template |
-| `App::create_machine(.., template: true, ..)` | `provision::new_instance`: `NewInstance::vm(&t.name, size.resources(10.max(t.disk_gb)))`, `kind = None`, then `provision.sh` as for any machine, which applies the entrypoint patch |
+| `App::create_machine(.., template: true, ..)` | `provision::new_instance`: `NewInstance::vm(&t.name, size.resources(size.disk_gb.max(t.disk_gb)))`, `kind = None`, then `provision.sh` as for any machine, which applies the entrypoint patch |
 | `App::open_terminal(id)` | A machine by id or name, else the base env's id ("A3Dock · base env") |
 | `App::refresh_costs` | Counts the base env VM's and the template snapshot's usage rows |
 | `App::note_untracked` | Skips `role == "baseenv"` and the base env's id; the power poll follows only tracked machines |

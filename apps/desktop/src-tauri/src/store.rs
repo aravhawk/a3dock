@@ -53,6 +53,9 @@ pub struct Machine {
     /// `gh` is signed in there, as last read while it ran.
     #[serde(default)]
     pub github: Option<bool>,
+    /// The disk the user asked for, in GB: the machine is moved onto it once idle (`resize.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted_disk_gb: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

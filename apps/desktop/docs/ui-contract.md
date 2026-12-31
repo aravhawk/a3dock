@@ -78,10 +78,12 @@ interface MachineView {
   connectProblem: string | null; // why other devices can't reach it through T3 Connect, as last checked while it ran
   directLink: boolean; // its direct link is open: other devices pair at its public address (capability publicUrl)
   disk: {              // its billed disk (the home folder); null while unknown
-    usedGb: number; sizeGb: number; maxGb: number; // maxGb = 30
+    usedGb: number; sizeGb: number; maxGb: number; // maxGb = 30 small, 60 large (or sizeGb if more)
     warning: "nearlyFull" | "atMax" | "growing" | null;
+    resizable: boolean;       // A3Dock sizes this disk: the user can add space up to maxGb (resize_disk)
+    wantedGb: number | null;  // the size the user asked for, until the machine is idle to grow onto it
                        // nearlyFull: over 95% while it's in use (A3Dock grows it, a reboot, only once nobody is using it);
-                       // atMax: 30 GB and over 80% full; growing: being grown now (the VM reboots).
+                       // atMax: at maxGb and over 80% full; growing: being grown now (the VM reboots).
                        // usedGb: of /root, as the watchdog last read it (GB of 10^9 bytes); sizeGb: the
                        // billed disk. null until the machine was first read running
   } | null;
@@ -116,7 +118,7 @@ interface UiState {
     machineLimits: Record<string, number>;
     hourlyRate: number | null;
   };
-  sizes: { id: "small" | "large"; spec: string; hourly: number }[]; // {id:"small", spec:"2 vCPU · 4 GB", hourly:0.0151}
+  sizes: { id: "small" | "large"; spec: string; hourly: number; diskGb: number | null }[]; // {id:"small", spec:"2 vCPU · 4 GB", hourly:0.0151, diskGb:10}; diskGb: a new machine's disk, where the provider makes the disk asked for (small 10, large 20)
   diskMonthlyPerGb: number;        // 0.08: disk bills while asleep too
   template: { savedAt: number; sizeGb: number; monthly: number; diskGb: number } | null;
                                    // the user's one base env template; null: none yet → the list offers "Set up your base env"
@@ -172,6 +174,7 @@ Use `invoke(name, args)`. Failures reject with a message. The table omits the `c
 | `listening_ports` | `{ id }` | Find dev ports on demand |
 | `open_preview` | `{ id, port }` | Open a local HTTP and WebSocket preview |
 | `grow_disk` | `{ id, gib }` | Grow an eligible running data disk without a reboot. Shrink requests are rejected |
+| `resize_disk` | `{ id, gb }` | Grow a resizable home disk to `gb` in all, up to its size's maximum. Wakes an asleep machine, applies while idle with a reboot, and waits for agents to finish. Shrink requests are rejected |
 | `template_action` | `{ request }` | Start, open, pause, resume, refresh, sign in, cancel login, save, discard, select or forget a template. `saveRecipe` records tools and packages without allocating a sandbox |
 | `developer_targets` | `{ includeMachines? }` | Account defaults, templates and optionally live machines, with connection and enrollment status |
 | `sync_developer` | `{ targets, settings, source? }` | Apply new settings or one saved enrollment. Null without a source clears future provisioning. Live machines must be selected individually |
@@ -216,4 +219,4 @@ Use `invoke(name, args)`. Failures reject with a message. The table omits the `c
 
 The default idle delay is 3 minutes. `idleMinutes` accepts 1–1440. A long rate-limit wait can shorten the target to 30 seconds. Display `sleepWarning` until the provider confirms the transition. Show estimated costs as estimates and distinguish an unavailable meter from a confirmed zero. Account and machine limits reset on UTC month boundaries.
 
-Display home storage usage and pressure on every machine. Resizable home disks can grow by 5 GB up to 30 GB while idle over 80% use. Offer explicit growth only for an eligible separate data disk. A monthly budget is available with provider charges or an estimate. Show prepaid balances only when returned. See [providers.md](providers.md).
+Display home storage usage and pressure on every machine. Resizable home disks start at 10 GB (small) or 20 GB (large) and grow by 5 GB while idle over 80% use, up to 30 GB (small) or 60 GB (large). Users can add space to a resizable home disk up to the same maximum, or explicitly grow an eligible separate data disk. Moving a machine to large grows its disk to at least 20 GB. Disks never shrink. A monthly budget is available with provider charges or an estimate. Show prepaid balances only when returned. See [providers.md](providers.md).

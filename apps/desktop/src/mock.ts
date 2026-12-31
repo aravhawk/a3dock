@@ -35,11 +35,13 @@ const agents = (signedIn: boolean): Pick<MachineView, "agents" | "needsSignIn"> 
   needsSignIn: !signedIn,
 });
 
-const disk = (usedGb: number, sizeGb: number, warning: NonNullable<MachineView["disk"]>["warning"] = null) => ({
+const disk = (usedGb: number, sizeGb: number, warning: NonNullable<MachineView["disk"]>["warning"] = null, maxGb = 30) => ({
   usedGb,
   sizeGb,
-  maxGb: 30,
+  maxGb: Math.max(maxGb, sizeGb),
   warning,
+  resizable: true,
+  wantedGb: null as number | null,
 });
 
 const machine = (m: Seed): MachineView => ({
@@ -296,13 +298,18 @@ export function seed(params: URLSearchParams): UiState {
     m.workload = provider.sizing === "workload";
     m.monthCost = provider.capabilities.billingAndCost ? [2.14, 0.43, 4.27][index] ?? null : null;
     m.dataDiskGib = provider.capabilities.onlineDiskGrowth ? 20 : null;
-    if (m.disk && (!provider.capabilities.diskResize || provider.capabilities.onlineDiskGrowth)) m.disk.maxGb = m.disk.sizeGb;
+    if (m.disk && m.size === "large") m.disk.maxGb = Math.max(60, m.disk.sizeGb);
+    if (m.disk && (!provider.capabilities.diskResize || provider.capabilities.onlineDiskGrowth)) {
+      m.disk.maxGb = m.disk.sizeGb;
+      m.disk.resizable = false;
+    }
     if (preview && !index) {
       m.state = "idle";
       m.detail = "Waiting for sleep confirmation";
       m.sleepWarning = "Sleep unconfirmed. This machine may still be billing.";
     }
   }
+  const sizedDisk = !!provider.capabilities.diskResize && !provider.capabilities.onlineDiskGrowth;
   const profiles: Profile[] = configured ? [profile] : [];
   for (const other of params.get("accounts")?.split(",") ?? []) {
     if (providers.some((p) => p.id === other) && other !== provider.id) profiles.push(defaultProfile(other as ProviderId, []));
@@ -324,8 +331,8 @@ export function seed(params: URLSearchParams): UiState {
     costs: { today: 0.21, month: 6.84, current: true, source: costMeter(provider.id) },
     settings: { startAtLogin: true, idleMinutes: 3, sleepOnLimit: true, monthlyLimit: null, hourlyRate: null, machineLimits: {} },
     sizes: [
-      { id: "small", spec: "2 vCPU · 4 GB", hourly: provider.billingUrl ? HOURLY.small : null },
-      { id: "large", spec: "4 vCPU · 8 GB", hourly: provider.billingUrl ? HOURLY.large : null },
+      { id: "small", spec: "2 vCPU · 4 GB", hourly: provider.billingUrl ? HOURLY.small : null, diskGb: sizedDisk ? 10 : null },
+      { id: "large", spec: "4 vCPU · 8 GB", hourly: provider.billingUrl ? HOURLY.large : null, diskGb: sizedDisk ? 20 : null },
     ],
     diskMonthlyPerGb: provider.billingUrl ? 0.08 : null,
     template: params.has("legacyTemplate") ? { ...TEMPLATE } : null,
@@ -530,6 +537,17 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
     async listening_ports() { return [3000, 5173]; },
     async open_preview() {},
     async grow_disk({ id, gib }) { patch(id, { dataDiskGib: gib }); },
+    async resize_disk({ id, gb }) {
+      const m = find(id);
+      if (!m.disk?.resizable) throw "This provider sizes the machine's disk itself.";
+      if (gb <= m.disk.sizeGb) throw `Choose more than the current ${m.disk.sizeGb} GB. Disks can't shrink.`;
+      if (gb > m.disk.maxGb) throw `A ${m.size} machine's disk goes up to ${m.disk.maxGb} GB.`;
+      if (m.state === "working") return patch(id, { disk: { ...m.disk, wantedGb: gb } });
+      patch(id, { disk: { ...m.disk, warning: "growing" } });
+      await wait(2500);
+      const now = state.machines.find((x) => x.id === id)!;
+      patch(id, { state: "idle", ...idle(), disk: { ...now.disk!, sizeGb: gb, warning: null, wantedGb: null } });
+    },
 
     async create_machine({ name, size, template, projects, options }) {
       template ||= !!options?.template;
@@ -613,12 +631,16 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
 
     async resize_machine({ id, size }) {
       const m = find(id);
+      // A larger size brings its larger disk; a smaller one never shrinks the disk.
+      const sized = m.disk?.resizable ? { disk: { ...m.disk,
+        sizeGb: Math.max(m.disk.sizeGb, size === "large" ? 20 : 0),
+        maxGb: Math.max(m.disk.sizeGb, size === "large" ? 60 : 30) } } : {};
       if (m.state === "idle") {
         patch(id, { state: "sleeping", detail: `Moving to ${size}…`, countdown: null });
         await wait(1600);
         patch(id, WAKING);
         await wait(2200);
-        patch(id, { size, state: "idle", ...idle() });
+        patch(id, { size, state: "idle", ...idle(), ...sized });
       } else {
         patch(id, { size, sizeSelected: true });
       }
@@ -853,7 +875,7 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
     setTimeout(() => {
       state.machines
         .filter((m) => m.disk?.warning === "growing")
-        .forEach((m) => patch(m.id, { state: "idle", ...idle(), disk: disk(m.disk!.usedGb, m.disk!.sizeGb + 5) }));
+        .forEach((m) => patch(m.id, { state: "idle", ...idle(), disk: disk(m.disk!.usedGb, m.disk!.sizeGb + 5, null, m.disk!.maxGb) }));
     }, 20_000);
   }
 
