@@ -7,7 +7,7 @@ import { TerminalPanel } from "./TerminalPanel";
 import { capabilities, costSource, currentProvider, sizeSpec, sizingHint } from "../cloud";
 import { PortPreviews } from "./PortPreviews";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useAccountCall, errorText, useMachineDetails, useLatestThread } from "../api";
+import { call, useAccountCall, errorText, useMachineDetails, useLatestThread } from "../api";
 import type { ConnectStatus, DevicePairing, MachineDetails as Details, LocalProject, MachineLogin, MachineView, UiState } from "../types";
 import {
   ACTIONS,
@@ -401,11 +401,17 @@ interface LoginProps {
   onCancelLogin: () => void;
 }
 
-/** Where a sign-in is, with a way out: it can wait on a browser tab that was left. */
+/** Where a sign-in is, with a way out: it can wait on a browser tab that was left or never opened. */
 function LoginRunning({ login, onCancel }: { login: MachineLogin; onCancel: () => void }) {
+  const url = login.step === "browser" ? login.url : null;
   return (
     <span className="line-status">
       <Spinner /> <span className="line-status-text">{loginStep(login)}</span>
+      {url ? (
+        <InlineButton title="Open the sign-in page again" onClick={() => void call("open_url", { url }).catch(() => undefined)}>
+          Open page
+        </InlineButton>
+      ) : null}
       {canCancelLogin(login) ? (
         <InlineButton onClick={onCancel}>
           Cancel
@@ -565,6 +571,9 @@ function QrCode({ qr, label }: { qr: DevicePairing["qr"]; label: string }) {
   );
 }
 
+/** How often open details check T3 Connect again, for devices waiting for approval. */
+const CONNECT_POLL_MS = 10_000;
+
 /** T3 Connect: the user's phone or a browser reach the machine with their T3 account. */
 function Connect({ m, busy, onLogin, onCancelLogin }: LoginProps) {
   const call = useAccountCall();
@@ -582,10 +591,13 @@ function Connect({ m, busy, onLogin, onCancelLogin }: LoginProps) {
       setStatus(null);
     }
   }, [call, m.id]);
-  // Checked as the details open, and again whenever it comes up or T3 Connect changes.
+  // Checked as the details open, whenever it comes up or T3 Connect changes, and every few
+  // seconds while open: a phone asking for approval changes nothing else the panel sees.
   useEffect(() => {
-    if (awake && m.connect) void check();
-    else setStatus(null);
+    if (!awake || !m.connect) return setStatus(null);
+    void check();
+    const t = setInterval(() => void check(), CONNECT_POLL_MS);
+    return () => clearInterval(t);
   }, [awake, m.connect, m.connectProblem, check]);
 
   const run = async (what: string, f: () => Promise<unknown>) => {
@@ -627,12 +639,6 @@ function Connect({ m, busy, onLogin, onCancelLogin }: LoginProps) {
           <SignedIn text="On" />
         )}
       </div>
-      {login?.url && login.step === "browser" ? (
-        <span className="hint">
-          Didn&apos;t see the page?{" "}
-          <InlineButton onClick={() => void call("open_url", { url: login.url! })}>Open it again</InlineButton>
-        </span>
-      ) : null}
       {login?.code ? <DeviceCode code={login.code} /> : null}
       {status?.waiting.map((d) => (
         <div key={d.code} className="summary-line">
