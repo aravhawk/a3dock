@@ -86,7 +86,7 @@ jobs:
           security import certificate.p12 -k "$chain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign >/dev/null
           rm certificate.p12
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$chain" >/dev/null
-          security find-identity -v -p codesigning "$chain" | grep -Fq "$APPLE_SIGNING_IDENTITY"
+          security find-identity -v -p codesigning "$chain" | grep -F "$APPLE_SIGNING_IDENTITY" >/dev/null
 
       - name: Sign, notarize and build updater artifacts
         uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1
@@ -120,7 +120,9 @@ jobs:
           app=macos/A3Dock.app
           [[ -x "$app/Contents/MacOS/a3dock" ]]
           [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == dev.aravjain.a3dock ]]
-          dmg=(dmg/*.dmg)
+          images=(dmg/*.dmg)
+          [[ ${#images[@]} -eq 1 && -f "${images[0]}" ]]
+          dmg=${images[0]}
           codesign --verify --deep --strict "$app"
           codesign --verify --strict "$app/Contents/Resources/helpers/modal-client"
           spctl --assess --type execute --verbose "$app"
