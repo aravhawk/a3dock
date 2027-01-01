@@ -19,9 +19,9 @@
     "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"diskResize":true,"onlineDiskGrowth":true,"billingAndCost":true,"wallet":true,"estimatedCost":true,"oauthAuth":true,"apiKeyAuth":true,"secretProxy":true}
   },
   {
-    "id": "daytona", "name": "Daytona", "keyUrl": "https://app.daytona.io/dashboard/keys",
+    "id": "daytona", "name": "Daytona", "keyUrl": "https://app.daytona.com/dashboard/keys",
     "sleep": "Memory", "idleCost": "No compute while paused. Storage uses workspace allowance and rates.", "sessionShort": "Workspace", "session": "Workspace TTL", "wake": "VM resume",
-    "transport": "Toolbox and private preview", "template": "Linux VM snapshot name", "sizing": "vm",
+    "transport": "Toolbox and private preview", "template": "Linux image name or ID", "sizing": "vm",
     "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"apiKeyAuth":true,"diskResize":true}
   },
   {
