@@ -4,6 +4,7 @@ on:
   push:
     branches: ["**"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -17,6 +18,7 @@ concurrency:
 
 jobs:
   checks:
+    if: (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.draft == false
     name: Checks (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -76,6 +78,7 @@ jobs:
         run: cargo test --all-targets
 
   macos:
+    if: (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.draft == false
     name: macOS app (Apple Silicon)
     runs-on: macos-latest
     timeout-minutes: 45
