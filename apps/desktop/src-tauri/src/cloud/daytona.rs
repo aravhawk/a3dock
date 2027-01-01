@@ -1,4 +1,4 @@
-//! Linux VM snapshots support pause. Container snapshots must never silently degrade to stop.
+//! Daytona V2 persistent Linux sandboxes. Resume preserves process state across pauses.
 use super::http::{self, Api, field, segment};
 use super::*;
 use crate::keychain::KeyStore;
@@ -11,19 +11,19 @@ pub struct Client {
 impl Client {
     pub fn new(_: &Profile, key: &str, _: &KeyStore) -> Result<Self> {
         Ok(Self {
-            api: Api::new(ProviderId::Daytona, "https://app.daytona.io/api", key)?,
+            api: Api::new(ProviderId::Daytona, "https://api.daytona.com", key)?,
             toolboxes: Default::default(),
         })
     }
 
     fn parse(&self, v: &Value) -> Result<Instance> {
         let id = segment(field(v, "id")?)?;
-        let status = match field(v, "state")? {
-            "started" => Status::Running,
+        let status = match field(v, "status")? {
+            "running" | "started" => Status::Running,
             "paused" => Status::Sleeping,
             "stopped" | "archived" => Status::Stopped,
             "pausing" | "stopping" | "archiving" => Status::Stopping,
-            "starting" | "resuming" | "restoring" | "creating" | "pending_build" | "building_snapshot"
+            "pending" | "queued" | "starting" | "resuming" | "restoring" | "creating" | "pending_build" | "building_snapshot"
             | "pulling_snapshot" | "forking" => Status::Starting,
             "resizing" | "snapshotting" => Status::Updating,
             "error" | "build_failed" => Status::Failed,
@@ -31,13 +31,15 @@ impl Client {
             "destroyed" => Status::Deleted,
             other => Status::Other(other.into()),
         };
-        if let Some(url) = v["toolboxProxyUrl"].as_str().filter(|s| !s.is_empty()) {
-            self.toolboxes.write().unwrap().insert(id.into(), http::trusted_url(url, &["daytona.io"])?);
+        if let Some(url) = v["toolbox_proxy_url"].as_str().filter(|s| !s.is_empty()) {
+            self.toolboxes.write().unwrap().insert(id.into(), http::trusted_url(url, &["daytona.com"])?);
         }
         let mut vm = machine(id, status, &v["labels"])?;
         let gb = |key: &str| v[key].as_f64().filter(|x| x.is_finite() && *x > 0.).unwrap_or_default() as u32;
-        vm.resources = Resources { cpu: gb("cpu"), memory: gb("memory"), disk: gb("disk") };
-        vm.kind = v["sandboxClass"].as_str().unwrap_or_default().into();
+        // Daytona reports physical cores and MiB. The picker uses vCPUs and GiB.
+        let cpu = (v["cpu"].as_f64().unwrap_or_default() * 2.0) as u32;
+        vm.resources = Resources { cpu, memory: gb("memory_mib") / 1024, disk: gb("disk_mib") / 1024 };
+        vm.kind = v["class"].as_str().unwrap_or_default().into();
         Ok(vm)
     }
 
@@ -57,10 +59,8 @@ impl Client {
         if let Some(url) = self.toolboxes.read().unwrap().get(id) {
             return Ok(url.clone());
         }
-        let v = http::json(self.api.get(&format!("/sandbox/{}/toolbox-proxy-url", segment(id)?))).await?;
-        let url = http::trusted_url(field(&v, "url")?, &["daytona.io"])?;
-        self.toolboxes.write().unwrap().insert(id.into(), url.clone());
-        Ok(url)
+        self.instance(id).await?.context("Daytona sandbox was removed.")?;
+        self.toolboxes.read().unwrap().get(id).cloned().context("Missing Daytona toolbox URL.")
     }
 }
 
@@ -74,15 +74,15 @@ impl CloudProvider for Client {
         let mut result = Vec::new();
         let mut cursor = String::new();
         loop {
-            let mut req = self.api.get("/sandbox").query(&[("limit", 100)]);
+            let mut req = self.api.get("/sandboxes/search").query(&[("limit", 100)]);
             if !cursor.is_empty() {
                 req = req.query(&[("cursor", &cursor)]);
             }
             let page = http::json(req).await?;
-            for v in http::list(&page, "items")? {
+            for v in http::list(&page, "sandboxes")? {
                 result.push(self.parse(v)?);
             }
-            let Some(next) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
+            let Some(next) = page["next_cursor"].as_str().filter(|s| !s.is_empty()) else {
                 break;
             };
             ensure!(next != cursor, "Daytona returned a duplicate page.");
@@ -92,27 +92,35 @@ impl CloudProvider for Client {
     }
 
     async fn instance(&self, id: &str) -> Result<Option<Instance>> {
-        http::optional(self.api.get(&format!("/sandbox/{}", segment(id)?))).await?.map(|v| self.parse(&v)).transpose()
+        http::optional(self.api.get(&format!("/sandboxes/{}", segment(id)?))).await?.map(|v| self.parse(&v)).transpose()
     }
 
     async fn create(&self, m: &Launch<'_>) -> Result<Instance> {
-        let snapshot = m.template(if m.size == "large" { "daytona-vm-large" } else { "daytona-vm-medium" });
-        let v = http::json(self.api.post("/sandbox").json(&json!({
-            "name":m.tag, "snapshot":snapshot, "user":"root", "labels":m.labels(), "public":false,
-            "autoStopInterval":0, "autoPauseInterval":30
-        })))
-        .await?;
+        let cpu = f64::from(m.resources.cpu) / 2.0;
+        let memory = u64::from(m.resources.memory) * 1024;
+        let mut body = json!({
+            "name":m.tag, "user":"root", "labels":m.labels(), "persistent":true,
+            "cpu":cpu, "cores_max":cpu, "memory_mib":memory, "memory_max_mib":memory,
+            "disk_mib":u64::from(m.resources.disk) * 1024,
+            "lifecycle_policy":{"idle_expiry_seconds":1800, "on_idle_timeout":"pause"}
+        });
+        if !m.template("").is_empty() {
+            body["image"] = json!(m.template(""));
+        }
+        let v = http::json(self.api.post("/sandboxes").json(&body)).await?;
         self.parse(&v)
     }
 
     async fn start(&self, id: &str) -> Result<Ack> {
         self.toolboxes.write().unwrap().remove(id);
-        http::response(self.api.post(&format!("/sandbox/{}/start", segment(id)?))).await?;
+        let vm = self.instance(id).await?.context("Daytona sandbox was removed.")?;
+        let action = if vm.status == Status::Sleeping { "resume" } else { "start" };
+        http::response(self.api.post(&format!("/sandboxes/{}/{action}", segment(id)?)).json(&json!({}))).await?;
         Ok(ack(id, Status::Starting))
     }
 
     async fn sleep(&self, id: &str) -> Result<()> {
-        http::response(self.api.post(&format!("/sandbox/{}/pause", segment(id)?))).await?;
+        http::response(self.api.post(&format!("/sandboxes/{}/pause", segment(id)?))).await?;
         Ok(())
     }
 
@@ -121,10 +129,13 @@ impl CloudProvider for Client {
         ensure!(current.id == id && current.status == Status::Running, "Wake the sandbox before resizing.");
         let r = current.resources;
         ensure!(to.disk.is_none_or(|d| r.disk > 0 && d > r.disk), "Disk shrinking is disabled.");
+        // The public V2 API rejects Linux resize. Never stop a running workspace
+        // for a change the control plane cannot apply.
+        ensure!(current.kind != "linux", "Daytona V2 does not yet support resizing Linux sandboxes.");
         let cold = to.disk.is_some()
             || to.cpu.is_some_and(|v| r.cpu == 0 || v < r.cpu)
             || to.memory.is_some_and(|v| r.memory == 0 || v < r.memory);
-        let path = format!("/sandbox/{}", segment(id)?);
+        let path = format!("/sandboxes/{}", segment(id)?);
         if cold {
             http::response(self.api.post(&format!("{path}/stop"))).await?;
             self.wait_for(id, Status::Stopped).await?;
@@ -132,7 +143,11 @@ impl CloudProvider for Client {
         // Disk changes and downsizing need a stopped sandbox. Restart the
         // original shape even when the control plane declines the change.
         let resized = async {
-            let req = self.api.post(&format!("{path}/resize")).json(to).timeout(Duration::from_secs(300));
+            let mut body = json!({});
+            if let Some(cpu) = to.cpu { body["cores"] = json!(cpu); }
+            if let Some(memory) = to.memory { body["memory_mib"] = json!(u64::from(memory) * 1024); }
+            if let Some(disk) = to.disk { body["disk_mib"] = json!(u64::from(disk) * 1024); }
+            let req = self.api.post(&format!("{path}/resize")).json(&body).timeout(Duration::from_secs(300));
             let vm = self.parse(&http::json(req).await?)?;
             ensure!(vm.id == id, "Daytona returned another sandbox.");
             if cold && vm.status != Status::Stopped {
@@ -149,48 +164,56 @@ impl CloudProvider for Client {
     }
 
     async fn snapshot(&self, id: &str, name: &str) -> Result<String> {
-        let req = self
-            .api
-            .post(&format!("/sandbox/{}/snapshot", segment(id)?))
-            .json(&json!({"name":name,"includeMemory":false}));
+        let req = self.api.post(&format!("/sandboxes/{}/images", segment(id)?)).json(&json!({"name":name}));
         let started = http::json(req.timeout(Duration::from_secs(300))).await?;
-        ensure!(started["id"] == id, "Daytona returned another machine.");
+        let image_id = segment(field(&started, "id")?)?;
         for _ in 0..120 {
-            let page = http::json(self.api.get("/snapshots").query(&[("sourceSandboxId", id), ("name", name)])).await?;
-            if let Some(snapshot) =
-                http::list(&page, "items")?.iter().find(|v| v["name"] == name && v["sourceSandboxId"] == id)
-            {
-                match field(snapshot, "state")? {
-                    "active" => return Ok(name.to_owned()),
-                    "error" | "build_failed" | "removing" => bail!("Daytona failed to build the snapshot."),
-                    _ => (),
-                }
+            let image = http::json(self.api.get(&format!("/images/{image_id}"))).await?;
+            ensure!(image["id"] == image_id && image["name"] == name, "Daytona returned another image.");
+            match field(&image, "status")? {
+                "ready" => return Ok(name.to_owned()),
+                "error" | "failed" | "deleted" => bail!("Daytona failed to build the image."),
+                _ => tokio::time::sleep(Duration::from_secs(3)).await,
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
         }
-        bail!("Daytona is still building the snapshot. Check its status before retrying.")
+        bail!("Daytona is still building the image. Check its status before retrying.")
     }
 
     async fn delete_instance(&self, id: &str) -> Result<()> {
-        http::response(self.api.delete(&format!("/sandbox/{}", segment(id)?))).await?;
+        http::response(self.api.delete(&format!("/sandboxes/{}", segment(id)?))).await?;
         self.toolboxes.write().unwrap().remove(id);
         Ok(())
     }
 
     async fn exec(&self, id: &str, command: &str) -> Result<ExecResult> {
-        let url = format!("{}/{}/process/execute", self.toolbox(id).await?, segment(id)?);
-        let req =
-            self.api.client.post(url).header("authorization", self.api.bearer()).timeout(Duration::from_secs(620));
-        let v = http::json(req.json(&json!({"command":command,"cwd":"/root","timeout":600}))).await?;
+        let url = format!("{}/{}/processes", self.toolbox(id).await?, segment(id)?);
+        let req = self.api.client.post(&url).header("authorization", self.api.bearer())
+            .query(&[("waitMs", "610000"), ("logs", "text")]).timeout(Duration::from_secs(620));
+        let v = http::json(req.json(&json!({"shellCommand":command,"cwd":"/root","timeoutMs":600000}))).await?;
         let mut out = http::result(&v)?;
-        out.stdout = v["result"].as_str().context("Missing Daytona command output.")?.to_owned();
+        out.truncated |= v["truncatedHead"] == true;
+        let mut page = v["logs"].clone();
+        let mut cursor = String::new();
+        loop {
+            for frame in http::list(&page, "frames")? {
+                let data = frame["data"].as_str().context("Invalid Daytona log frame.")?;
+                if frame["channel"] == "stderr" { out.stderr.push_str(data); } else { out.stdout.push_str(data); }
+            }
+            if page["eof"] == true { break; }
+            let next = field(&page, "nextCursor")?;
+            ensure!(next != cursor, "Daytona returned a duplicate log page.");
+            cursor = next.to_owned();
+            let path = format!("{url}/{}/logs", segment(field(&v, "id")?)?);
+            page = http::json(self.api.client.get(path).header("authorization", self.api.bearer())
+                .query(&[("cursor", &cursor)])).await?;
+        }
         Ok(out)
     }
 
     async fn route(&self, id: &str) -> Result<Edge> {
-        let v = http::json(self.api.get(&format!("/sandbox/{}/ports/{GATEWAY}/preview-url", segment(id)?))).await?;
+        let v = http::json(self.api.post(&format!("/sandboxes/{}/ports/{GATEWAY}/preview-url", segment(id)?))).await?;
         let url =
-            http::trusted_url(field(&v, "url")?, &["daytona.io", "daytona.works", "daytona.link", "daytona.dev"])?;
+            http::trusted_url(field(&v, "url")?, &["daytona.com", "daytona.works", "daytona.link", "daytona.dev"])?;
         Edge::new(&url)
             .header("x-daytona-preview-token", field(&v, "token")?)?
             .header("x-daytona-skip-preview-warning", "true")

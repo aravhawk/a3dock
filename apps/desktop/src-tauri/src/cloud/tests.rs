@@ -192,7 +192,7 @@ fn reject_invalid_accounts_routes_and_template_options() {
         p.endpoint = endpoint.into();
         assert!(p.validate().is_err());
     }
-    assert!(http::trusted_url("https://daytona.io.example.org", &["daytona.io"]).is_err());
+    assert!(http::trusted_url("https://daytona.com.example.org", &["daytona.com"]).is_err());
     assert!(http::segment("..").is_err());
     let mut p = profile(ProviderId::Ssh);
     for bad in ["-v", "root@host", "prod; command", "host\nother"] {
@@ -322,11 +322,12 @@ async fn daytona_creates_a_private_vm_and_requests_pause_then_start() {
     let server = Fixture::new(
         &mut c.api,
         vec![
-            (201, json!({"id":"d1","state":"creating"})),
-            (200, json!({"items":[{"id":"d1","state":"started","labels":{"machine":"a3dock-test"}}]})),
+            (202, json!({"id":"d1","status":"pending"})),
+            (200, json!({"sandboxes":[{"id":"d1","status":"started","labels":{"machine":"a3dock-test"}}]})),
             (200, json!({"url":"https://3777-d1.daytona.works","token":"preview"})),
             (200, json!({})),
-            (200, json!({"id":"d1","state":"paused"})),
+            (200, json!({"id":"d1","status":"paused"})),
+            (200, json!({"id":"d1","status":"paused"})),
             (200, json!({})),
             (204, json!("")),
         ],
@@ -340,12 +341,19 @@ async fn daytona_creates_a_private_vm_and_requests_pause_then_start() {
     c.start("d1").await.unwrap();
     c.delete_instance("d1").await.unwrap();
     let r = server.finish(&c).await;
-    assert_eq!(r[0].body["snapshot"], "daytona-vm-medium");
-    assert_eq!(r[0].body["public"], false);
-    assert_eq!(r[2].path, "/api/sandbox/d1/ports/3777/preview-url");
-    assert_eq!(r[3].path, "/api/sandbox/d1/pause");
-    assert_eq!(r[5].path, "/api/sandbox/d1/start");
-    assert_eq!(r[6].method, Method::DELETE);
+    assert_eq!(r[0].path, "/sandboxes");
+    assert_eq!(r[0].body["persistent"], true);
+    assert_eq!(r[0].body["cpu"], 1.0);
+    assert_eq!(r[0].body["memory_mib"], 4096);
+    assert_eq!(r[0].body["disk_mib"], 10240);
+    assert!(r[0].body.get("image").is_none());
+    assert!(r[1].path.starts_with("/sandboxes/search?"));
+    assert_eq!(r[0].body["lifecycle_policy"]["on_idle_timeout"], "pause");
+    assert_eq!(r[2].method, Method::POST);
+    assert_eq!(r[2].path, "/sandboxes/d1/ports/3777/preview-url");
+    assert_eq!(r[3].path, "/sandboxes/d1/pause");
+    assert_eq!(r[6].path, "/sandboxes/d1/resume");
+    assert_eq!(r[7].method, Method::DELETE);
 }
 
 #[tokio::test]
@@ -625,16 +633,16 @@ async fn snapshots_wait_for_the_saved_artifact_and_preserve_source_identity() {
     let f = Fixture::new(
         &mut day.api,
         vec![
-            (200, json!({"id":"m","state":"snapshotting"})),
-            (200, json!({"items":[{"name":"base","sourceSandboxId":"m","state":"active"}]})),
+            (200, json!({"id":"img_1","status":"pending"})),
+            (200, json!({"id":"img_1","name":"base","status":"ready"})),
         ],
     )
     .await;
     assert_eq!(day.snapshot("m", "base").await.unwrap(), "base");
     let calls = f.finish(&day).await;
-    assert_eq!(calls[0].path, "/api/sandbox/m/snapshot");
-    assert_eq!(calls[0].body["includeMemory"], false);
-    assert!(calls[1].path.contains("sourceSandboxId=m"));
+    assert_eq!(calls[0].path, "/sandboxes/m/images");
+    assert_eq!(calls[0].body, json!({"name":"base"}));
+    assert_eq!(calls[1].path, "/images/img_1");
 
     let mut e2b = e2b::Client::new(&profile(ProviderId::E2b), "example-credential", &keys()).unwrap();
     let f = Fixture::new(&mut e2b.api, vec![(201, json!({"snapshotID":"snap","names":["base"]}))]).await;
@@ -782,16 +790,17 @@ async fn instabox_disk_only_patch_never_shrinks_restarts_or_changes_a_free_machi
 #[tokio::test]
 async fn daytona_grows_online_and_restarts_after_a_declined_cold_resize() {
     let mut client = daytona::Client::new(&profile(ProviderId::Daytona), "example-credential", &keys()).unwrap();
-    let running = json!({"id":"d1","state":"started","cpu":2,"memory":4,"disk":10});
+    let running = json!({"id":"d1","status":"running","cpu":2,"memory_mib":4096,"disk_mib":10240});
     let server = Fixture::new(
         &mut client.api,
         vec![
             (200, running.clone()),
-            (200, json!({"id":"d1","state":"resizing"})),
+            (200, json!({"id":"d1","status":"resizing"})),
             (200, running.clone()),
             (200, json!({})),
-            (200, json!({"id":"d1","state":"stopped"})),
+            (200, json!({"id":"d1","status":"stopped"})),
             (402, json!({"message":"quota"})),
+            (200, json!({"id":"d1","status":"stopped"})),
             (200, json!({})),
             (200, running),
         ],
@@ -807,10 +816,10 @@ async fn daytona_grows_online_and_restarts_after_a_declined_cold_resize() {
     let posts: Vec<_> = requests.iter().filter(|r| r.method == Method::POST).map(|r| r.path.as_str()).collect();
     assert_eq!(
         posts,
-        ["/api/sandbox/d1/resize", "/api/sandbox/d1/stop", "/api/sandbox/d1/resize", "/api/sandbox/d1/start"]
+        ["/sandboxes/d1/resize", "/sandboxes/d1/stop", "/sandboxes/d1/resize", "/sandboxes/d1/start"]
     );
-    assert_eq!(requests[1].body, json!({"cpu":4,"memory":8}));
-    assert_eq!(requests[5].body, json!({"disk":15}));
+    assert_eq!(requests[1].body, json!({"cores":4,"memory_mib":8192}));
+    assert_eq!(requests[5].body, json!({"disk_mib":15360}));
 }
 
 #[tokio::test]
@@ -985,4 +994,45 @@ async fn sprites_confirms_allocation_before_restarting_with_a_persistent_disk() 
     assert_eq!(calls[1].body, json!({"config":{"max_cpus":4,"max_ram_gb":8}}));
     assert_eq!(calls[2].body, json!({"cold":true}));
     assert!(calls[4].path.ends_with("/box/start"));
+}
+
+#[tokio::test]
+#[ignore = "requires a Daytona project key and creates a temporary V2 sandbox"]
+async fn daytona_v2_live_start() -> Result<()> {
+    let key = std::env::var("DAYTONA_API_KEY").ok().filter(|s| !s.is_empty())
+        .context("DAYTONA_API_KEY is required for Daytona V2 live verification")?;
+    let client = daytona::Client::new(&profile(ProviderId::Daytona), &key, &keys())?;
+    let tag = format!("a3dock-smoke-{}", chrono::Utc::now().timestamp_millis());
+    let request = Launch { tag: &tag, ..launch(&LaunchOptions::default()) };
+    let vm = client.create(&request).await?;
+    let check = async {
+        for _ in 0..60 {
+            let current = client.instance(&vm.id).await?.context("Sandbox disappeared")?;
+            match current.status {
+                Status::Running => {
+                    println!("Daytona V2 started {} at {}", vm.id, chrono::Utc::now().to_rfc3339());
+                    let result = client.exec(&vm.id, "printf a3dock-v2").await?;
+                    ensure!(result.exit_code == Some(0) && result.stdout == "a3dock-v2", "Toolbox check failed");
+                    return Ok(());
+                }
+                Status::Failed | Status::Deleted => bail!("Daytona failed to start the sandbox"),
+                _ => tokio::time::sleep(Duration::from_secs(2)).await,
+            }
+        }
+        bail!("Daytona did not confirm startup")
+    }.await;
+    client.delete_instance(&vm.id).await?;
+    check
+}
+
+#[tokio::test]
+async fn daytona_linux_resize_preserves_the_running_workspace_when_unsupported() {
+    let mut client = daytona::Client::new(&profile(ProviderId::Daytona), "example-credential", &keys()).unwrap();
+    let vm = json!({"id":"d1","class":"linux","status":"running","cpu":1,"memory_mib":4096,"disk_mib":10240});
+    let server = Fixture::new(&mut client.api, vec![(200, vm)]).await;
+    let err = client.resize("d1", &Resize { disk: Some(15), ..Default::default() }).await.unwrap_err();
+    assert!(err.to_string().contains("Linux"));
+    let calls = server.finish(&client).await;
+    assert_eq!(calls.len(), 2); // Includes the fixture validation read.
+    assert!(calls.iter().all(|call| call.method == Method::GET));
 }
