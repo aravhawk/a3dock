@@ -55,6 +55,11 @@ impl Client {
         bail!("Daytona has not confirmed the sandbox state.")
     }
 
+    #[cfg(test)]
+    pub(super) fn use_fixture_toolbox(&self, id: &str) {
+        self.toolboxes.write().unwrap().insert(id.into(), self.api.base.clone());
+    }
+
     async fn toolbox(&self, id: &str) -> Result<String> {
         if let Some(url) = self.toolboxes.read().unwrap().get(id) {
             return Ok(url.clone());
@@ -194,10 +199,10 @@ impl CloudProvider for Client {
             .query(&[("waitMs", "610000"), ("logs", "text")]).timeout(Duration::from_secs(620));
         let v = http::json(req.json(&json!({"shellCommand":command,"cwd":"/root","timeoutMs":600000}))).await?;
         let mut out = http::result(&v)?;
-        out.truncated |= v["truncatedHead"] == true;
         let mut page = v["logs"].clone();
         let mut cursor = String::new();
         loop {
+            out.truncated |= page["truncatedHead"] == true;
             for frame in http::list(&page, "frames")? {
                 let data = frame["data"].as_str().context("Invalid Daytona log frame.")?;
                 if frame["channel"] == "stderr" { out.stderr.push_str(data); } else { out.stdout.push_str(data); }

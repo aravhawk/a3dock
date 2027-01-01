@@ -317,6 +317,34 @@ async fn agent37_adapter_keeps_control_plane_edge_and_lifecycle_semantics() {
 }
 
 #[tokio::test]
+async fn daytona_reports_truncation_on_any_log_page() {
+    for (first, last) in [(true, false), (false, true), (false, false)] {
+        let mut c = daytona::Client::new(&profile(ProviderId::Daytona), "example-credential", &keys()).unwrap();
+        let server = Fixture::new(
+            &mut c.api,
+            vec![
+                (200, json!({"id":"p1","exitCode":0,"logs":{
+                    "frames":[{"channel":"stdout","data":"out"}],
+                    "truncatedHead":first,"nextCursor":"next","eof":false
+                }})),
+                (200, json!({
+                    "frames":[{"channel":"stderr","data":"err"}],
+                    "truncatedHead":last,"nextCursor":"end","eof":true
+                })),
+            ],
+        )
+        .await;
+        c.use_fixture_toolbox("d1");
+        let result = c.exec("d1", "example").await.unwrap();
+        assert_eq!(result.stdout, "out");
+        assert_eq!(result.stderr, "err");
+        assert_eq!(result.truncated, first || last);
+        let calls = server.finish(&c).await;
+        assert_eq!(calls[1].path, "/d1/processes/p1/logs?cursor=next");
+    }
+}
+
+#[tokio::test]
 async fn daytona_maps_terminal_api_statuses() {
     let mut c = daytona::Client::new(&profile(ProviderId::Daytona), "example-credential", &keys()).unwrap();
     let cases = [
