@@ -317,6 +317,23 @@ async fn agent37_adapter_keeps_control_plane_edge_and_lifecycle_semantics() {
 }
 
 #[tokio::test]
+async fn daytona_maps_terminal_api_statuses() {
+    let mut c = daytona::Client::new(&profile(ProviderId::Daytona), "example-credential", &keys()).unwrap();
+    let cases = [
+        ("failed", Status::Failed),
+        ("lost", Status::Failed),
+        ("deleting", Status::Deleting),
+        ("deleted", Status::Deleted),
+    ];
+    let responses = cases.iter().map(|(status, _)| (200, json!({"id":"d1","status":status}))).collect();
+    let server = Fixture::new(&mut c.api, responses).await;
+    for (raw, expected) in cases {
+        assert_eq!(c.instance("d1").await.unwrap().unwrap().status, expected, "{raw}");
+    }
+    server.finish(&c).await;
+}
+
+#[tokio::test]
 async fn daytona_creates_a_private_vm_and_requests_pause_then_start() {
     let mut c = daytona::Client::new(&profile(ProviderId::Daytona), "example-credential", &keys()).unwrap();
     let server = Fixture::new(
@@ -348,6 +365,9 @@ async fn daytona_creates_a_private_vm_and_requests_pause_then_start() {
     assert_eq!(r[0].body["disk_mib"], 10240);
     assert!(r[0].body.get("image").is_none());
     assert!(r[1].path.starts_with("/sandboxes/search?"));
+    assert_eq!(r[0].body["lifecycle_policy"]["timeout_seconds"], 86400);
+    assert_eq!(r[0].body["lifecycle_policy"]["on_timeout"], "pause");
+    assert_eq!(r[0].body["lifecycle_policy"]["idle_expiry_seconds"], 1800);
     assert_eq!(r[0].body["lifecycle_policy"]["on_idle_timeout"], "pause");
     assert_eq!(r[2].method, Method::POST);
     assert_eq!(r[2].path, "/sandboxes/d1/ports/3777/preview-url");

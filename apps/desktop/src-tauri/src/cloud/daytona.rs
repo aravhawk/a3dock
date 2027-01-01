@@ -26,9 +26,9 @@ impl Client {
             "pending" | "queued" | "starting" | "resuming" | "restoring" | "creating" | "pending_build" | "building_snapshot"
             | "pulling_snapshot" | "forking" => Status::Starting,
             "resizing" | "snapshotting" => Status::Updating,
-            "error" | "build_failed" => Status::Failed,
-            "destroying" => Status::Deleting,
-            "destroyed" => Status::Deleted,
+            "failed" | "lost" | "error" | "build_failed" => Status::Failed,
+            "deleting" | "destroying" => Status::Deleting,
+            "deleted" | "destroyed" => Status::Deleted,
             other => Status::Other(other.into()),
         };
         if let Some(url) = v["toolbox_proxy_url"].as_str().filter(|s| !s.is_empty()) {
@@ -46,7 +46,7 @@ impl Client {
     async fn wait_for(&self, id: &str, state: Status) -> Result<Instance> {
         for _ in 0..120 {
             let vm = self.instance(id).await?.context("Daytona sandbox was removed.")?;
-            ensure!(vm.id == id && vm.status != Status::Failed, "Daytona could not change sandbox state.");
+            ensure!(vm.id == id && !matches!(vm.status, Status::Failed | Status::Deleting | Status::Deleted), "Daytona could not change sandbox state.");
             if vm.status == state {
                 return Ok(vm);
             }
@@ -102,7 +102,10 @@ impl CloudProvider for Client {
             "name":m.tag, "user":"root", "labels":m.labels(), "persistent":true,
             "cpu":cpu, "cores_max":cpu, "memory_mib":memory, "memory_max_mib":memory,
             "disk_mib":u64::from(m.resources.disk) * 1024,
-            "lifecycle_policy":{"idle_expiry_seconds":1800, "on_idle_timeout":"pause"}
+            "lifecycle_policy":{
+                "timeout_seconds":86400, "on_timeout":"pause",
+                "idle_expiry_seconds":1800, "on_idle_timeout":"pause"
+            }
         });
         if !m.template("").is_empty() {
             body["image"] = json!(m.template(""));
