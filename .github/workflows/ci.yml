@@ -82,7 +82,12 @@ jobs:
         working-directory: apps/desktop/src-tauri
         env:
           DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
-        run: cargo test --locked --lib daytona_v2_live_start -- --ignored --nocapture
+        run: |
+          if [ -z "$DAYTONA_API_KEY" ]; then
+            echo "::notice::Skipping Daytona V2 live start because DAYTONA_API_KEY is not configured."
+            exit 0
+          fi
+          cargo test --locked --lib daytona_v2_live_start -- --ignored --nocapture
 
   macos:
     if: (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.draft == false
