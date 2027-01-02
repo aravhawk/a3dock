@@ -61,6 +61,7 @@ const machine = (m: Seed): MachineView => ({
   connect: false,
   connectProblem: null,
   directLink: false,
+  mcpUrl: null,
   disk: disk(4.1, 10),
   github: true,
   fromTemplate: false,
@@ -689,6 +690,26 @@ export function mockBackend(params = new URLSearchParams(location.search)): Back
         expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
         qr: mockQr(pairingUrl),
       };
+    },
+
+    async enable_mcp({ id }) {
+      if (!capabilitiesOf(id).mcpAccess) throw "This provider gives machines no public address. Use T3 Connect for outside access.";
+      patch(id, WAKING);
+      await wait(1500);
+      const mcpUrl = `https://${id.replace(/[^a-z0-9]/g, "")}mcp.agent37.app/mcp`;
+      patch(id, { state: "idle", ...idle(), mcpUrl });
+      return mcpUrl;
+    },
+
+    async disable_mcp({ id }) {
+      await wait(500);
+      patch(id, { mcpUrl: null });
+    },
+
+    async mcp_sign_in({ id }) {
+      if (!find(id).mcpUrl) throw "Turn on outside MCP access first.";
+      await wait(500);
+      return { code: "K7QM2XFD9RTA", expiresAt: new Date(Date.now() + 15 * 60_000).toISOString() };
     },
 
     async close_direct_link({ id }) {

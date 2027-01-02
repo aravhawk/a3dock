@@ -130,7 +130,7 @@ if [ -f "$dir/gateway.mjs" ]; then
   # Wait for both local services so a one-time developer enrollment never races them.
   ready=0
   for _ in {1..150}; do
-    if [ "$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' http://127.0.0.1:3777/)" = 403 ] &&
+    if [ "$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' -H 'x-a3dock-key: probe' http://127.0.0.1:3777/)" = 403 ] &&
        [ "$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' http://127.0.0.1:3774/status)" = 401 ]; then
       ready=1
       break

@@ -4,55 +4,55 @@
     "billingUrl": "https://www.agent37.com/dashboard/cloud/billing",
     "sleep": "Memory", "idleCost": "Disk and snapshots $0.08/GB-month.", "sessionShort": "No cap", "session": "No fixed cap", "wake": "About 1 s",
     "transport": "Private edge and SSH", "template": "Workspace template name", "sizing": "vm",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"diskResize":true,"billingAndCost":true,"wallet":true,"apiKeyAuth":true,"publicUrl":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"diskResize":true,"billingAndCost":true,"wallet":true,"apiKeyAuth":true,"publicUrl":true,"mcpAccess":true,"wakeOnRequest":true}
   },
   {
     "id": "boat", "name": "Boat", "keyUrl": "https://boat.dev/",
     "sleep": "Disk", "idleCost": "Stopped disk included for at least 14 days. Saved snapshots use plan quota.", "sessionShort": "Trial 2 h", "session": "Trial 2 h · paid no TTL", "wake": "Cold boot",
     "transport": "Commands and private host", "template": "Saved snapshot name", "sizing": "session",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"billingAndCost":true,"wallet":true,"apiKeyAuth":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"billingAndCost":true,"wallet":true,"apiKeyAuth":true,"mcpAccess":true,"publicUrl":true}
   },
   {
     "id": "instabox", "name": "InstaBox", "keyUrl": "https://dashboard.instabox.sh/api-keys",
     "sleep": "Memory", "idleCost": "Snapshots are free. Extra disk costs $0.08 per GiB per month.", "sessionShort": "Plan limit", "session": "Free 2–8 h · paid configurable", "wake": "Warm resume",
     "transport": "Exec and private port", "template": "Template ID or snapshot ID", "sizing": "vm",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"diskResize":true,"onlineDiskGrowth":true,"billingAndCost":true,"wallet":true,"estimatedCost":true,"oauthAuth":true,"apiKeyAuth":true,"secretProxy":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"diskResize":true,"onlineDiskGrowth":true,"billingAndCost":true,"wallet":true,"estimatedCost":true,"oauthAuth":true,"apiKeyAuth":true,"secretProxy":true,"mcpAccess":true,"publicUrl":true}
   },
   {
     "id": "daytona", "name": "Daytona", "keyUrl": "https://app.daytona.com/dashboard/keys",
     "sleep": "Memory", "idleCost": "No compute while paused. Storage uses workspace allowance and rates.", "sessionShort": "Workspace", "session": "Workspace TTL", "wake": "VM resume",
     "transport": "Toolbox and private preview", "template": "Linux image name or ID", "sizing": "vm",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"apiKeyAuth":true,"diskResize":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"apiKeyAuth":true,"diskResize":true,"mcpAccess":true,"publicUrl":true}
   },
   {
     "id": "e2b", "name": "E2B", "keyUrl": "https://e2b.dev/dashboard",
     "sleep": "Memory", "idleCost": "Compute stops on pause. Check storage terms on compatible hosts.", "sessionShort": "1–24 h", "session": "Hobby 1 h · Pro 24 h", "wake": "Warm resume",
     "transport": "envd and protected traffic", "template": "Template ID or alias", "sizing": "vm",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"apiKeyAuth":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"apiKeyAuth":true,"mcpAccess":true,"wakeOnRequest":true,"publicAtCreation":true}
   },
   {
     "id": "sprites", "name": "Fly.io Sprites", "keyUrl": "https://sprites.dev/",
     "sleep": "Memory", "idleCost": "Cold storage including suspend images $0.02/GiB-month. Idle after 30 s.", "sessionShort": "No cap", "session": "No fixed cap", "wake": "Warm or cold",
     "transport": "Sprites 2 exec and private service", "template": "Sprite/checkpoint", "sizing": "session",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"billingAndCost":true,"estimatedCost":true,"nativeSpendLimit":true,"instantWake":true,"apiKeyAuth":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"billingAndCost":true,"estimatedCost":true,"nativeSpendLimit":true,"instantWake":true,"apiKeyAuth":true,"mcpAccess":true,"wakeOnRequest":true,"publicUrl":true}
   },
   {
     "id": "blaxel", "name": "Blaxel", "keyUrl": "https://app.blaxel.ai/",
     "sleep": "Memory", "idleCost": "Snapshot and volume storage billed. Standby after ~15 s without connections.", "sessionShort": "Workspace", "session": "Workspace lifecycle", "wake": "Under 25 ms warm",
     "transport": "Sandbox API and port proxy", "template": "Sandbox image with sandbox-api", "sizing": "workload",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"apiKeyAuth":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"instantWake":true,"apiKeyAuth":true,"mcpAccess":true,"wakeOnRequest":true,"publicUrl":true}
   },
   {
     "id": "modal", "name": "Modal", "keyUrl": "https://modal.com/settings/tokens",
     "sleep": "Disk", "idleCost": "Filesystem images may incur storage charges. Compute stops after checkpoint and termination.", "sessionShort": "24 h", "session": "Up to 24 h", "wake": "Image restore",
     "transport": "Modal SDK and TLS tunnel", "template": "Registry image or saved Modal image", "sizing": "session",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"apiKeyAuth":true,"gpu":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"apiKeyAuth":true,"gpu":true,"mcpAccess":true}
   },
   {
     "id": "vercel", "name": "Vercel Sandbox", "keyUrl": "https://vercel.com/account/settings/tokens",
     "sleep": "Disk", "idleCost": "Snapshots $0.08/GB-month on paid plans. Hobby storage quota applies.", "sessionShort": "45 m–24 h", "session": "Hobby 45 min · paid 24 h", "wake": "New session",
     "transport": "Session commands and port route", "template": "Snapshot ID", "sizing": "session",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"apiKeyAuth":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"apiKeyAuth":true,"mcpAccess":true}
   },
   {
     "id": "ssh", "name": "Custom SSH / Hetzner", "keyUrl": "",

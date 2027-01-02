@@ -77,6 +77,23 @@ impl CloudProvider for Client {
         ProviderId::Vercel
     }
 
+    fn ingress_port(&self) -> u16 {
+        GATEWAY
+    }
+
+    fn closes_public_url(&self) -> bool {
+        false
+    }
+
+    /// Sandbox routes are public already; the gateway is what guards them. A new session may
+    /// get another address, and only the port declared at creation has one.
+    async fn public_url(&self, id: &str, port: u16) -> Result<Option<String>> {
+        if port != GATEWAY {
+            return Ok(None);
+        }
+        Ok(Some(self.route(id).await?.url))
+    }
+
     async fn instances(&self) -> Result<Vec<Instance>> {
         let mut result = Vec::new();
         let mut cursor = String::new();

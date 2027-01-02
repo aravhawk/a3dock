@@ -54,6 +54,21 @@ impl CloudProvider for Client {
         ProviderId::Boat
     }
 
+    async fn public_url(&self, id: &str, port: u16) -> Result<Option<String>> {
+        let v = http::json(
+            self.api
+                .post(&format!("/sandboxes/{}/host", segment(id)?))
+                .json(&json!({"port":port,"public":true,"localhost":true})),
+        )
+        .await?;
+        ensure!(v["isProtected"] != true, "Boat did not make this port public.");
+        Ok(Some(field(&v, "url")?.to_owned()))
+    }
+
+    async fn close_public_url(&self, id: &str, port: u16) -> Result<()> {
+        http::removed(self.api.delete(&format!("/sandboxes/{}/ports/{port}", segment(id)?))).await
+    }
+
     async fn instances(&self) -> Result<Vec<Instance>> {
         let mut result = vec![];
         let mut cursor = String::new();

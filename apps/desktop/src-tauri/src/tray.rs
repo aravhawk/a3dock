@@ -707,6 +707,23 @@ async fn close_direct_link(ui: State<'_, Ui>, connection: String, id: String) ->
     ui.connected(&connection)?.machine(&id).map_err(err)?.close_direct_link().await.map_err(err)
 }
 
+/// Gives the machine's MCP server a public address for outside clients. Wakes the machine.
+#[tauri::command]
+async fn enable_mcp(ui: State<'_, Ui>, connection: String, id: String) -> Res<String> {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.enable_mcp().await.map_err(err)
+}
+
+#[tauri::command]
+async fn disable_mcp(ui: State<'_, Ui>, connection: String, id: String) -> Res {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.disable_mcp().await.map_err(err)
+}
+
+/// A one-time code for the sign-in page an outside MCP client opens. Wakes the machine.
+#[tauri::command]
+async fn mcp_sign_in(ui: State<'_, Ui>, connection: String, id: String) -> Res<crate::machine::McpSignIn> {
+    ui.connected(&connection)?.machine(&id).map_err(err)?.mcp_sign_in().await.map_err(err)
+}
+
 /// Ends the sign-in running there: its command resolves false.
 #[tauri::command]
 fn cancel_login(ui: State<'_, Ui>, connection: String, id: String) -> Res {
@@ -857,6 +874,9 @@ pub fn run() {
             approve_connect_device,
             pair_device,
             close_direct_link,
+            enable_mcp,
+            disable_mcp,
+            mcp_sign_in,
             cancel_login,
             get_machine_details,
             latest_thread,

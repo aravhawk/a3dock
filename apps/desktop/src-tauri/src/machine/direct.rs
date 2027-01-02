@@ -4,7 +4,7 @@
 //! request there itself, and each pairing is a fresh one-time T3 code that expires in 15 minutes.
 //! A request to the address wakes a sleeping machine, so a paired phone reaches it asleep or not.
 
-use super::{MachineRuntime, provision};
+use super::MachineRuntime;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Serialize;
 use serde_json::Value;
@@ -59,14 +59,16 @@ impl MachineRuntime {
         self.user_action();
         let id = self.id();
         // Asked every time: the address may have been removed in the provider's dashboard.
-        let url = self
-            .provider()
-            .public_url(&id, provision::T3_PORT)
-            .await?
-            .ok_or_else(|| anyhow!("{} gave no public address for this machine", info.name))?;
-        let url = public_origin(&url)?;
+        let port = self.provider().direct_link_port();
+        if port == self.provider().ingress_port() {
+            self.upgrade(None).await?;
+        }
+        let url = self.provider().public_origin(&id, port).await?;
         if self.record().public_url.as_deref() != Some(url.as_str()) {
             self.update_record(|r| r.public_url = Some(url.clone()));
+        }
+        if port == self.provider().ingress_port() {
+            self.sync_public_access().await?;
         }
         let out = self
             .provider()
@@ -77,22 +79,18 @@ impl MachineRuntime {
     }
 
     /// Takes the public address down: devices paired through it no longer reach the machine
-    /// (until it is opened again, at a new address). Needs no wake.
-    pub async fn close_direct_link(&self) -> Result<()> {
-        self.provider().close_public_url(&self.id(), provision::T3_PORT).await?;
+    /// (until it is opened again, at a new address).
+    pub async fn close_direct_link(self: &Arc<Self>) -> Result<()> {
+        let port = self.provider().direct_link_port();
+        let previous = self.record().public_url;
         self.update_record(|r| r.public_url = None);
+        let shared = port == self.provider().ingress_port() && self.record().mcp_url.is_some();
+        if let Err(e) = self.close_public(port, shared).await {
+            self.update_record(|r| r.public_url = previous);
+            return Err(e);
+        }
         Ok(())
     }
-}
-
-/// The address as an origin: `https://host`, nothing after it.
-fn public_origin(url: &str) -> Result<String> {
-    let parsed = url::Url::parse(url).context("the provider's public address is not a URL")?;
-    ensure!(
-        parsed.scheme() == "https" && parsed.host_str().is_some() && parsed.username().is_empty() && parsed.password().is_none(),
-        "the provider's public address is not an https address"
-    );
-    Ok(parsed.origin().ascii_serialization())
 }
 
 /// T3's own one-time pairing code, made with its CLI on the machine (filesystem access is the
@@ -126,15 +124,6 @@ fn pairing(out: &str, origin: &str) -> Result<DevicePairing> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_public_address_is_an_https_origin() {
-        assert_eq!(public_origin("https://abc.agent37.app").unwrap(), "https://abc.agent37.app");
-        assert_eq!(public_origin("https://abc.agent37.app/").unwrap(), "https://abc.agent37.app");
-        assert!(public_origin("http://abc.agent37.app").is_err());
-        assert!(public_origin("https://user:pw@abc.agent37.app").is_err());
-        assert!(public_origin("abc.agent37.app").is_err());
-    }
 
     #[test]
     fn the_pairing_command_is_quoted() {

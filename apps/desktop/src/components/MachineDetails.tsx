@@ -8,7 +8,7 @@ import { capabilities, costSource, currentProvider, sizeSpec, sizingHint } from 
 import { PortPreviews } from "./PortPreviews";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { call, useAccountCall, errorText, useMachineDetails, useLatestThread } from "../api";
-import type { ConnectStatus, DevicePairing, MachineDetails as Details, LocalProject, MachineLogin, MachineView, UiState } from "../types";
+import type { ConnectStatus, DevicePairing, MachineDetails as Details, McpSignIn, LocalProject, MachineLogin, MachineView, UiState } from "../types";
 import {
   ACTIONS,
   autoSleep,
@@ -533,14 +533,83 @@ function OtherDevices(props: LoginProps) {
   return (
     <Section title="Other devices">
       {capabilities(props.m).publicUrl ? <DirectLink m={props.m} busy={props.busy} /> : null}
+      {capabilities(props.m).mcpAccess ? <McpAccess m={props.m} busy={props.busy} /> : null}
       <Connect {...props} />
     </Section>
   );
 }
 
 /**
- * Another device pairs with T3 on the machine at its permanent public address: no T3 account, and
- * a request there wakes the machine. Each pairing is a new one-time code.
+ * An MCP client elsewhere (a remote connector in another app) uses this machine's T3 at a public
+ * URL and signs in through T3's own page with a one-time code.
+ */
+function McpAccess({ m, busy }: { m: MachineView; busy: boolean }) {
+  const call = useAccountCall();
+  const caps = capabilities(m);
+  const [signIn, setSignIn] = useState<McpSignIn | null>(null);
+  const [working, setWorking] = useState<"on" | "off" | "code" | null>(null);
+  const [error, setError] = useState("");
+  const [offArmed, armOff] = useArmed();
+  const left = useSecsLeft(signIn ? Date.parse(signIn.expiresAt) : null);
+  const run = async (what: "on" | "off" | "code") => {
+    setWorking(what);
+    setError("");
+    try {
+      if (what === "on") await call("enable_mcp", { id: m.id });
+      else if (what === "code") setSignIn(await call("mcp_sign_in", { id: m.id }));
+      else {
+        await call("disable_mcp", { id: m.id });
+        setSignIn(null);
+      }
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setWorking(null);
+    }
+  };
+  const disabled = busy || working !== null;
+  return (
+    <div className="line is-stacked direct-link">
+      <div className="summary-line">
+        <span className="line-text">
+          <span className="line-title">Outside MCP clients</span>
+          <span className="hint">
+            {!m.mcpUrl
+              ? "Let an MCP client in another app use this machine's T3."
+              : caps.wakeOnRequest
+                ? "On · a request wakes the machine"
+                : "On · works while the machine is awake"}
+          </span>
+        </span>
+        <Button variant="outline" size="compact" disabled={disabled} onClick={() => void run(m.mcpUrl ? "code" : "on")}>
+          {(working === "on" || working === "code") && <Spinner />}
+          {m.mcpUrl ? "Sign-in code" : working === "on" ? "Turning on…" : "Get MCP URL"}
+        </Button>
+      </div>
+      {m.mcpUrl ? <DeviceCode code={m.mcpUrl} /> : null}
+      {signIn && left > 0 ? (
+        <>
+          <span className="hint">Enter this on the sign-in page the client opens. Works once, for {timeLeft(left)}.</span>
+          <DeviceCode code={signIn.code} />
+        </>
+      ) : null}
+      {error ? <p className="hint is-error" role="alert">{error}</p> : null}
+      {m.mcpUrl ? (
+        <span className="hint direct-link-off">
+          {/* Neither permanent nor fixed at creation: it does not outlast a session. */}
+          {!caps.publicUrl && !caps.publicAtCreation ? "The URL can change when the machine wakes. " : null}
+          <InlineButton disabled={disabled} onClick={() => armOff(() => void run("off"))}>
+            {working === "off" ? "Turning off…" : offArmed ? "Click again to turn off" : "Turn off"}
+          </InlineButton>
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Another device pairs with T3 on the machine at its permanent public address: no T3 account.
+ * Each pairing is a new one-time code.
  */
 function DirectLink({ m, busy }: { m: MachineView; busy: boolean }) {
   const call = useAccountCall();
@@ -571,7 +640,11 @@ function DirectLink({ m, busy }: { m: MachineView; busy: boolean }) {
         <span className="line-text">
           <span className="line-title">Direct link</span>
           <span className="hint">
-            {m.directLink ? "On · works while it sleeps: opening it wakes the machine" : "Pair T3 Code on your phone with a QR code. No T3 account needed."}
+            {!m.directLink
+              ? "Pair T3 Code on your phone with a QR code. No T3 account needed."
+              : capabilities(m).wakeOnRequest
+                ? "On · works while it sleeps: opening it wakes the machine"
+                : "On · works while the machine is awake"}
           </span>
         </span>
         <Button variant="outline" size="compact" disabled={disabled} onClick={() => void run("pair")}>

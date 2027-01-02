@@ -75,6 +75,18 @@ impl CloudProvider for Client {
         ProviderId::Daytona
     }
 
+    async fn public_url(&self, id: &str, port: u16) -> Result<Option<String>> {
+        let path = format!("/sandboxes/{}/ports/{port}", segment(id)?);
+        let req = self.api.request(reqwest::Method::PUT, &path).json(&json!({"public":true}));
+        let v = http::json(req).await?;
+        ensure!(v["public"] == true, "Daytona did not make this port public.");
+        Ok(Some(field(&v, "url")?.to_owned()))
+    }
+
+    async fn close_public_url(&self, id: &str, port: u16) -> Result<()> {
+        http::removed(self.api.delete(&format!("/sandboxes/{}/ports/{port}", segment(id)?))).await
+    }
+
     async fn instances(&self) -> Result<Vec<Instance>> {
         let mut result = Vec::new();
         let mut cursor = String::new();

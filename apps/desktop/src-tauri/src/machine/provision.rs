@@ -277,6 +277,7 @@ pub async fn create(
         next_due_at: None,
         connect: false,
         public_url: None,
+        mcp_url: None,
         from_template: m.template.is_some() || !options.template.is_empty(),
         github: None,
         wanted_disk_gb: None,

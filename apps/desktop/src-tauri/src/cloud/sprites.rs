@@ -11,6 +11,13 @@ impl Client {
     pub fn new(_: &Profile, key: &str, _: &KeyStore) -> Result<Self> {
         Ok(Self { api: Api::new(ProviderId::Sprites, "https://api.sprites.dev/v1", key)? })
     }
+    async fn url_auth(&self, id: &str, auth: &str) -> Result<Value> {
+        let path = format!("/sprites/{}", segment(id)?);
+        let req = self.api.request(reqwest::Method::PUT, &path).json(&json!({"url_settings":{"auth":auth}}));
+        let v = http::json(req).await?;
+        ensure!(v["url_settings"]["auth"] == auth, "Sprites did not confirm who may open this URL.");
+        Ok(v)
+    }
     async fn transition(&self, id: &str, op: &str) -> Result<()> {
         events(&http::bytes(self.api.post(&format!("/sprites/{}/{op}", segment(id)?)).json(&json!({}))).await?)?;
         Ok(())
@@ -66,6 +73,22 @@ impl CloudProvider for Client {
     }
     fn id(&self) -> ProviderId {
         ProviderId::Sprites
+    }
+
+    fn ingress_port(&self) -> u16 {
+        GATEWAY
+    }
+
+    /// A Sprite has one URL, for its one HTTP service: the gateway, which then guards it alone.
+    async fn public_url(&self, id: &str, port: u16) -> Result<Option<String>> {
+        if port != GATEWAY {
+            return Ok(None);
+        }
+        Ok(Some(field(&self.url_auth(id, "public").await?, "url")?.to_owned()))
+    }
+
+    async fn close_public_url(&self, id: &str, _port: u16) -> Result<()> {
+        self.url_auth(id, "sprite").await.map(drop)
     }
 
     async fn instances(&self) -> Result<Vec<Instance>> {
@@ -187,8 +210,17 @@ impl CloudProvider for Client {
 
     async fn route(&self, id: &str) -> Result<Edge> {
         let v = http::json(self.api.get(&format!("/sprites/{}", segment(id)?))).await?;
-        ensure!(v["url_settings"]["auth"] == "sprite", "This Sprite needs a private service URL.");
-        Edge::new(&http::trusted_url(field(&v, "url")?, &["sprites.app"])?).header("authorization", &self.api.bearer())
+        // "public" while outside clients may use it; the gateway key still guards everything else.
+        ensure!(
+            matches!(v["url_settings"]["auth"].as_str(), Some("sprite" | "public")),
+            "This Sprite needs a known service URL setting."
+        );
+        let edge = Edge::new(&http::trusted_url(field(&v, "url")?, &["sprites.app"])?);
+        // A public URL checks nothing, so it would hand the account's token to the guest.
+        if v["url_settings"]["auth"] == "public" {
+            return Ok(edge);
+        }
+        edge.header("authorization", &self.api.bearer())
     }
 
     async fn usage(&self, from: NaiveDate, to: NaiveDate, ids: &[String]) -> Result<Usage> {
