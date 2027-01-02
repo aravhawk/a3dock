@@ -81,6 +81,8 @@ impl MachineRuntime {
         ensure!(self.record().mcp_url.is_some(), "Turn on outside MCP access first.");
         self.ensure_awake("signing an outside MCP client in").await?;
         self.user_action();
+        // The client is about to use the address: one restarted outside this app may have moved.
+        self.refresh_public_access().await?;
         let scopes: String = CODE_SCOPES.iter().map(|s| format!(" --scope {s}")).collect();
         let command = format!(
             "HOME=/root /root/.local/bin/t3 auth pairing create --json --ttl {CODE_TTL} --label {}{scopes}",
@@ -137,7 +139,7 @@ impl MachineRuntime {
         Ok(())
     }
 
-    /// After a wake, where the provider's address need not have lasted or the disk may be an
+    /// After a wake or a resize, where the provider's address need not have lasted or the disk may be an
     /// older image: reads it again and tells the guest.
     pub(super) async fn refresh_public_access(&self) -> Result<()> {
         let record = self.record();

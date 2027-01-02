@@ -434,6 +434,10 @@ impl MachineRuntime {
         .await;
         *self.resizing.lock().unwrap() = None;
         if result.is_ok() {
+            // A restarted session may have another public address.
+            if let Err(e) = self.refresh_public_access().await {
+                tracing::warn!("restoring {id}'s public address: {e:#}");
+            }
             // Read again on the next poll: this one is from before the boot.
             self.disk.lock().unwrap().usage = None;
             self.send_activity(false).await;
