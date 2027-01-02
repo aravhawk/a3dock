@@ -685,7 +685,7 @@ An MCP client elsewhere (a remote connector in another app) signs in with T3's M
 
 **The public ingress** (`gateway.mjs`):
 - Serves nothing until the desktop writes `/root/.a3dock/public-access.json` (`{instance, origin, full}`). A file naming another instance is ignored.
-- Port 3779 serves public requests only. Providers use it where each port has its own URL, so the keyed port 3777 stays private. Providers with one URL or declared ports (Blaxel, Vercel, Modal, Sprites, E2B) use 3777, where a request without a key is public.
+- Port 3779 serves public requests only. Providers use it where each port has its own URL, so the keyed port 3777 stays private. Providers with declared ports (Blaxel, Vercel, Modal, E2B) use 3777, where a request without a key is public.
 - Forwards only the OAuth, metadata, `/mcp` and consent page paths to T3 on 3773, with no dot segments or escapes. With `full` (the direct link, where it shares this port) it forwards every path. T3 authenticates each request.
 - Keeps the client's `authorization` and `cookie`. Drops `x-forwarded-*`, `forwarded` and provider headers, and sets `x-forwarded-for: 192.0.2.1` so T3 never takes the loopback peer for a private-network client.
 
@@ -695,7 +695,6 @@ An MCP client elsewhere (a remote connector in another app) signs in with T3's M
 | - | - | - | - |
 | Agent37 | public port (3779) | yes | yes |
 | Blaxel | public preview (3777) | yes | yes |
-| Sprites | its URL set to `public` while on (3777). The desktop then stops sending its token there | yes | yes |
 | E2B | `3777-<id>.<domain>`, only for a sandbox created with **Public address** (E2B cannot change it later). `e2b.app` only | while the sandbox lives | yes (`autoResume`) |
 | Daytona | public port (3779) | yes | no |
 | Boat | public host (3779) | yes | no |
@@ -703,6 +702,7 @@ An MCP client elsewhere (a remote connector in another app) signs in with T3's M
 | Modal | its tunnel (3777) | no: a restore gets another | no |
 | Vercel | its route (3777) | no: a new session may get another | no |
 | Custom SSH | none: use T3 Connect | | |
+| Sprites | none: use T3 Connect. A Sprite has one URL, and making it public would send the account token the desktop authenticates with to an address that checks nothing | | |
 
 Where the address is not permanent, the desktop reads it again after each wake and rewrites the file. Turning access off deletes the address where the provider can; for Modal, Vercel and E2B it wakes the machine and removes the file.
 

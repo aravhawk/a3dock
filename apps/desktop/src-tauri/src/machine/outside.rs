@@ -108,7 +108,7 @@ impl MachineRuntime {
             self.sync_public_access().await?;
         }
         if !shared {
-            self.provider().withdraw_public_url(&self.id(), port).await?;
+            self.provider().close_public_url(&self.id(), port).await?;
             if ingress && self.power() == Power::Running {
                 self.sync_public_access().await?;
             }

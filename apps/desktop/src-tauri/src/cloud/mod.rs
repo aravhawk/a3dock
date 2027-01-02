@@ -526,23 +526,7 @@ impl Provider {
             .public_url(id, port)
             .await?
             .ok_or_else(|| anyhow!("{} gives machines no public address. Use T3 Connect instead.", self.info().name))?;
-        self.reroute(id).await?;
         origin(&url)
-    }
-
-    pub async fn withdraw_public_url(&self, id: &str, port: u16) -> Result<()> {
-        self.close_public_url(id, port).await?;
-        self.reroute(id).await
-    }
-
-    /// Opening or closing a public address can change what the private route must send: no
-    /// provider credential may travel to an address that no longer checks it.
-    async fn reroute(&self, id: &str) -> Result<()> {
-        if self.routes.read().unwrap().contains_key(id) {
-            self.invalidate(id);
-            self.prepare(id).await?;
-        }
-        Ok(())
     }
 
     pub async fn exec_ok(&self, id: &str, command: &str) -> Result<String> {

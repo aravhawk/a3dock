@@ -26,7 +26,6 @@ const EDGES = {
   e2b: { origin: "https://3777-box.e2b.app", headers: { host: "169.254.0.21:3777", "e2b-sandbox-id": "box" } },
   instabox: { origin: "https://3779-box.instabox.app", headers: { host: "127.0.0.1:3779", forwarded: "for=10.0.0.1" } },
   modal: { origin: "https://abc.modal.host", headers: { host: "10.0.0.5:3777", "x-forwarded-for": "100.64.0.1" } },
-  sprites: { origin: "https://box-a1.sprites.app", headers: { host: "[fdf::1]:3777", "x-forwarded-proto": "http" } },
   vercel: { origin: "https://sb-abc.vercel.run", headers: { host: "127.0.0.1:3777", "x-vercel-id": "iad1" } },
 };
 const publicProviders = providers.filter((p) => p.capabilities.mcpAccess).map((p) => p.id);

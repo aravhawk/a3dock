@@ -1140,25 +1140,6 @@ async fn every_provider_gives_outside_clients_an_https_origin_or_says_it_has_non
                 assert_eq!(r[0].body, json!({"port":3779,"access":"public"}));
                 assert_eq!(r[1].method, Method::DELETE);
             }
-            ProviderId::Sprites => {
-                let mut c = sprites::Client::new(&profile(id), "example-credential", &keys()).unwrap();
-                let open = json!({"url":"https://box-a1.sprites.app","url_settings":{"auth":"public"}});
-                let shut = json!({"url":"https://box-a1.sprites.app","url_settings":{"auth":"sprite"}});
-                let server = Fixture::new(&mut c.api, vec![(200, open), (200, shut)]).await;
-                assert_origin(&c, "box", "https://box-a1.sprites.app").await;
-                let r = server.finish(&c).await;
-                assert_eq!(r[0].body, json!({"url_settings":{"auth":"public"}}));
-                assert_eq!(r[1].body, json!({"url_settings":{"auth":"sprite"}}));
-
-                // The account token never travels to a URL that no longer checks it.
-                let mut c = sprites::Client::new(&profile(id), "example-credential", &keys()).unwrap();
-                let open = json!({"url":"https://box-a1.sprites.app","url_settings":{"auth":"public"}});
-                let shut = json!({"url":"https://box-a1.sprites.app","url_settings":{"auth":"sprite"}});
-                let server = Fixture::new(&mut c.api, vec![(200, open), (200, shut)]).await;
-                assert!(!c.route("box").await.unwrap().headers.contains_key("authorization"));
-                assert!(c.route("box").await.unwrap().headers.contains_key("authorization"));
-                server.finish(&c).await;
-            }
             ProviderId::Vercel => {
                 let mut c = vercel::Client::new(&profile(id), "example-credential", &keys()).unwrap();
                 let sandbox = json!({"routes":[{"port":3777,"url":"https://sb-abc.vercel.run"}]});
@@ -1193,6 +1174,14 @@ async fn every_provider_gives_outside_clients_an_https_origin_or_says_it_has_non
                 let r = server.finish(&c).await;
                 assert_eq!(r[0].body["network"], json!({"allowPublicTraffic":true,"exposeLocalhostPorts":false}));
                 assert_eq!(r[0].body["autoResume"], json!({"enabled":true}));
+            }
+            // A Sprite has one URL for private and public traffic: opening it would send the
+            // account token the desktop authenticates with to an address that checks nothing.
+            ProviderId::Sprites => {
+                assert!(!id.capabilities().mcp_access && !id.capabilities().public_url);
+                let c = sprites::Client::new(&profile(id), "example-credential", &keys()).unwrap();
+                assert!(c.public_url("box", PUBLIC).await.unwrap().is_none());
+                continue;
             }
             ProviderId::Ssh => {
                 assert!(!id.capabilities().mcp_access);

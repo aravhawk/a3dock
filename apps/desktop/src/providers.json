@@ -34,7 +34,7 @@
     "id": "sprites", "name": "Fly.io Sprites", "keyUrl": "https://sprites.dev/",
     "sleep": "Memory", "idleCost": "Cold storage including suspend images $0.02/GiB-month. Idle after 30 s.", "sessionShort": "No cap", "session": "No fixed cap", "wake": "Warm or cold",
     "transport": "Sprites 2 exec and private service", "template": "Sprite/checkpoint", "sizing": "session",
-    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"billingAndCost":true,"estimatedCost":true,"nativeSpendLimit":true,"instantWake":true,"apiKeyAuth":true,"mcpAccess":true,"wakeOnRequest":true,"publicUrl":true}
+    "capabilities": {"autoSleep":true,"snapshotsOrBaseEnv":true,"templateBuilder":true,"resize":true,"previews":true,"sshExecTransport":true,"billingAndCost":true,"estimatedCost":true,"nativeSpendLimit":true,"instantWake":true,"apiKeyAuth":true}
   },
   {
     "id": "blaxel", "name": "Blaxel", "keyUrl": "https://app.blaxel.ai/",
