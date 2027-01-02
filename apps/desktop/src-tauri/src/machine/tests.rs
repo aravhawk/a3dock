@@ -269,6 +269,7 @@ pub(crate) async fn harness(test: &str, state: Status, on: &str, revision: &str,
         next_due_at: None,
         connect: false,
         public_url: None,
+        mcp_url: None,
         from_template: false,
         size_selected: true,
         github: None,
@@ -1007,6 +1008,75 @@ async fn the_direct_link_pairs_another_device_at_a_public_address() {
     assert!(h.fake.instance(&id).unwrap().public_ports.iter().all(|p| p.port != provision::T3_PORT));
     assert_eq!(h.machine.record().public_url, None);
     h.machine.close_direct_link().await.unwrap();
+}
+
+/// The machine's answers while outside MCP access is on: T3's metadata through the gateway
+/// (the issuer the gateway was just told, unless `stuck` on another), and a sign-in code.
+/// Returns the access files written and the commands run for them.
+fn script_mcp(h: &Harness, stuck: Option<&'static str>) -> Ran {
+    let ran = Ran::default();
+    let seen = ran.clone();
+    let told = std::sync::Mutex::new(Value::Null);
+    h.fake.on_exec(move |_, cmd, _| {
+        let out = if cmd.starts_with("curl -sf") && cmd.contains("/.well-known/oauth-authorization-server") {
+            json!({"issuer": stuck.map_or_else(|| told.lock().unwrap()["origin"].clone(), Value::from)}).to_string()
+        } else if cmd.contains("t3 auth pairing create") {
+            seen.lock().unwrap().push(cmd.to_owned());
+            json!({"credential": "SIGNIN", "expiresAt": "2030-01-01T00:00:00.000Z"}).to_string()
+        } else if cmd.contains("public-access.json") || cmd.contains("mkdir -p /root/.a3dock") {
+            // The upload and removal of the access file: this fake has no /root.
+            let sent = cmd.split("printf %s ").nth(1).and_then(|rest| rest.split(' ').next());
+            if let Some(sent) = sent.filter(|_| cmd.contains("public-access.json")) {
+                use base64::Engine;
+                let file = base64::engine::general_purpose::STANDARD.decode(sent).unwrap();
+                let file = String::from_utf8(file).unwrap();
+                *told.lock().unwrap() = serde_json::from_str(&file).unwrap();
+                seen.lock().unwrap().push(file);
+            } else {
+                seen.lock().unwrap().push(cmd.to_owned());
+            }
+            String::new()
+        } else {
+            return None;
+        };
+        Some(ExecReply::Done(ExecResult { exit_code: Some(0), stdout: out, ..Default::default() }))
+    });
+    ran
+}
+
+#[tokio::test]
+async fn outside_mcp_access_publishes_the_gateway_and_takes_it_down_again() {
+    let h = harness("mcp", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    let ran = script_mcp(&h, None);
+    let id = h.machine.id();
+    let url = h.machine.enable_mcp().await.unwrap();
+    let ports = h.fake.instance(&id).unwrap().public_ports;
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].port, crate::cloud::PUBLIC, "never T3's own port");
+    assert_eq!(url, format!("{}/mcp", ports[0].url));
+    assert_eq!(h.machine.record().mcp_url.as_deref(), Some(url.as_str()));
+    let told = json!({"instance": id, "origin": ports[0].url, "full": false}).to_string();
+    assert!(ran.lock().unwrap().contains(&told), "{:?}", ran.lock().unwrap());
+
+    let code = h.machine.mcp_sign_in().await.unwrap();
+    assert_eq!(code.code, "SIGNIN");
+    let made = ran.lock().unwrap().iter().find(|c| c.contains("pairing create")).unwrap().clone();
+    assert!(made.contains("--scope orchestration:operate") && !made.contains("access:"), "{made}");
+
+    h.machine.disable_mcp().await.unwrap();
+    assert!(h.fake.instance(&id).unwrap().public_ports.is_empty());
+    assert_eq!(h.machine.record().mcp_url, None);
+    assert!(ran.lock().unwrap().iter().any(|c| c.starts_with("rm -f /root/.a3dock/public-access.json")));
+    assert!(h.machine.mcp_sign_in().await.is_err());
+}
+
+/// A gateway that doesn't answer with the public address leaves nothing published.
+#[tokio::test]
+async fn outside_mcp_access_stays_off_when_the_address_does_not_work() {
+    let h = harness("mcp-bad", Status::Running, "1.0", &provision::revision(), "1.0").await;
+    script_mcp(&h, Some("http://10.0.0.1:3773"));
+    assert!(h.machine.enable_mcp().await.is_err());
+    assert_eq!(h.machine.record().mcp_url, None);
 }
 
 /// Removed in the provider's dashboard, the address is made again on the next pairing.

@@ -4,6 +4,8 @@
 mod capture;
 pub mod connect;
 pub mod direct;
+pub mod outside;
+pub use outside::McpSignIn;
 mod link;
 pub mod login;
 mod handoff;
@@ -838,6 +840,9 @@ impl MachineRuntime {
             tracing::warn!("upgrading {id}: {e:#}");
             // Provisioning may have restarted T3 on the new version before it failed.
             self.fetch_descriptor().await;
+        }
+        if let Err(e) = self.refresh_public_access().await {
+            tracing::warn!("restoring {id}'s public address: {e:#}");
         }
         // With the activity that keeps it up meanwhile.
         tokio::join!(self.on_ready(), self.send_activity(resumed));

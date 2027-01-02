@@ -82,6 +82,32 @@ impl CloudProvider for Client {
         true
     }
 
+    fn ingress_port(&self) -> u16 {
+        GATEWAY
+    }
+
+    async fn public_url(&self, id: &str, port: u16) -> Result<Option<String>> {
+        let path = format!("/sandboxes/{}/previews", segment(id)?);
+        let name = format!("a3dock-public-{port}");
+        let preview = match http::optional(self.request(Method::GET, &format!("{path}/{name}"))).await? {
+            Some(found) => found,
+            None => {
+                let body = json!({"metadata":{"name":name},"spec":{"port":port,"public":true}});
+                http::json(self.request(Method::POST, &path).json(&body)).await?
+            }
+        };
+        ensure!(
+            preview["spec"]["public"] == true && preview["spec"]["port"] == port,
+            "Blaxel did not make this preview public."
+        );
+        Ok(Some(field(&preview["spec"], "url")?.to_owned()))
+    }
+
+    async fn close_public_url(&self, id: &str, port: u16) -> Result<()> {
+        let path = format!("/sandboxes/{}/previews/a3dock-public-{port}", segment(id)?);
+        http::removed(self.request(Method::DELETE, &path)).await
+    }
+
     async fn instances(&self) -> Result<Vec<Instance>> {
         let mut result = Vec::new();
         let mut cursor = String::new();

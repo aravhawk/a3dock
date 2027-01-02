@@ -51,6 +51,7 @@ export interface MachineView {
   connect: boolean; // T3 Connect is on: the user's other devices reach it with their T3 account
   connectProblem: string | null; // why other devices can't reach it through T3 Connect, as last checked; null when fine or unknown
   directLink: boolean; // its direct link is open: other devices pair with it at its public address (providers with `publicUrl`)
+  mcpUrl: string | null; // its public MCP address, while outside MCP access is on (providers with `mcpAccess`)
   disk: DiskView | null; // null while unknown
   github: boolean | null; // `gh` is signed in there; null while unknown
   fromTemplate: boolean; // created from the user's base env template
@@ -105,6 +106,12 @@ export interface ConnectStatus {
   reachable: boolean | null; // other devices reach it now; null while off or when its T3 can't tell
   problem: string | null; // why they don't, in T3's words
   waiting: { code: string; client: string }[]; // devices T3 Connect holds until approved here
+}
+
+/** A one-time code for the sign-in page an outside MCP client opens (`mcp_sign_in`). */
+export interface McpSignIn {
+  code: string;
+  expiresAt: string;
 }
 
 /** A one-time pairing for another device at the machine's public address (`pair_device`). */
@@ -266,7 +273,10 @@ export interface Commands {
   connect_status: [{ id: string }, ConnectStatus]; // never wakes it: rejects while it isn't running
   approve_connect_device: [{ id: string; code: string }, void];
   pair_device: [{ id: string }, DevicePairing]; // wakes it; opens the direct link if needed
-  close_direct_link: [{ id: string }, void]; // takes the public address down; needs no wake
+  close_direct_link: [{ id: string }, void]; // takes the public address down
+  enable_mcp: [{ id: string }, string]; // wakes it; gives its MCP server a public URL
+  disable_mcp: [{ id: string }, void];
+  mcp_sign_in: [{ id: string }, McpSignIn]; // wakes it; a one-time code for the sign-in page
   cancel_login: [{ id: string }, void];
   /** Opens an authenticated browser terminal. */
   open_terminal: [{ id: string; request?: TerminalRequest }, void];

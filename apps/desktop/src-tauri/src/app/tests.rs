@@ -153,6 +153,7 @@ fn record(id: &str, port: u16) -> crate::store::Machine {
         next_due_at: None,
         connect: false,
         public_url: None,
+        mcp_url: None,
         from_template: false,
         size_selected: true,
         github: None,

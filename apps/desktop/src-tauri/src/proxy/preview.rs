@@ -31,7 +31,7 @@ const START_TERMINAL: &str = include_str!("../machine/terminal.sh");
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
 pub fn dev_port(port: u16) -> bool {
-    port >= 1024 && !matches!(port, 3773..=3778 | 22022 | 49983)
+    port >= 1024 && !matches!(port, 3773..=3779 | 22022 | 49983)
 }
 
 fn ports(table: &str) -> Vec<u16> {

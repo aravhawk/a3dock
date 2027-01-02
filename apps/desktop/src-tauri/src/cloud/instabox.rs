@@ -85,6 +85,18 @@ impl CloudProvider for Client {
         vm.kind == "fixed"
     }
 
+    async fn public_url(&self, id: &str, port: u16) -> Result<Option<String>> {
+        let req = self.request(Method::POST, &format!("/machines/{}/ports", segment(id)?)).await?;
+        let v = http::json(req.json(&json!({"port":port,"access":"public"}))).await?;
+        ensure!(v["access"] == "public", "InstaBox did not make this port public.");
+        Ok(Some(field(&v, "url")?.to_owned()))
+    }
+
+    async fn close_public_url(&self, id: &str, port: u16) -> Result<()> {
+        let path = format!("/machines/{}/ports/{port}", segment(id)?);
+        http::removed(self.request(Method::DELETE, &path).await?).await
+    }
+
     async fn wallet(&self) -> Result<Option<Wallet>> {
         let usage = http::json(self.request(Method::GET, "/usage").await?).await?;
         // autoTopUp in /usage reports feature availability, not opt-in.

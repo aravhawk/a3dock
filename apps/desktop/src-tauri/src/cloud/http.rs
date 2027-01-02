@@ -154,6 +154,15 @@ pub async fn checked(response: Response) -> Result<Response> {
     Err(Refusal { status, trial_limit }.into())
 }
 
+/// A delete, whatever it answers. One already gone is no error.
+pub async fn removed(req: RequestBuilder) -> Result<()> {
+    let response = send(req).await?;
+    if response.status() != StatusCode::NOT_FOUND {
+        checked(response).await?;
+    }
+    Ok(())
+}
+
 pub async fn response(req: RequestBuilder) -> Result<Response> {
     checked(send(req).await?).await
 }

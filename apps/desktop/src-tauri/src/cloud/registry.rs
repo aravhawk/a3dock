@@ -70,9 +70,15 @@ pub struct ProviderCapabilities {
     pub previews: bool,
     pub secret_proxy: bool,
     pub gpu: bool,
-    /// A permanent, credential-free HTTPS address for T3 on a machine, which wakes it: another
-    /// device pairs with it directly (`CloudProvider::public_url`).
+    /// A permanent, credential-free HTTPS address for a machine: another device pairs with T3
+    /// there directly (`CloudProvider::public_url`).
     pub public_url: bool,
+    /// A credential-free HTTPS address outside MCP clients can use, permanent or not.
+    pub mcp_access: bool,
+    /// A request to the public address wakes a sleeping machine.
+    pub wake_on_request: bool,
+    /// The public address must be chosen when the machine is created (`LaunchOptions::public`).
+    pub public_at_creation: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

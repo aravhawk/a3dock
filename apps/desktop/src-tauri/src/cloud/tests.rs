@@ -1084,3 +1084,122 @@ async fn daytona_linux_resize_preserves_the_running_workspace_when_unsupported()
     assert_eq!(calls.len(), 2); // Includes the fixture validation read.
     assert!(calls.iter().all(|call| call.method == Method::GET));
 }
+
+/// Each provider's answer to "where do outside MCP clients reach this machine", over its own
+/// control plane. A provider added to the registry fails here until it has one, or says it has none.
+#[tokio::test]
+async fn every_provider_gives_outside_clients_an_https_origin_or_says_it_has_none() {
+    for &id in ProviderId::ALL {
+        match id {
+            ProviderId::Agent37 => {
+                let fake = agent37::fake::FakeAgent37::start().await;
+                let p = Provider::from(fake.client());
+                let i = p.create(&launch(&LaunchOptions::default())).await.unwrap();
+                let origin = p.public_origin(&i.id, p.ingress_port()).await.unwrap();
+                assert!(origin.starts_with("https://"));
+                assert_eq!(p.public_origin(&i.id, p.ingress_port()).await.unwrap(), origin, "the same address");
+                assert_eq!(fake.instance(&i.id).unwrap().public_ports[0].port, PUBLIC);
+                p.close_public_url(&i.id, p.ingress_port()).await.unwrap();
+                assert!(fake.instance(&i.id).unwrap().public_ports.is_empty());
+            }
+            ProviderId::Blaxel => {
+                let mut c = blaxel::Client::new(&profile(id), "example-credential", &keys()).unwrap();
+                let preview = json!({"spec":{"port":3777,"public":true,"url":"https://abc.preview.bl.run/"}});
+                let server = Fixture::new(&mut c.api, vec![(404, json!({})), (200, preview), (200, json!({}))]).await;
+                assert_origin(&c, "box", "https://abc.preview.bl.run").await;
+                let r = server.finish(&c).await;
+                assert_eq!(r[1].path, "/v0/sandboxes/box/previews");
+                assert_eq!(r[1].body["spec"], json!({"port":3777,"public":true}));
+                assert_eq!((&r[2].method, r[2].path.as_str()), (&Method::DELETE, "/v0/sandboxes/box/previews/a3dock-public-3777"));
+            }
+            ProviderId::Daytona => {
+                let mut c = daytona::Client::new(&profile(id), "example-credential", &keys()).unwrap();
+                let port = json!({"port":3779,"public":true,"url":"https://3779-box.proxy.daytona.works"});
+                let server = Fixture::new(&mut c.api, vec![(201, port), (204, json!(""))]).await;
+                assert_origin(&c, "box", "https://3779-box.proxy.daytona.works").await;
+                let r = server.finish(&c).await;
+                assert_eq!((&r[0].method, r[0].path.as_str()), (&Method::PUT, "/sandboxes/box/ports/3779"));
+                assert_eq!(r[0].body, json!({"public":true}));
+                assert_eq!(r[1].method, Method::DELETE);
+            }
+            ProviderId::Boat => {
+                let mut c = boat::Client::new(&profile(id), "example-credential", &keys()).unwrap();
+                let hosted = json!({"url":"https://box-3779.on.boat.dev","access":"public","isProtected":false});
+                let server = Fixture::new(&mut c.api, vec![(200, hosted), (200, json!({}))]).await;
+                assert_origin(&c, "box", "https://box-3779.on.boat.dev").await;
+                let r = server.finish(&c).await;
+                assert_eq!(r[0].body, json!({"port":3779,"public":true,"localhost":true}));
+                assert!(r[1].path.ends_with("/sandboxes/box/ports/3779"));
+            }
+            ProviderId::Instabox => {
+                let mut c = instabox::Client::new(&profile(id), "example-credential", &keys()).unwrap();
+                let port = json!({"access":"public","url":"https://3779-box.instabox.app"});
+                let server = Fixture::new(&mut c.api, vec![(201, port), (200, json!({}))]).await;
+                assert_origin(&c, "box", "https://3779-box.instabox.app").await;
+                let r = server.finish(&c).await;
+                assert_eq!(r[0].body, json!({"port":3779,"access":"public"}));
+                assert_eq!(r[1].method, Method::DELETE);
+            }
+            ProviderId::Vercel => {
+                let mut c = vercel::Client::new(&profile(id), "example-credential", &keys()).unwrap();
+                let sandbox = json!({"routes":[{"port":3777,"url":"https://sb-abc.vercel.run"}]});
+                let server = Fixture::new(&mut c.api, vec![(200, sandbox)]).await;
+                assert_origin(&c, "box", "https://sb-abc.vercel.run").await;
+                assert!(!c.closes_public_url());
+                server.finish(&c).await;
+            }
+            ProviderId::Modal => {
+                let mut c = modal::Client::new(&profile(id), "ak-test:as-test", &keys()).unwrap();
+                c.fixture = Some(Box::new(|op, _, _| {
+                    assert_eq!(op, "route");
+                    Ok(json!({"url":"https://abc.modal.host"}))
+                }));
+                assert_origin(&c, "sb-box", "https://abc.modal.host").await;
+                assert!(!c.closes_public_url());
+            }
+            ProviderId::E2b => {
+                let mut c = e2b::Client::new(&profile(id), "example-credential", &keys()).unwrap();
+                let open = json!({"sandboxID":"box","envdAccessToken":"process","trafficAccessToken":null});
+                let shut = json!({"sandboxID":"old","envdAccessToken":"process","trafficAccessToken":"port"});
+                let created = json!({"sandboxID":"box","envdAccessToken":"process"});
+                let server = Fixture::new(&mut c.api, vec![(201, created), (200, open), (200, shut)]).await;
+                let options = LaunchOptions { public: true, ..Default::default() };
+                options.validate(id).unwrap();
+                assert!(options.validate(ProviderId::Daytona).is_err());
+                c.create(&launch(&options)).await.unwrap();
+                c.start("box").await.unwrap();
+                assert_origin(&c, "box", "https://3777-box.e2b.app").await;
+                let e = c.public_url("old", GATEWAY).await.unwrap_err().to_string();
+                assert!(e.contains("private traffic"), "{e}");
+                let r = server.finish(&c).await;
+                assert_eq!(r[0].body["network"], json!({"allowPublicTraffic":true,"exposeLocalhostPorts":false}));
+                assert_eq!(r[0].body["autoResume"], json!({"enabled":true}));
+            }
+            // A Sprite has one URL for private and public traffic: opening it would send the
+            // account token the desktop authenticates with to an address that checks nothing.
+            ProviderId::Sprites => {
+                assert!(!id.capabilities().mcp_access && !id.capabilities().public_url);
+                let c = sprites::Client::new(&profile(id), "example-credential", &keys()).unwrap();
+                assert!(c.public_url("box", PUBLIC).await.unwrap().is_none());
+                continue;
+            }
+            ProviderId::Ssh => {
+                assert!(!id.capabilities().mcp_access);
+                let c = ssh::Client::new(&profile(id), "", &keys()).unwrap();
+                assert!(c.public_url("box", PUBLIC).await.unwrap().is_none());
+                continue;
+            }
+        }
+        assert!(id.capabilities().mcp_access, "{id:?}");
+    }
+}
+
+/// The origin, then the address taken down (a no-op where only the guest can refuse).
+async fn assert_origin(c: &impl CloudProvider, id: &str, expected: &str) {
+    let port = c.ingress_port();
+    let url = c.public_url(id, port).await.unwrap().expect("a public address");
+    assert_eq!(url.trim_end_matches('/'), expected);
+    if c.closes_public_url() {
+        c.close_public_url(id, port).await.unwrap();
+    }
+}

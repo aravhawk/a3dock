@@ -168,7 +168,7 @@ The user clicks Confirm once.
 | `/api/voice/*`, `/api/connect/*`, `/api/t3-connect/*` | Bearer | voice and T3 Connect management | live only, except `GET /api/voice/status`: the client sends it on its own once per connection and again on a mic click, so serve the last answer and wake only when there is none |
 | `GET /ws` | ticket / Bearer / cookie | RPC socket (§3) | proxy terminates it |
 | `/mcp`, `/oauth/mcp/{register,decision,token}` | MCP OAuth | linked environments (§10): another T3 server links to this one and calls its tools | relay; see §10 |
-| `/oauth/mcp/authorize`, `/.well-known/oauth-*` | MCP OAuth | outside MCP clients only; neither the desktop UI nor a linking T3 server uses them | n/a |
+| `/mcp`, `/oauth/mcp/{authorize,register,approval,decision,token,revoke}`, `/.well-known/oauth-{authorization-server,protected-resource[/mcp]}`, `/connect-agent` and its assets | MCP OAuth | outside MCP clients and the browser signing one in (§10). They use the machine's public address, never this proxy | the provider's: wakes where `wakeOnRequest`, else fails |
 
 ---
 
@@ -676,3 +676,35 @@ One T3 server (the linker) links to another (the target) so its agents can work 
   - `tools/call` has no timeout. A 404 makes the linker open a new session once and retry: how it survives a restart of the target.
   - A 401 means "link revoked": it fails the call with `capability_denied`, which ends a delegated task's follower for good. Never answer 401 for a sleeping machine.
 - `delegate_task` follows its remote thread with `t3_thread_wait` in chunks of at most 50 s until the task ends.
+
+### Outside MCP clients
+
+An MCP client elsewhere (a remote connector in another app) signs in with T3's MCP OAuth at the machine's **public address**, not through this proxy. The user turns it on per machine (**Get MCP URL**), which shows `https://<public address>/mcp`.
+
+**Why the guest sets the origin.** T3 builds the issuer, every endpoint URL, the resource, the token audience and the `resource_metadata` in `/mcp`'s 401 from the request's `Host` and `x-forwarded-proto` (`S:requestUrl.ts`). Behind a provider's edge `Host` is a private address (seen on Agent37: `https://10.90.96.247:3773`). So `gateway.mjs`, on every provider, sets `Host` to the public origin and `x-forwarded-proto: https` on requests that carry no `x-a3dock-key`. No response is rewritten.
+
+**The public ingress** (`gateway.mjs`):
+- Serves nothing until the desktop writes `/root/.a3dock/public-access.json` (`{instance, origin, full}`). A file naming another instance is ignored.
+- Port 3779 serves public requests only. Providers use it where each port has its own URL, so the keyed port 3777 stays private. Providers with declared ports (Blaxel, Vercel, Modal, E2B) use 3777, where a request without a key is public.
+- Forwards only the OAuth, metadata, `/mcp` and consent page paths to T3 on 3773, with no dot segments or escapes. With `full` (the direct link, where it shares this port) it forwards every path. T3 authenticates each request.
+- Keeps the client's `authorization` and `cookie`. Drops `x-forwarded-*`, `forwarded` and provider headers, and sets `x-forwarded-for: 192.0.2.1` so T3 never takes the loopback peer for a private-network client.
+
+**Provider addresses** (`CloudProvider::public_url`, `ingress_port`):
+
+| Provider | Address | Permanent | A request wakes it |
+| - | - | - | - |
+| Agent37 | public port (3779) | yes | yes |
+| Blaxel | public preview (3777) | yes | yes |
+| E2B | `3777-<id>.<domain>`, only for a sandbox created with **Public address** (E2B cannot change it later). `e2b.app` only | while the sandbox lives | yes (`autoResume`) |
+| Daytona | public port (3779) | yes | no |
+| Boat | public host (3779) | yes | no |
+| InstaBox | public port (3779) | yes | not after A3Dock puts it to sleep |
+| Modal | its tunnel (3777) | no: a restore gets another | no |
+| Vercel | its route (3777) | no: a new session may get another | no |
+| Custom SSH | none: use T3 Connect | | |
+| Sprites | none: use T3 Connect. A Sprite has one URL, and making it public would send the account token the desktop authenticates with to an address that checks nothing | | |
+
+Where the address is not permanent, the desktop reads it again after each wake and rewrites the file. Turning access off deletes the address where the provider can; for Modal, Vercel and E2B it wakes the machine and removes the file.
+
+**Signing in.** The client registers, opens `/oauth/mcp/authorize`, and the user enters a code on T3's page. **Sign-in code** runs `t3 auth pairing create --ttl 15m` with `orchestration:read`, `orchestration:operate`, `settings:write` and `source-control:write`, enough for any access level and with no `access:write`.
+

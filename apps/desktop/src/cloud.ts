@@ -6,7 +6,8 @@ export const APP_NAME = branding.productName;
 export type ProviderId = "agent37" | "boat" | "instabox" | "daytona" | "e2b" | "sprites" | "blaxel" | "modal" | "vercel" | "ssh";
 type Flag = "autoSleep" | "instantWake" | "snapshotsOrBaseEnv" | "templateBuilder" | "diskResize" |
   "resize" | "onlineDiskGrowth" | "billingAndCost" | "estimatedCost" | "nativeSpendLimit" | "wallet" | "oauthAuth" | "apiKeyAuth" |
-  "sshExecTransport" | "previews" | "secretProxy" | "gpu" | "publicUrl";
+  "sshExecTransport" | "previews" | "secretProxy" | "gpu" | "publicUrl" |
+  "mcpAccess" | "wakeOnRequest" | "publicAtCreation";
 
 export interface Provider {
   id: ProviderId;
@@ -44,6 +45,8 @@ export interface LaunchOptions {
   base?: string;
   secrets: string[];
   gpu: string;
+  /** Give the machine a public address at creation (`publicAtCreation`). */
+  public?: boolean;
 }
 
 export interface Catalog {

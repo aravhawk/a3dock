@@ -2,6 +2,7 @@ import { SizePicker } from "./SizePicker";
 import { NativeSelect } from "./ui/native-select";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { Switch } from "./ui/switch";
 import { Badge } from "./ui/badge";
 import { currentProvider, sizingHint, type LaunchOptions } from "../cloud";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
@@ -36,6 +37,7 @@ export function NewMachine({ state, onCreate, onBack }: Props) {
   const portable = state.catalog.images.some((i) => i.reference === source && i.portable);
   const [secrets, setSecrets] = useState("");
   const [gpu, setGpu] = useState("");
+  const [isPublic, setPublic] = useState(false);
   const image = source === "@custom" ? custom.trim() : source === "@legacy" ? "" : source;
   const taken = state.machines.map((m) => m.name);
   const [name, setName] = useState(() => suggestName(taken));
@@ -63,7 +65,7 @@ export function NewMachine({ state, onCreate, onBack }: Props) {
     e.preventDefault();
     if (!problem) onCreate({
       name, size, template: source === "@legacy", projects: picked,
-      options: { template: image, ...(portable && base.trim() && { base: base.trim() }), secrets: secrets.trim().split(/[\s,]+/).filter(Boolean), gpu },
+      options: { template: image, ...(portable && base.trim() && { base: base.trim() }), secrets: secrets.trim().split(/[\s,]+/).filter(Boolean), gpu, ...(caps.publicAtCreation && isPublic && { public: true }) },
     });
   };
 
@@ -124,6 +126,13 @@ export function NewMachine({ state, onCreate, onBack }: Props) {
             <option value="">CPU only</option>
             {["T4", "L4", "A10G", "A100", "H100"].map((model) => <option key={model}>{model}</option>)}
           </NativeSelect>
+        </label>}
+        {caps.publicAtCreation && <label className="field">
+          <span className="summary-line">
+            <span className="section-title">Public address</span>
+            <Switch aria-label="Public address" checked={isPublic} onCheckedChange={setPublic} />
+          </span>
+          <span className="hint">For outside MCP clients. It can’t be changed later, and anything this machine serves on 0.0.0.0 gets a public URL.</span>
         </label>}
         <fieldset className="field">
           <legend className="section-title">Size</legend>

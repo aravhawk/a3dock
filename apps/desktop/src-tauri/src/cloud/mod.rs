@@ -43,6 +43,9 @@ use std::{
 };
 
 pub const GATEWAY: u16 = 3777;
+/// The guest gateway's keyless-only listener, for providers that give each port its own URL.
+/// Both listeners serve public requests the same way (machine/gateway.mjs).
+pub const PUBLIC: u16 = 3779;
 
 pub(crate) fn guest_sources() -> impl Iterator<Item = &'static str> {
     agent::GUEST.iter().chain(instabox::GUEST).map(|(_, source)| *source)
@@ -83,6 +86,8 @@ pub struct LaunchOptions {
     pub base: String,
     pub secrets: Vec<String>,
     pub gpu: String,
+    /// Give the sandbox a public address at creation, where that cannot be changed later.
+    pub public: bool,
 }
 
 impl LaunchOptions {
@@ -106,6 +111,7 @@ impl LaunchOptions {
             "Unsupported GPU."
         );
         ensure!(self.secrets.is_empty() || caps.secret_proxy, "This provider has no secret proxy.");
+        ensure!(!self.public || caps.public_at_creation, "This provider does not take a public address at creation.");
         for name in &self.secrets {
             ensure!(
                 !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
@@ -253,15 +259,30 @@ pub trait CloudProvider: Send + Sync {
     async fn keepalive_url(&self, _id: &str) -> Result<String> {
         Ok(String::new())
     }
-    /// A permanent HTTPS address that reaches `port` on the machine with no provider credential,
-    /// asleep or not, for another device (a phone): made on the first call, the same one after.
-    /// None: the provider has no such address. What listens there must authenticate by itself.
+    /// An HTTPS address that reaches `port` on the machine with no provider credential, for
+    /// another device or an outside MCP client: made on the first call, the same one after where
+    /// the provider keeps it (`capabilities.public_url`). None: the provider has no such address.
+    /// What listens there must authenticate by itself.
     async fn public_url(&self, _id: &str, _port: u16) -> Result<Option<String>> {
         Ok(None)
     }
     /// Takes that address down. One that is already gone is no error.
     async fn close_public_url(&self, _id: &str, _port: u16) -> Result<()> {
         Ok(())
+    }
+
+    /// False where the address exists for as long as the machine does: only the guest refuses.
+    fn closes_public_url(&self) -> bool {
+        true
+    }
+    /// The guest port a public address points at: the keyless listener, unless the provider
+    /// serves only the one port declared for the machine.
+    fn ingress_port(&self) -> u16 {
+        PUBLIC
+    }
+    /// The guest port the direct link opens. The ingress reaches all of T3 while it is on.
+    fn direct_link_port(&self) -> u16 {
+        self.ingress_port()
     }
 
     async fn exec_read(&self, id: &str, command: &str) -> Result<ExecResult> {
@@ -499,6 +520,15 @@ impl Provider {
         Err(last_error.unwrap_or_else(|| anyhow!("{} has not confirmed sleep.", self.id().info().name)))
     }
 
+    /// The HTTPS origin under which clients without a provider credential reach `port`.
+    pub async fn public_origin(&self, id: &str, port: u16) -> Result<String> {
+        let url = self
+            .public_url(id, port)
+            .await?
+            .ok_or_else(|| anyhow!("{} gives machines no public address. Use T3 Connect instead.", self.info().name))?;
+        origin(&url)
+    }
+
     pub async fn exec_ok(&self, id: &str, command: &str) -> Result<String> {
         exec::ok(self.exec(id, command).await?)
     }
@@ -519,6 +549,31 @@ impl Provider {
         };
         edge.portable = true;
         edge.header("x-a3dock-key", key)?.header("x-a3dock-port", &port.to_string())
+    }
+}
+
+/// The address as an origin: `https://host`, nothing after it.
+fn origin(url: &str) -> Result<String> {
+    let parsed = url::Url::parse(url).context("the provider's public address is not a URL")?;
+    ensure!(
+        parsed.scheme() == "https"
+            && parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none(),
+        "the provider's public address is not an https address"
+    );
+    Ok(parsed.origin().ascii_serialization())
+}
+
+#[cfg(test)]
+mod origin_tests {
+    #[test]
+    fn the_public_address_is_an_https_origin() {
+        assert_eq!(super::origin("https://abc.agent37.app").unwrap(), "https://abc.agent37.app");
+        assert_eq!(super::origin("https://abc.agent37.app/").unwrap(), "https://abc.agent37.app");
+        assert!(super::origin("http://abc.agent37.app").is_err());
+        assert!(super::origin("https://user:pw@abc.agent37.app").is_err());
+        assert!(super::origin("abc.agent37.app").is_err());
     }
 }
 

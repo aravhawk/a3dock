@@ -77,6 +77,7 @@ interface MachineView {
   connect: boolean; // T3 Connect is on: the user's phone or a browser reach it with their T3 account
   connectProblem: string | null; // why other devices can't reach it through T3 Connect, as last checked while it ran
   directLink: boolean; // its direct link is open: other devices pair at its public address (capability publicUrl)
+  mcpUrl: string | null; // its public MCP URL while outside MCP access is on (capability mcpAccess)
   disk: {              // its billed disk (the home folder); null while unknown
     usedGb: number; sizeGb: number; maxGb: number; // maxGb = 30 small, 60 large (or sizeGb if more)
     warning: "nearlyFull" | "atMax" | "growing" | null;
@@ -204,7 +205,10 @@ Use `invoke(name, args)`. Failures reject with a message. The table omits the `c
 | `connect_status` | `{ id }` | → `{ on, reachable, problem, waiting: { code, client }[] }`: T3 Connect checked now through T3 Connect itself, with the devices it holds for approval. Never wakes it: rejects while it isn't running |
 | `approve_connect_device` | `{ id, code }` | lets in the waiting device showing `code` (`t3 auth connect-device approve`) |
 | `pair_device` | `{ id }` | → `{ pairingUrl, appLink, expiresAt, qr: { size, modules } }`. Wakes it, opens its direct link if needed (an Agent37 public port on T3's port, random slug, kept in the record) and makes a one-time T3 pairing code for it (`t3 auth pairing create --ttl 15m --base-url <address>`). `qr` is the pairing URL's QR code, `size`² modules row by row, "1" dark. Rejects for providers without `publicUrl` |
-| `close_direct_link` | `{ id }` | deletes the public address; devices paired through it lose access. Needs no wake |
+| `close_direct_link` | `{ id }` | deletes the public address; devices paired through it lose access. Wakes the machine only where its gateway must be told |
+| `enable_mcp` | `{ id }` | → the MCP URL. Wakes it, opens a public address for the guest gateway and checks T3 names it in its OAuth metadata. Rejects for providers without `mcpAccess` |
+| `disable_mcp` | `{ id }` | takes that address down; wakes the machine only where its gateway must be told |
+| `mcp_sign_in` | `{ id }` | → `{ code, expiresAt }`: a one-time code for the sign-in page the MCP client opens. Wakes it |
 | `cancel_login` | `{ id }` | ends the sign-in running there (`login`): stops it on the machine, and its keeping the machine awake |
 | `keep_awake` | `{ id, minutes }` | keeps the machine up that long even unused (`null`: until stopped, i.e. no auto sleep; 0 ends it; "Sleep now" ends it too); wakes it if asleep; enforced on the machine, so it holds with the laptop closed. Details has an **Auto sleep** switch (on = `!keepAwakeForever`; off → `null`, on → `0`) and, while auto sleep is on, a one-time "Stay awake for…" (15m · 30m · 1h · 2h) that runs out by itself, with Stop (`0`) while `keepAwakeUntil` is set |
 | `resize_machine` | `{ id, size }` | Set a work profile. Wait for an idle guest before changing VM, container, session or workload limits |

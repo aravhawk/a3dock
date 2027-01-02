@@ -152,6 +152,8 @@ pub struct MachineView {
     pub connect_problem: Option<String>,
     /// Its direct link is open: other devices pair with it at its public address.
     pub direct_link: bool,
+    /// The public MCP address outside clients use, while outside access is on.
+    pub mcp_url: Option<String>,
     pub disk: Option<DiskView>,
     /// gh is signed in there; none while unknown.
     pub github: Option<bool>,
@@ -1110,6 +1112,7 @@ impl App {
                 connect: false,
                 connect_problem: None,
                 direct_link: false,
+                mcp_url: None,
                 disk: None,
                 github: None,
                 from_template: false,
@@ -1565,6 +1568,7 @@ fn view(m: &MachineRuntime) -> MachineView {
         connect: r.connect,
         connect_problem: m.connect_problem().filter(|_| r.connect),
         direct_link: r.public_url.is_some(),
+        mcp_url: r.mcp_url.clone(),
         disk: m.disk_view(),
         github: r.github,
         from_template: r.from_template,

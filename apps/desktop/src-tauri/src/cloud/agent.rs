@@ -63,6 +63,10 @@ impl CloudProvider for Native {
     fn direct_edge(&self, id: &str, port: u16) -> Result<Option<Edge>> {
         edge(self, id, port).map(Some)
     }
+    /// The direct link already points at T3's own port; paired devices keep that address.
+    fn direct_link_port(&self) -> u16 {
+        crate::machine::provision::T3_PORT
+    }
     fn upload_chunk(&self) -> usize {
         upload::CHUNK
     }

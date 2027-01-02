@@ -47,6 +47,9 @@ pub struct Machine {
     /// devices pair with it there. The provider's, made on demand (`CloudProvider::public_url`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    /// The machine's public MCP address, while outside MCP access is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_url: Option<String>,
     /// Made from the user's base env template.
     #[serde(default)]
     pub from_template: bool,

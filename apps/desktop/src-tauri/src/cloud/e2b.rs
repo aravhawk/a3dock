@@ -13,7 +13,8 @@ const SHARED_DOMAINS: &[&str] = &["e2b.app", "e2b.dev", "e2b.pro"];
 struct Session {
     domain: String,
     envd: String,
-    traffic: String,
+    /// None: the sandbox was created with public traffic.
+    traffic: Option<String>,
 }
 
 pub struct Client {
@@ -50,7 +51,7 @@ impl Client {
         Ok(Session {
             domain: domain.to_owned(),
             envd: field(v, "envdAccessToken")?.into(),
-            traffic: field(v, "trafficAccessToken")?.into(),
+            traffic: v["trafficAccessToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned),
         })
     }
 
@@ -176,6 +177,9 @@ impl CloudProvider for Client {
         static OTHER: LazyLock<ProviderInfo> = LazyLock::new(|| {
             let mut info = ProviderId::E2b.info().clone();
             info.capabilities.template_builder = false;
+            info.capabilities.mcp_access = false;
+            info.capabilities.wake_on_request = false;
+            info.capabilities.public_at_creation = false;
             info.sizing = Sizing::Workload;
             info.name = "E2B compatible".into();
             info.session = "Host dependent".into();
@@ -199,6 +203,26 @@ impl CloudProvider for Client {
             "machines.minitap.ai" => &MINITAP,
             _ => &OTHER,
         }
+    }
+
+    fn ingress_port(&self) -> u16 {
+        GATEWAY
+    }
+
+    fn closes_public_url(&self) -> bool {
+        false
+    }
+
+    async fn public_url(&self, id: &str, port: u16) -> Result<Option<String>> {
+        if self.domain != "e2b.app" || port != GATEWAY {
+            return Ok(None);
+        }
+        let s = self.session(segment(id)?).await?;
+        ensure!(
+            s.traffic.is_none(),
+            "This sandbox was created with private traffic, which E2B cannot change. Create a new machine with its public address on."
+        );
+        Ok(Some(format!("https://{GATEWAY}-{id}.{}", s.domain)))
     }
 
     async fn instances(&self) -> Result<Vec<Instance>> {
@@ -242,6 +266,14 @@ impl CloudProvider for Client {
             "metadata":m.labels(),"network":{"allowPublicTraffic":false}});
         if self.domain == "e2b.app" {
             body["autoPauseMemory"] = json!(true);
+            if m.options.public {
+                // Only listeners on all interfaces become reachable: the keyed gateway among
+                // them, T3 on loopback not. A request to the address resumes a paused sandbox.
+                body["network"] = json!({"allowPublicTraffic":true,"exposeLocalhostPorts":false});
+                body["autoResume"] = json!({"enabled":true});
+            }
+        } else {
+            ensure!(!m.options.public, "This host does not support a public address.");
         }
         let v = http::json(self.api.post("/v2/sandboxes").header("Idempotency-Key", m.tag).json(&body)).await?;
         let id = segment(field(&v, "sandboxID")?)?;
@@ -327,7 +359,11 @@ impl CloudProvider for Client {
             self.instance(id).await?.context("E2B sandbox no longer exists.")?;
         }
         let s = self.session(segment(id)?).await?;
-        Edge::new(&format!("https://{GATEWAY}-{id}.{}", s.domain)).header("e2b-traffic-access-token", &s.traffic)
+        let edge = Edge::new(&format!("https://{GATEWAY}-{id}.{}", s.domain));
+        match &s.traffic {
+            Some(token) => edge.header("e2b-traffic-access-token", token),
+            None => Ok(edge),
+        }
     }
 }
 

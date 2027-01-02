@@ -18,7 +18,7 @@ pub struct Client {
     sessions: Sessions,
     previous: HashMap<String, String>,
     #[cfg(test)]
-    fixture: Option<Fixture>,
+    pub(super) fixture: Option<Fixture>,
 }
 
 impl Client {
@@ -105,6 +105,23 @@ pub(super) fn parse(v: &Value) -> Result<Instance> {
 impl CloudProvider for Client {
     fn id(&self) -> ProviderId {
         ProviderId::Modal
+    }
+
+    fn ingress_port(&self) -> u16 {
+        GATEWAY
+    }
+
+    fn closes_public_url(&self) -> bool {
+        false
+    }
+
+    /// The sandbox's tunnel is public already; the gateway is what guards it. A restored
+    /// sandbox gets another address, and only the port it was created with has one.
+    async fn public_url(&self, id: &str, port: u16) -> Result<Option<String>> {
+        if port != GATEWAY {
+            return Ok(None);
+        }
+        Ok(Some(self.route(id).await?.url))
     }
 
     async fn instances(&self) -> Result<Vec<Instance>> {
