@@ -1,6 +1,6 @@
 [package]
 name = "a3dock"
-version = "0.2.2"
+version = "0.2.3"
 description = "T3 Code remote machines across cloud providers"
 license = "MIT"
 edition = "2024"
